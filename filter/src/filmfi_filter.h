@@ -1,0 +1,244 @@
+// FilmFI DirectShow filter.
+//
+// The output frame rate follows the refresh rate of the display (capped at 60 fps).
+// Receive() only queues source frames; an output thread places output frames on the grid of the
+// output rate and delivers them to the renderer, so the GPU work never blocks the decoder thread.
+// Output frames between two source frames are interpolated by the GPU core (phase 4) at the
+// mode's fixed strength; cuts and failed pairs show a source frame (ShotPolicy). The output thread
+// holds the output frames of a pair until its analysis and decision are done; the held source
+// frames live on the GPU, so the decoder's samples are released at once.
+// Until the core is ready (first start: engine build), or for formats it cannot handle, the
+// nearest source frame is repeated. Media type, colour information and HDR side data pass through.
+#pragma once
+
+#include <streams.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <vector>
+
+#include "display_rate.h"
+#include "filmfi_status.h"
+#include "interpolator.h"
+#include "scheduler.h"
+#include "build_overlay.h"
+#include "side_data.h"
+
+namespace filmfi {
+
+// {B5328C6D-6BEB-4ADC-B878-5D162C8C2675}
+DEFINE_GUID(CLSID_FilmFI, 0xb5328c6d, 0x6beb, 0x4adc, 0xb8, 0x78, 0x5d, 0x16, 0x2c, 0x8c, 0x26, 0x75);
+
+constexpr wchar_t kFilterName[] = L"FilmFI";
+constexpr size_t kInputQueueSize = 4;    // source frames waiting for the output thread
+
+// Frame layout derived from a media type.
+struct FrameFormat {
+    GUID subtype{};
+    int width = 0;        // allocated width in pixels (row length)
+    int height = 0;       // allocated height in pixels
+    int stride = 0;       // bytes per luma row
+    int bytes_per_px = 1; // 1 for 8-bit, 2 for 10/16-bit
+    bool planar_420_vu = false;  // YV12: three planes, V before U
+    bool valid = false;
+};
+
+FrameFormat ParseFormat(const CMediaType& mt);
+bool IsSupportedSubtype(const GUID& subtype);
+LONG FrameSize(const FrameFormat& f);  // bytes for all planes at the given stride
+
+// Optional diagnostics, appended to the log file (Settings::LogPath; none if empty). The file is
+// started anew (old one kept as .old) once it exceeds 20 MB.
+void Log(const char* fmt, ...);
+void SetLogPath(const std::wstring& path);
+
+// A source frame held by the filter (one reference on the decoder's sample).
+struct SourceFrame {
+    IMediaSample* sample = nullptr;
+    int64_t start = 0;
+    int64_t stop = 0;
+    uint64_t seq = 0;
+    FrameFormat fmt;
+    std::shared_ptr<CMediaType> new_type;  // set if the decoder changed the media type with this frame
+
+    SourceFrame() = default;
+    SourceFrame(const SourceFrame&) = delete;
+    SourceFrame& operator=(const SourceFrame&) = delete;
+    SourceFrame(SourceFrame&& o) noexcept { *this = std::move(o); }
+    SourceFrame& operator=(SourceFrame&& o) noexcept;
+    ~SourceFrame() { Release(); }
+    void Release();
+};
+
+// A source frame whose sample has been released: the picture is on the GPU (interpolator), the
+// filter keeps what the output needs besides the picture.
+struct HeldFrame {
+    int64_t start = 0;
+    int64_t stop = 0;
+    uint64_t seq = 0;
+    bool preroll = false;
+    SideDataSnapshot side;
+};
+
+// The output frames of a pair, held until the interpolator has decided on the pair.
+struct PendingPair {
+    std::shared_ptr<HeldFrame> a, b;  // a is null for the first frame of a sequence
+    std::vector<OutputSlot> slots;
+    int64_t pair = -1;                // interpolator's pair index, -1 without a
+};
+
+struct QueueItem {
+    enum class Kind { Frame, NewSegment, EndOfStream } kind = Kind::Frame;
+    SourceFrame frame;
+    REFERENCE_TIME seg_start = 0, seg_stop = 0;
+    double seg_rate = 1.0;
+    // NewSegment: the input type and format as of this point of the stream, copied on the
+    // streaming thread. The worker must not read the input pin's type: Receive replaces it
+    // when the decoder attaches a new one (review 21 Dec 2026, use after free).
+    std::shared_ptr<CMediaType> seg_type;
+    FrameFormat seg_fmt;
+};
+
+class FilmFIFilter : public CTransformFilter, public ISpecifyPropertyPages, public IFilmFIStatus {
+public:
+    static CUnknown* WINAPI CreateInstance(LPUNKNOWN outer, HRESULT* hr);
+    ~FilmFIFilter() override;
+
+    DECLARE_IUNKNOWN
+    STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv) override;
+    // ISpecifyPropertyPages
+    STDMETHODIMP GetPages(CAUUID* pages) override;
+    // IFilmFIStatus
+    STDMETHODIMP GetStatus(FilmFIStatus* status) override;
+    STDMETHODIMP ApplySettings() override;
+
+    // CTransformFilter: connection
+    CBasePin* GetPin(int n) override;
+    HRESULT CheckInputType(const CMediaType* in) override;
+    HRESULT CheckTransform(const CMediaType* in, const CMediaType* out) override;
+    HRESULT GetMediaType(int position, CMediaType* mt) override;
+    HRESULT DecideBufferSize(IMemAllocator* allocator, ALLOCATOR_PROPERTIES* props) override;
+    HRESULT SetMediaType(PIN_DIRECTION dir, const CMediaType* mt) override;
+
+    // CTransformFilter: streaming
+    HRESULT Receive(IMediaSample* sample) override;
+    HRESULT Transform(IMediaSample*, IMediaSample*) override { return E_UNEXPECTED; }  // not used
+    HRESULT EndOfStream() override;
+    HRESULT BeginFlush() override;
+    HRESULT EndFlush() override;
+    HRESULT NewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) override;
+    HRESULT StartStreaming() override;
+    HRESULT StopStreaming() override;
+    STDMETHODIMP Stop() override;
+
+private:
+    FilmFIFilter(LPUNKNOWN outer, HRESULT* hr);
+
+    // Output rate for the display showing the renderer; pass_through if no conversion is due.
+    // in: the input type to read the source rate from (default: the input pin's current type;
+    // the worker passes its own copy).
+    // refresh: use this refresh rate instead of asking Windows (the rate thread's result).
+    Rational ChooseOutputRate(bool* pass_through, const CMediaType* in = nullptr, const Rational* refresh = nullptr);
+    // Reads the settings (registry + environment) and opens/closes the log accordingly.
+    void ReloadSettings();
+    // from_renderer: false if the monitor is only a guess (foreground window, primary monitor).
+    HMONITOR RendererMonitor(bool* from_renderer = nullptr);
+
+    bool Enqueue(QueueItem&& item);  // false if flushing or stopping
+    void ClearQueue();
+
+    // Output thread
+    void WorkerLoop();
+    void ProcessFrame(SourceFrame&& frame);
+    void ProcessEndOfStream();
+    void ProcessNewSegment(const QueueItem& item);
+    void ResetStream();
+    // Prepares the interpolator for an input format (output thread idle or the output thread itself).
+    void ConfigureInterpolator(const CMediaType& mt, const FrameFormat& f);
+    // Delivers one output frame: a copy of src (sample still held, no look-ahead).
+    void Deliver(const OutputSlot& slot, const SourceFrame& src);
+    // Look-ahead path: outputs the held pairs whose decision is known (all of them if final).
+    void EmitPending(bool final);
+    // One output frame of a held pair: a source frame from the GPU copy, or (interp_t >= 0) the
+    // intermediate frame of `pair` at interp_t; `src` supplies side data and flags.
+    void DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair = -1, double interp_t = -1.0);
+    // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer.
+    IMediaSample* NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start, REFERENCE_TIME stop,
+                            BYTE** dst);
+    void SendOutput(IMediaSample* out);
+    bool Aborted() const { return flush_gen_.load() != worker_gen_.load() || delivery_hr_.load() != S_OK; }
+
+    FrameFormat in_fmt_;   // current input format (streaming thread)
+    FrameFormat out_fmt_;  // current output format (output thread while streaming)
+    uint64_t next_seq_ = 0;
+    REFERENCE_TIME last_stop_ = 0;  // for frames without timestamps
+
+    // Queue between Receive() and the output thread.
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<QueueItem> queue_;
+    bool stopping_ = false;
+    bool flushing_ = false;
+    std::atomic<uint64_t> flush_gen_{0};   // incremented by BeginFlush
+    std::atomic<uint64_t> worker_gen_{0};  // flush generation the output thread has reset for
+    std::atomic<HRESULT> delivery_hr_{S_OK};
+    std::thread worker_;
+
+    // Output thread state
+    Scheduler sched_;
+    std::optional<SourceFrame> prev_;
+    std::shared_ptr<CMediaType> pending_type_;
+    uint64_t pending_type_seq_ = 0;
+    double segment_rate_ = 1.0;
+    // Display rate check during playback (review 21 Dec 2026): a thread asks Windows once a
+    // second (QueryDisplayConfig can take milliseconds, so not on the output thread) and only if
+    // the renderer's window gives the monitor; the worker compares the result after each frame.
+    // last_refresh_: refresh rate seen by the last ChooseOutputRate; worker_type_/worker_fmt_:
+    // the worker's copy of the input type and format.
+    Rational last_refresh_;
+    bool refresh_forced_ = false;
+    std::shared_ptr<CMediaType> worker_type_;
+    FrameFormat worker_fmt_;
+    std::atomic<uint64_t> polled_refresh_{0};  // num << 32 | den, 0: none
+    std::thread rate_thread_;
+    std::mutex rate_mu_;
+    std::condition_variable rate_cv_;
+    bool rate_stop_ = false;
+    void RateLoop();
+    void StopRateThread();
+    void CheckDisplayRate();
+    Settings settings_;
+    std::atomic<REFERENCE_TIME> seg_start_{0};       // start of the current segment (media time)
+    std::atomic<REFERENCE_TIME> last_out_start_{0};  // stream time of the last output frame
+    std::vector<OutputSlot> slots_;
+    uint64_t delivered_ = 0;
+    uint64_t interpolated_ = 0;
+    uint64_t held_back_ = 0;   // output frames between source frames shown as a source frame (mode, cuts)
+    Interpolator interp_;
+    BuildOverlay overlay_;           // engine build progress drawn into the frames
+    Transfer transfer_ = Transfer::SDR;
+    std::deque<PendingPair> pending_;
+    std::shared_ptr<HeldFrame> last_held_;
+
+    // Time spent per step on the output thread (logged at stop).
+    struct StepTime {
+        double ms = 0;
+        uint64_t n = 0;
+        void Add(double v) { ms += v; ++n; }
+        double avg() const { return n ? ms / n : 0; }
+    };
+    StepTime t_push_, t_render_, t_copy_, t_source_, t_receive_;
+
+    // Snapshot for IFilmFIStatus (property page), written by the streaming and output threads.
+    void PublishStatus();
+    std::mutex status_mu_;
+    FilmFIStatus status_;
+};
+
+}  // namespace filmfi

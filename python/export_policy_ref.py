@@ -1,0 +1,87 @@
+"""Reference decisions of filmvfi.policy.ShotPolicy for the C++ port (filter/tools/policy_test.cpp).
+
+Generates sequences of pair statistics that exercise every branch (all cut rules, vetoes, small
+and large motion) and writes them with the expected decisions per mode as plain text:
+
+  <mode> <lookahead> <pairs>                 (mode: off, 1-5, custom:<strength>; "+unsure": fallback on)
+  <raw_err> <warp_err> <warp_ratio> <hist_corr> <motion_p50> <motion_p95> <cut> <level> <strength> <reason>
+  ...
+
+Usage: python python/export_policy_ref.py [--out build/policy_ref.txt] [--pairs 3000] [--seed 1]
+"""
+import argparse
+import os
+import random
+
+from filmvfi.policy import MODES, CutDetector, ShotPolicy
+from filmvfi.realtime import PairStats
+
+
+def scenes(n: int, rng: random.Random):
+    """Random shots: each with its own motion level, flow quality and occasional bad pairs (vetoes)."""
+    out = []
+    while len(out) < n:
+        length = rng.choice([1, 2, 3, 5, 8, 13, 20, 40, 80, 150])
+        motion = rng.choice([0.001, 0.004, 0.01, 0.02, 0.03, 0.05, 0.1])
+        ratio = rng.choice([0.1, 0.3, 0.45, 0.6, 0.85, 1.0])
+        for k in range(length):
+            st = PairStats()
+            if k == 0 and out:
+                # cut: one of the three rules
+                u = rng.random()
+                if u < 0.15:
+                    # warp jump: moving shots of similar brightness, raw_err below 3x the median
+                    st.raw_err, st.warp_ratio, st.hist_corr = 0.06 + rng.random() * 0.05, 0.82 + rng.random() * 0.15, 0.8
+                elif u < 0.35:
+                    st.raw_err, st.warp_ratio, st.hist_corr = 0.2 + rng.random() * 0.2, 0.85 + rng.random() * 0.2, 0.9
+                elif u < 0.7:
+                    # jump: small mean difference (HDR, similar shots), but far above the previous pairs
+                    st.raw_err, st.warp_ratio, st.hist_corr = 0.045 + rng.random() * 0.07, 0.82 + rng.random() * 0.2, 0.9
+                else:
+                    st.raw_err, st.warp_ratio, st.hist_corr = 0.05, 0.5, 0.3 + rng.random() * 0.29
+            else:
+                st.raw_err = 0.005 + rng.random() * 0.05
+                st.warp_ratio = max(0.0, ratio + rng.gauss(0, 0.12))
+                if rng.random() < 0.03:
+                    st.warp_ratio = 0.95 + rng.random() * 0.3      # veto candidate
+                st.hist_corr = 0.95 + rng.random() * 0.05
+            st.warp_err = st.warp_ratio * st.raw_err
+            st.motion_p95 = max(0.0, motion * (0.6 + rng.random() * 0.8))
+            st.motion_p50 = st.motion_p95 * rng.random() * 0.5
+            out.append(st)
+    out = out[:n]
+    det = CutDetector()
+    for st in out:
+        st.cut = det.push(st)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "policy_ref.txt"))
+    ap.add_argument("--pairs", type=int, default=3000)
+    ap.add_argument("--seed", type=int, default=1)
+    a = ap.parse_args()
+    rng = random.Random(a.seed)
+    stats = scenes(a.pairs, rng)
+    runs = [(m, 0.6, False) for m in MODES] + [("custom", c, False) for c in (0.25, 0.75, 1.0)]
+    runs += [("3", 0.6, True), ("5", 0.6, True), ("custom", 0.75, True)]
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    with open(a.out, "w") as f:
+        for mode, custom, unsure in runs:
+            for lookahead in (0, 2):
+                pol = ShotPolicy(mode, lookahead, custom, unsure=unsure)
+                for st in stats:
+                    pol.push(st)
+                    pol.ready(False)
+                pol.ready(True)
+                name = (f"custom:{custom}" if mode == "custom" else mode) + ("+unsure" if unsure else "")
+                f.write(f"{name} {lookahead} {len(stats)}\n")
+                for st, d in zip(stats, pol.decisions):
+                    f.write(f"{st.raw_err!r} {st.warp_err!r} {st.warp_ratio!r} {st.hist_corr!r} {st.motion_p50!r} "
+                            f"{st.motion_p95!r} {int(st.cut)} {d.level!r} {d.strength!r} {d.reason}\n")
+    print(f"{a.out}: {len(runs) * 2} runs of {len(stats)} pairs")
+
+
+if __name__ == "__main__":
+    main()

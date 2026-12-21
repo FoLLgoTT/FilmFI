@@ -1,0 +1,37 @@
+// Resources of filmfi.ax: property page dialog.
+#include <windows.h>
+#include "resource.h"
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 286
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    GROUPBOX        "Settings", -1, 4, 2, 272, 164
+    LTEXT           "Mode:", -1, 12, 17, 90, 8
+    COMBOBOX        IDC_MODE, 110, 15, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Custom strength:", -1, 12, 33, 90, 8
+    COMBOBOX        IDC_CUSTOM, 110, 31, 40, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Network resolution:", -1, 12, 49, 90, 8
+    COMBOBOX        IDC_NETWORK_RES, 110, 47, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Maximum output rate:", -1, 12, 65, 90, 8
+    COMBOBOX        IDC_MAX_FPS, 110, 63, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "Lower network resolution on very fast motion (fewer smears)", IDC_ADAPTIVE_RES, 12, 80, 256, 10
+    AUTOCHECKBOX    "Steady camera pans (fit the camera motion)", IDC_CAMERA, 12, 94, 256, 10
+    AUTOCHECKBOX    "Source frame where very fast motion is not matched (no smears)", IDC_UNSURE, 12, 108, 256, 10
+    AUTOCHECKBOX    "Write a log file", IDC_LOG, 12, 122, 100, 10
+    AUTOCHECKBOX    "Log every frame pair", IDC_LOG_PAIRS, 110, 122, 100, 10
+    PUSHBUTTON      "Open folder", IDC_OPEN_LOG, 218, 120, 50, 14
+    LTEXT           "Apply takes effect at once; the picture re-syncs briefly.", -1, 12, 137, 256, 8
+    LTEXT           "", IDC_OVERRIDES, 12, 147, 256, 16
+    GROUPBOX        "Status", -1, 4, 168, 272, 114
+    LTEXT           "", IDC_STATUS, 12, 179, 256, 80
+    PUSHBUTTON      "Build engines now", IDC_PREBUILD, 12, 262, 76, 14
+    CONTROL         "", IDC_BUILD_PROGRESS, "msctls_progress32", WS_BORDER, 94, 265, 174, 8
+END
+
+STRINGTABLE
+BEGIN
+    IDS_FILMFI_PAGE_TITLE "FilmFI"
+END

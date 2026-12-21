@@ -1,0 +1,114 @@
+// CUDA kernels of the core, callable from plain C++ (no CUDA syntax in this header).
+// The exact arithmetic follows filmvfi/core_ref.py, which is the reference for the tests.
+#pragma once
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace filmfi {
+
+enum class Matrix { BT2020, BT709, BT601 };
+
+// R = Y + a*Cr, G = Y - b*Cb - c*Cr, B = Y + d*Cb (Y in [0,1], Cb/Cr in [-0.5, 0.5]).
+struct YuvCoeffs {
+    float a, b, c, d;
+};
+YuvCoeffs MatrixCoeffs(Matrix m);
+
+// A 4:2:0 frame on the GPU: Y plane and interleaved CbCr plane at half resolution, pitches in bytes.
+// P010: 16-bit samples with the value in the upper 10 bits. NV12: 8-bit samples.
+struct YuvFrame {
+    void* y = nullptr;
+    size_t y_pitch = 0;
+    void* uv = nullptr;
+    size_t uv_pitch = 0;
+};
+
+// Network geometry: the image is reduced to nw x nh and zero-padded to pw x ph.
+// box = k > 0: reduction by exactly 1/k (k even) as a k x k box average (luma) and a (k/2)^2 box of
+// the chroma plane. box = 0: any other ratio, antialiased bilinear like PyTorch's
+// F.interpolate(mode="bilinear", antialias=True), on the luma and on the chroma plane.
+struct NetGeometry {
+    int width = 0, height = 0;  // source frame
+    int box = 2;
+    int nw = 0, nh = 0;         // network crop
+    int pw = 0, ph = 0;         // padded network size (engine input)
+    bool nv12 = false;          // 8-bit NV12 instead of P010
+};
+
+// Frame -> network input, 3 planes (R, G, B) of pw x ph float32, limited range, clamped to [0, 1].
+// NV12 samples are scaled to 10-bit code values first (x4), so both formats use the same formula.
+void LaunchYuvToNet(const YuvFrame& src, const NetGeometry& g, YuvCoeffs c, float* out, cudaStream_t s);
+
+// v = F_t->1 - F_t->0 of the t = 0.5 result (2 planes pw x ph), once per pair.
+void LaunchMotion(const float* fm05, const NetGeometry& g, float* v, cudaStream_t s);
+
+// Flows + mask for time t from the t = 0.5 result (5 planes pw x ph), see derive_flow_mask.
+void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& g, double t, int iters,
+                          float* out, cudaStream_t s);
+
+// Intermediate frame: flows + mask (5 planes pw x ph, only the nw x nh crop is used) upsampled to
+// the Y and the CbCr plane, backward warping of both source frames, blending, rounding to the
+// format's bit depth.
+void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g,
+                   const YuvFrame& out, cudaStream_t s);
+
+// Raw statistics of a pair at network resolution (see filmvfi/realtime.py, RealtimeVFI.analyze):
+// sums over the inner area (2 % border left out) of |a - b| and |warped a - warped b| over the
+// three channels, 32-bin luma histograms of both frames over the whole crop, and a histogram of
+// the motion |F_0.5->1 - F_0.5->0| as a fraction of the network width (kMotionBins bins up to
+// kMotionMax, larger values in the last bin).
+constexpr int kHistBins = 32;
+constexpr int kMotionBins = 1024;
+constexpr float kMotionMax = 0.25f;
+struct PairStatsRaw {
+    double raw_sum, warp_sum;
+    unsigned int inner;  // pixels in the inner area
+    unsigned int hist_a[kHistBins], hist_b[kHistBins];
+    unsigned int motion[kMotionBins];
+};
+// Zeroes `out` (device memory) and accumulates the statistics of the pair into it.
+void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,
+                     PairStatsRaw* out, cudaStream_t s);
+
+// Camera-motion fit (filmvfi/realtime.py, camera_fit): fits a quadratic motion field to the pair's
+// motion v = F_0.5->1 - F_0.5->0 with robust weights (IRLS on a grid of every `step`-th pixel of the
+// inner area), refines it by Gauss-Newton on the luma difference at t = 0.5, and moves the flows of
+// fm05 (in place) towards it where its luma error, averaged over win x win, is not larger than that
+// of the network's flows and it is within `near_px` network pixels of them. Skipped (fm05 unchanged)
+// if less than min_inliers of the grid follow the fit. Repeating patterns: the camera motion is also
+// used where it differs by near_px or more but explains the pair at least as well (e_cam <= alias *
+// e_net) with an error below alias_tex times the local texture (mean |luma - local mean|, win x win);
+// there the network matched a grating one period off.
+struct CameraParams {
+    int step = 4;
+    int iters = 3;
+    double scale = 0.5;
+    double near_px = 3.0;
+    int win = 9;
+    double min_inliers = 0.3;
+    int refine = 2;
+    double alias = 1.0;      // 0: off
+    double alias_tex = 0.5;
+};
+constexpr int kCamResBins = 2048;
+constexpr float kCamResMax = 0.1f;
+struct CamState {
+    double coef[12];   // x: coef[0..5], y: coef[6..11]; basis 1, x, y, x^2, xy, y^2 with x, y in [-1, 1]
+    double acc[90];    // normal equations being summed
+    double inl, count; // grid points with residual < scale, grid points
+    double sig;        // robust scale of the luma residual
+    double inliers;    // share of inliers of the fit
+    double used;       // sum of the blend weight over the crop
+    int have_coef, valid, failed;
+    unsigned int hist[kCamResBins];
+};
+size_t CameraScratchFloats(const NetGeometry& g);
+size_t CameraMaskBytes(const NetGeometry& g, const CameraParams& p);
+// apply = false: only fit, fm05 unchanged.
+void LaunchCameraFit(const float* net_a, const float* net_b, float* fm05, const NetGeometry& g, const CameraParams& p,
+                     CamState* state, float* scratch, unsigned char* mask, cudaStream_t s, bool apply = true);
+
+}  // namespace filmfi

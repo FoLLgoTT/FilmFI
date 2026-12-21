@@ -1,0 +1,159 @@
+<p align="center"><img src="docs/logo.svg" alt="FilmFI: film frames following each other in fading steps" width="212"></p>
+
+# FilmFI
+
+**Frame interpolation for films in the home cinema: as few artefacts as possible, with adjustable
+smoothness.**
+
+FilmFI is a DirectShow video filter for Windows. It sits between the decoder (LAV Video) and the
+renderer (madVR) and adds intermediate frames, computed on an NVIDIA GPU with a neural motion
+network.
+
+## Why
+
+Films run at 24 frames per second. On a large screen, camera pans and fast motion judder visibly,
+and the larger the picture, the more it shows. The usual cure, the motion interpolation built into
+TVs and other displays, smooths the judder away. But it turns the picture into the
+"soap opera" look, and in fast scenes it smears, tears and adds halos around moving objects.
+
+FilmFI aims at the middle ground:
+
+- **Adjustable smoothness.** The strength sets how far the intermediate frames move towards full
+  smoothness. At low strengths some of the film's motion character is kept and the judder is
+  gone. At full strength motion is completely fluid. The strength is fixed for the whole film,
+  so nothing switches between scenes.
+- **As few artefacts as possible.** The motion network is IFRNet-L, which handles real footage
+  with grain, motion blur and large motion far better than classic block matching. Around it,
+  FilmFI avoids the typical failures:
+  - cuts are detected and never blended;
+  - pairs whose motion the network cannot match show a source frame instead of a smeared frame;
+  - very fast motion is analysed at a lower network resolution, where large displacements are
+    found reliably.
+- **Exact timing.** Output frames are placed on the exact grid of the display's refresh rate
+  (23.976 fps → 59.94 Hz is a ratio of 2.5), with no dropped or repeated frames and no uneven
+  cadence.
+- **The picture stays intact.** HDR10, HDR10+ and Dolby Vision metadata and the colour
+  information pass through to the renderer. Output frames that fall on a source frame show it
+  unchanged.
+
+## Status
+
+A working filter, developed and tested with MPC-HC, LAV Filters and madVR on an RTX 3060 Ti. There are no
+binary releases yet: you build the filter and export the network models yourself (see below).
+
+## Requirements
+
+- Windows 10 or 11, x64, and a 64-bit DirectShow player, for example MPC-HC with LAV Filters and
+  madVR.
+- An NVIDIA GPU from the Turing generation (RTX 20) or newer. 4K needs a strong GPU: an
+  RTX 3060 Ti interpolates 4K at the default network resolution at 27–34 source frames per second
+  (real time needs 24, and madVR needs GPU time as well). 1080p is much lighter.
+- Interpolated formats: P010 and P016 (10-bit, HDR), NV12 (8-bit). Other formats pass through
+  with repeated frames.
+
+## How it works
+
+For every pair of source frames FilmFI:
+
+1. uploads both frames to the GPU and converts them to the network's input size (by default
+   a quarter of the UHD width);
+2. runs IFRNet-L through TensorRT once, at the middle of the pair, giving a motion field and a
+   blend mask; the frames at other times reuse it;
+3. computes pair statistics (motion, match error, picture change) that drive the cut detection,
+   the fallback for unmatched motion and the choice of network resolution;
+4. for every output frame in the pair, warps both source frames to the frame's time, scaled by
+   the strength, and blends them, at full resolution, in the source's colour format.
+
+The output rate is the display's refresh rate, divided down to the set maximum (60 fps by
+default) so that every output frame is shown for the same number of refreshes:
+
+| Display | Output (max 60) | 23.976 fps film |
+|---|---|---|
+| 47.952 Hz | 47.952 fps | × 2 |
+| 59.94 Hz | 59.94 fps | × 2.5 |
+| 119.88 Hz | 59.94 fps (÷ 2) | × 2.5 |
+| 144 Hz | 48 fps (÷ 3) | × 2 |
+
+If the display is not faster than the source, or playback runs at another speed than 1×, frames
+pass through unchanged.
+
+## Settings
+
+Open the filter's property page in the player (MPC-HC: Play → Filters → FilmFI).
+
+| Setting | Choices |
+|---|---|
+| Mode | Off, 1–5 (strength 0.40 / 0.55 / 0.70 / 0.85 / 1.00, default 3), Custom (0.25–1.00) |
+| Network resolution | 0.5, 0.375, 0.25 (default), 0.1875, relative to the UHD width. Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
+| Maximum output rate | 60 (default), 120 or 144 fps |
+| Lower network resolution on very fast motion | on (default) / off |
+| Steady camera pans | on (default) / off |
+| Source frame where very fast motion is not matched | on (default) / off |
+| Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
+
+"Apply" takes effect at once. The page also shows the live status: source and output rate,
+network size, engine state, GPU times and the last error. The settings are stored in
+`HKCU\Software\FilmFI`.
+
+## Building
+
+You need:
+
+- Visual Studio 2026 with the C++ workload (CMake is included);
+- the CUDA Toolkit 13.5 (13.2 does not work: its `cudafe++` crashes with this compiler);
+- TensorRT 10.16 for Windows (zip package).
+
+The CUDA redistributable archives and the TensorRT zip can be unpacked anywhere; no installer or
+admin rights are needed. For example:
+
+```powershell
+$cmake = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+& $cmake -S filter -B C:\Build\FilmFI -G "Visual Studio 18 2026" -A x64 -T cuda=C:/SDK/CUDA/v13.5 -DTENSORRT_ROOT=C:/SDK/TensorRT-10.16
+& $cmake --build C:\Build\FilmFI --config Release
+```
+
+Keep the build folder on a local disk; on a network share the configure step is extremely slow.
+The result is `Release\filmfi.ax` and the test programs.
+
+## Network models
+
+The filter loads IFRNet-L as ONNX files, one pair per network size. Make them once with Python:
+
+1. Create a Python environment with PyTorch (CUDA build), `onnx` and `numpy`.
+2. Download the IFRNet-L Vimeo90K checkpoint `IFRNet_L_Vimeo90K.pth` (link in the README of
+   [IFRNet](https://github.com/ltkong218/IFRNet)) to `models/ifrnet/`.
+3. Run `python python/export_onnx.py`. It writes `models/onnx/ifrnetl_{enc,flow}_<size>.onnx` for all
+   sizes the filter uses (about 900 MB).
+
+## Installation
+
+1. Put into one folder:
+   - `filmfi.ax`;
+   - a `models` folder with the ONNX files;
+   - from TensorRT's `bin` folder: `nvinfer_10.dll`, `nvonnxparser_10.dll` and the
+     `nvinfer_builder_resource_*_10.dll` files.
+2. Add the filter to the player. MPC-HC: Options → External Filters → Add Filter → Browse →
+   `filmfi.ax` → Prefer. Alternatively, register it with `regsvr32 filmfi.ax`.
+3. Play a video. On the first use of a video size, TensorRT builds the engines for your GPU. This
+   takes 2–4 minutes; meanwhile the video plays without interpolation, with a progress panel in
+   the picture. The engines are cached in `%LOCALAPPDATA%\FilmFI\engines`, and later starts take
+   a fraction of a second. "Build engines now" on the property page builds them ahead of time.
+
+`FILMFI_TENSORRT`, `FILMFI_MODELS` and `FILMFI_ENGINES` point the filter to other folders.
+
+## Repository
+
+| Path | Content |
+|---|---|
+| `filter/` | the DirectShow filter (C++, CUDA, TensorRT) and its test programs |
+| `python/filmvfi/` | the Python reference of the real-time pipeline and the decision logic, which the tests compare the filter against |
+| `python/export_onnx.py` | ONNX export of IFRNet-L |
+| `python/export_core_ref.py`, `python/export_policy_ref.py` | reference data for `filmfi_core_test` and `filmfi_policy_test` (written to `build/`) |
+| `python/interpolate_rt.py` | renders a clip with the Python reference, for comparisons |
+| [`filter/README.md`](filter/README.md) | technical notes: settings in detail, output rate, runtime files, tests and design |
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Third-party components (DirectShow BaseClasses, IFRNet) are listed in
+[LICENSES.txt](LICENSES.txt). CUDA and TensorRT are not included; they are subject to NVIDIA's
+licence terms.

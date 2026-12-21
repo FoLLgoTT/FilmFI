@@ -1,0 +1,852 @@
+// CUDA kernels of the core. The arithmetic mirrors filmvfi/core_ref.py step by step (same operation
+// order as the PyTorch kernels it uses), so the test can demand near bit-exact results:
+//   avg_pool2d                          -> box average in YuvToNetKernel
+//   F.interpolate(bilinear, ac=False)   -> UpsampleFm
+//   F.grid_sample(bilinear, border, ac=True) via ops.backwarp -> SampleCoord/Bilinear
+#include "kernels.h"
+#include "cuda_util.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace filmfi {
+
+YuvCoeffs MatrixCoeffs(Matrix m) {
+    const double kr = m == Matrix::BT2020 ? 0.2627 : m == Matrix::BT709 ? 0.2126 : 0.299;
+    const double kb = m == Matrix::BT2020 ? 0.0593 : m == Matrix::BT709 ? 0.0722 : 0.114;
+    const double kg = 1.0 - kr - kb;
+    const double a = 2.0 * (1.0 - kr), d = 2.0 * (1.0 - kb);
+    return {static_cast<float>(a), static_cast<float>(d * kb / kg), static_cast<float>(a * kr / kg),
+            static_cast<float>(d)};
+}
+
+// Named (not anonymous): nvcc emits static host stubs for kernels in anonymous namespaces (C4211).
+namespace kdetail {
+
+constexpr int kBlockX = 32, kBlockY = 8;
+
+dim3 Grid(int w, int h) { return dim3((w + kBlockX - 1) / kBlockX, (h + kBlockY - 1) / kBlockY); }
+
+__device__ __forceinline__ const char* Row(const void* base, size_t pitch, int y) {
+    return static_cast<const char*>(base) + y * pitch;
+}
+__device__ __forceinline__ char* Row(void* base, size_t pitch, int y) { return static_cast<char*>(base) + y * pitch; }
+
+// Sample in the format's own code values: 10 bit for P010 (value / 64, like the reference), 8 bit for NV12.
+__device__ __forceinline__ float Load(const char* row, int i, bool nv12) {
+    return nv12 ? static_cast<float>(reinterpret_cast<const uint8_t*>(row)[i])
+                : static_cast<float>(reinterpret_cast<const uint16_t*>(row)[i]) / 64.0f;
+}
+// Sample as a 10-bit code value (network input).
+__device__ __forceinline__ float Load10(const char* row, int i, bool nv12) {
+    return nv12 ? static_cast<float>(reinterpret_cast<const uint8_t*>(row)[i]) * 4.0f
+                : static_cast<float>(reinterpret_cast<const uint16_t*>(row)[i]) / 64.0f;
+}
+
+// backwarp: sample position x + flow, normalised and unnormalised exactly like ops.backwarp and
+// grid_sample(align_corners=True) do, then clamped to the border.
+struct Sampler {
+    float norm;     // 2 / (size - 1), as float like the PyTorch scalar
+    float size_m1;  // size - 1
+};
+
+__device__ __forceinline__ float SampleCoord(int x, float flow, Sampler s) {
+    const float g = (static_cast<float>(x) + flow) * s.norm - 1.0f;
+    const float c = ((g + 1.0f) / 2.0f) * s.size_m1;
+    return fminf(s.size_m1, fmaxf(c, 0.0f));
+}
+
+// Bilinear weights and the four taps (grid_sample order nw, ne, sw, se; taps outside are skipped).
+struct Taps {
+    int x0, y0;
+    float nw, ne, sw, se;
+    bool in_e, in_s;  // x0 + 1 < w, y0 + 1 < h
+};
+
+__device__ __forceinline__ Taps MakeTaps(float ix, float iy, int w, int h) {
+    Taps t;
+    const float fx = floorf(ix), fy = floorf(iy);
+    t.x0 = static_cast<int>(fx);
+    t.y0 = static_cast<int>(fy);
+    const float x1 = fx + 1.0f, y1 = fy + 1.0f;
+    t.nw = (x1 - ix) * (y1 - iy);
+    t.ne = (ix - fx) * (y1 - iy);
+    t.sw = (x1 - ix) * (iy - fy);
+    t.se = (ix - fx) * (iy - fy);
+    t.in_e = t.x0 + 1 < w;
+    t.in_s = t.y0 + 1 < h;
+    return t;
+}
+
+// Float plane with row stride `stride` (elements).
+__device__ __forceinline__ float Bilinear(const float* p, size_t stride, const Taps& t) {
+    const float* r0 = p + static_cast<size_t>(t.y0) * stride;
+    float v = 0.0f;
+    v += r0[t.x0] * t.nw;
+    if (t.in_e) v += r0[t.x0 + 1] * t.ne;
+    if (t.in_s) {
+        const float* r1 = r0 + stride;
+        v += r1[t.x0] * t.sw;
+        if (t.in_e) v += r1[t.x0 + 1] * t.se;
+    }
+    return v;
+}
+
+// Frame plane in code values, `ch` interleaved channels, channel `c`.
+__device__ __forceinline__ float BilinearYuv(const void* p, size_t pitch, int ch, int c, const Taps& t, bool nv12) {
+    const char* r0 = Row(p, pitch, t.y0);
+    float v = 0.0f;
+    v += Load(r0, t.x0 * ch + c, nv12) * t.nw;
+    if (t.in_e) v += Load(r0, (t.x0 + 1) * ch + c, nv12) * t.ne;
+    if (t.in_s) {
+        const char* r1 = Row(p, pitch, t.y0 + 1);
+        v += Load(r1, t.x0 * ch + c, nv12) * t.sw;
+        if (t.in_e) v += Load(r1, (t.x0 + 1) * ch + c, nv12) * t.se;
+    }
+    return v;
+}
+
+// Antialiased bilinear weights for output index i (PyTorch's upsample_bilinear2d_aa: triangle
+// filter widened by the scale, weights normalised).
+constexpr int kMaxTaps = 12;
+struct AaSpan {
+    int min, size;
+    float w[kMaxTaps];
+};
+
+__device__ __forceinline__ void AaWeights(int i, float scale, int in_size, AaSpan& s) {
+    const float support = scale >= 1.0f ? scale : 1.0f;
+    const float invscale = scale >= 1.0f ? 1.0f / scale : 1.0f;
+    const float center = scale * (static_cast<float>(i) + 0.5f);
+    s.min = max(static_cast<int>(center - support + 0.5f), 0);
+    s.size = min(min(static_cast<int>(center + support + 0.5f), in_size) - s.min, kMaxTaps);
+    float total = 0.0f;
+    for (int j = 0; j < s.size; ++j) {
+        float x = fabsf((static_cast<float>(j + s.min) - center + 0.5f) * invscale);
+        const float w = x < 1.0f ? 1.0f - x : 0.0f;
+        s.w[j] = w;
+        total += w;
+    }
+    if (total != 0.0f)
+        for (int j = 0; j < s.size; ++j) s.w[j] /= total;
+}
+
+// One channel of a plane (ch interleaved channels) at a network pixel, 10-bit code values.
+__device__ __forceinline__ float AaSample(const void* plane, size_t pitch, int ch, int c, const AaSpan& sx,
+                                          const AaSpan& sy, bool nv12) {
+    float out = 0.0f;
+    for (int yy = 0; yy < sy.size; ++yy) {
+        const char* r = Row(plane, pitch, sy.min + yy);
+        float t = 0.0f;
+        for (int xx = 0; xx < sx.size; ++xx) t += sx.w[xx] * Load10(r, (sx.min + xx) * ch + c, nv12);
+        out += t * sy.w[yy];
+    }
+    return out;
+}
+
+__global__ void YuvToNetKernel(YuvFrame src, NetGeometry g, YuvCoeffs c, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.pw || y >= g.ph) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    const size_t i = static_cast<size_t>(y) * g.pw + x;
+    if (x >= g.nw || y >= g.nh) {
+        out[i] = 0.0f;
+        out[i + plane] = 0.0f;
+        out[i + 2 * plane] = 0.0f;
+        return;
+    }
+    float ys = 0.0f, cbs = 0.0f, crs = 0.0f;
+    if (g.box > 0) {
+        const int k = g.box, kc = g.box / 2;
+        for (int dy = 0; dy < k; ++dy) {
+            const char* r = Row(src.y, src.y_pitch, y * k + dy);
+            for (int dx = 0; dx < k; ++dx) ys += Load10(r, x * k + dx, g.nv12);
+        }
+        for (int dy = 0; dy < kc; ++dy) {
+            const char* r = Row(src.uv, src.uv_pitch, y * kc + dy);
+            for (int dx = 0; dx < kc; ++dx) {
+                cbs += Load10(r, 2 * (x * kc + dx), g.nv12);
+                crs += Load10(r, 2 * (x * kc + dx) + 1, g.nv12);
+            }
+        }
+        if (k > 1) ys /= static_cast<float>(k * k);
+        if (kc > 1) {
+            cbs /= static_cast<float>(kc * kc);
+            crs /= static_cast<float>(kc * kc);
+        }
+    } else {
+        AaSpan sx, sy;
+        AaWeights(x, static_cast<float>(g.width) / static_cast<float>(g.nw), g.width, sx);
+        AaWeights(y, static_cast<float>(g.height) / static_cast<float>(g.nh), g.height, sy);
+        ys = AaSample(src.y, src.y_pitch, 1, 0, sx, sy, g.nv12);
+        AaWeights(x, static_cast<float>(g.width / 2) / static_cast<float>(g.nw), g.width / 2, sx);
+        AaWeights(y, static_cast<float>(g.height / 2) / static_cast<float>(g.nh), g.height / 2, sy);
+        cbs = AaSample(src.uv, src.uv_pitch, 2, 0, sx, sy, g.nv12);
+        crs = AaSample(src.uv, src.uv_pitch, 2, 1, sx, sy, g.nv12);
+    }
+    const float yn = (ys - 64.0f) / 876.0f;
+    const float cb = (cbs - 512.0f) / 896.0f;
+    const float cr = (crs - 512.0f) / 896.0f;
+    out[i] = fminf(fmaxf(yn + c.a * cr, 0.0f), 1.0f);
+    out[i + plane] = fminf(fmaxf(yn - c.b * cb - c.c * cr, 0.0f), 1.0f);
+    out[i + 2 * plane] = fminf(fmaxf(yn + c.d * cb, 0.0f), 1.0f);
+}
+
+__global__ void MotionKernel(const float* fm, int pw, int ph, float* v) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= pw || y >= ph) return;
+    const size_t plane = static_cast<size_t>(pw) * ph;
+    const size_t i = static_cast<size_t>(y) * pw + x;
+    v[i] = fm[i + 2 * plane] - fm[i];
+    v[i + plane] = fm[i + 3 * plane] - fm[i + plane];
+}
+
+struct DeriveParams {
+    float nd;   // -(t - 0.5)
+    float nt;   // -t
+    float omt;  // 1 - t
+    float t;
+    int iters;
+};
+
+__global__ void DeriveKernel(const float* fm, const float* v, int pw, int ph, Sampler sx, Sampler sy,
+                             DeriveParams p, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= pw || y >= ph) return;
+    const size_t plane = static_cast<size_t>(pw) * ph;
+    const size_t i = static_cast<size_t>(y) * pw + x;
+    // Fixed-point iteration v_t(x) = v(x - (t - 0.5) * v_t(x)), pointwise per pixel.
+    float vx = v[i], vy = v[i + plane];
+    for (int it = 0; it < p.iters; ++it) {
+        const Taps tp = MakeTaps(SampleCoord(x, p.nd * vx, sx), SampleCoord(y, p.nd * vy, sy), pw, ph);
+        vx = Bilinear(v, pw, tp);
+        vy = Bilinear(v + plane, pw, tp);
+    }
+    // Endpoint flows from the network's own F_0.5->0 and F_0.5->1 at that position (not +-v: they
+    // differ at occlusion edges, and the symmetric version drags edges into the background).
+    const Taps tp = MakeTaps(SampleCoord(x, p.nd * vx, sx), SampleCoord(y, p.nd * vy, sy), pw, ph);
+    float m = Bilinear(fm + 4 * plane, pw, tp);
+    const float w0 = m * p.omt;
+    const float w1 = (1.0f - m) * p.t;
+    m = w0 / fmaxf(w0 + w1, 1e-6f);
+    out[i] = 2.0f * p.t * Bilinear(fm, pw, tp);
+    out[i + plane] = 2.0f * p.t * Bilinear(fm + plane, pw, tp);
+    out[i + 2 * plane] = 2.0f * p.omt * Bilinear(fm + 2 * plane, pw, tp);
+    out[i + 3 * plane] = 2.0f * p.omt * Bilinear(fm + 3 * plane, pw, tp);
+    out[i + 4 * plane] = m;
+}
+
+// F.interpolate(bilinear, align_corners=False) of the nw x nh crop to an out_w x out_h grid,
+// evaluated at one output pixel; flows (channels 0-3) multiplied by flow_scale.
+struct Upsampler {
+    float sx, sy;  // nw / out_w, nh / out_h
+    float flow_scale;
+};
+
+__device__ __forceinline__ void UpsampleFm(const float* fm, const NetGeometry& g, const Upsampler& u, int x,
+                                           int y, float r[5]) {
+    const float h1r = fmaxf(u.sy * (static_cast<float>(y) + 0.5f) - 0.5f, 0.0f);
+    const int h1 = static_cast<int>(h1r);
+    const int h1p = h1 < g.nh - 1 ? 1 : 0;
+    const float h1l = h1r - static_cast<float>(h1), h0l = 1.0f - h1l;
+    const float w1r = fmaxf(u.sx * (static_cast<float>(x) + 0.5f) - 0.5f, 0.0f);
+    const int w1 = static_cast<int>(w1r);
+    const int w1p = w1 < g.nw - 1 ? 1 : 0;
+    const float w1l = w1r - static_cast<float>(w1), w0l = 1.0f - w1l;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    const size_t i00 = static_cast<size_t>(h1) * g.pw + w1;
+    const size_t i10 = static_cast<size_t>(h1 + h1p) * g.pw + w1;
+#pragma unroll
+    for (int c = 0; c < 5; ++c) {
+        const float* p = fm + c * plane;
+        const float v = h0l * (w0l * p[i00] + w1l * p[i00 + w1p]) + h1l * (w0l * p[i10] + w1l * p[i10 + w1p]);
+        r[c] = c < 4 ? v * u.flow_scale : v;
+    }
+}
+
+// One plane (pw x ph) upsampled like UpsampleFm.
+__device__ __forceinline__ void Store(char* row, int i, float v, bool nv12) {
+    const float r = fminf(fmaxf(floorf(v + 0.5f), 0.0f), nv12 ? 255.0f : 1023.0f);
+    if (nv12)
+        reinterpret_cast<uint8_t*>(row)[i] = static_cast<uint8_t>(r);
+    else
+        reinterpret_cast<uint16_t*>(row)[i] = static_cast<uint16_t>(static_cast<int>(r) * 64);
+}
+
+__global__ void WarpLumaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeometry g, Upsampler u, Sampler sx,
+                               Sampler sy, YuvFrame out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.width || y >= g.height) return;
+    float f[5];
+    UpsampleFm(fm, g, u, x, y, f);
+    const Taps ta = MakeTaps(SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), g.width, g.height);
+    const Taps tb = MakeTaps(SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), g.width, g.height);
+    const float w0 = BilinearYuv(a.y, a.y_pitch, 1, 0, ta, g.nv12);
+    const float w1 = BilinearYuv(b.y, b.y_pitch, 1, 0, tb, g.nv12);
+    Store(Row(out.y, out.y_pitch, y), x, w0 * f[4] + w1 * (1.0f - f[4]), g.nv12);
+}
+
+__global__ void WarpChromaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeometry g, Upsampler u,
+                                 Sampler sx, Sampler sy, YuvFrame out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int cw = g.width / 2, chh = g.height / 2;
+    if (x >= cw || y >= chh) return;
+    float f[5];
+    UpsampleFm(fm, g, u, x, y, f);
+    const Taps ta = MakeTaps(SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), cw, chh);
+    const Taps tb = MakeTaps(SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), cw, chh);
+    char* o = Row(out.uv, out.uv_pitch, y);
+    for (int c = 0; c < 2; ++c) {
+        const float w0 = BilinearYuv(a.uv, a.uv_pitch, 2, c, ta, g.nv12);
+        const float w1 = BilinearYuv(b.uv, b.uv_pitch, 2, c, tb, g.nv12);
+        Store(o, 2 * x + c, w0 * f[4] + w1 * (1.0f - f[4]), g.nv12);
+    }
+}
+
+__device__ __forceinline__ float NetLuma(const float* p, size_t i, size_t plane) {
+    return 0.2126f * p[i] + 0.7152f * p[i + plane] + 0.0722f * p[i + 2 * plane];
+}
+
+__device__ __forceinline__ int HistBin(float v) {
+    v = fminf(fmaxf(v, 0.0f), 1.0f);
+    return min(static_cast<int>(v * kHistBins), kHistBins - 1);
+}
+
+__device__ __forceinline__ double WarpSum(double v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// One thread per pixel of the nw x nh crop; block histograms in shared memory.
+__global__ void PairStatsKernel(const float* a, const float* b, const float* fm, NetGeometry g, int bw, int bh,
+                                Sampler sx, Sampler sy, PairStatsRaw* out) {
+    __shared__ unsigned int ha[kHistBins], hb[kHistBins], hm[kMotionBins];
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const int nthreads = blockDim.x * blockDim.y;
+    for (int i = tid; i < kHistBins; i += nthreads) ha[i] = hb[i] = 0;
+    for (int i = tid; i < kMotionBins; i += nthreads) hm[i] = 0;
+    __syncthreads();
+
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    double raw = 0.0, warp = 0.0;
+    unsigned int inner = 0;
+    if (x < g.nw && y < g.nh) {
+        const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+        const size_t i = static_cast<size_t>(y) * g.pw + x;
+        atomicAdd(&ha[HistBin(NetLuma(a, i, plane))], 1u);
+        atomicAdd(&hb[HistBin(NetLuma(b, i, plane))], 1u);
+        if (x >= bw && x < g.nw - bw && y >= bh && y < g.nh - bh) {
+            const float f0x = fm[i], f0y = fm[i + plane], f1x = fm[i + 2 * plane], f1y = fm[i + 3 * plane];
+            const Taps t0 = MakeTaps(SampleCoord(x, f0x, sx), SampleCoord(y, f0y, sy), g.nw, g.nh);
+            const Taps t1 = MakeTaps(SampleCoord(x, f1x, sx), SampleCoord(y, f1y, sy), g.nw, g.nh);
+            float r = 0.0f, w = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                const float* pa = a + c * plane;
+                const float* pb = b + c * plane;
+                r += fabsf(pa[i] - pb[i]);
+                w += fabsf(Bilinear(pa, g.pw, t0) - Bilinear(pb, g.pw, t1));
+            }
+            raw = r;
+            warp = w;
+            inner = 1;
+            const float dx = f1x - f0x, dy = f1y - f0y;
+            const float mag = sqrtf(dx * dx + dy * dy) / static_cast<float>(g.nw);
+            atomicAdd(&hm[min(static_cast<int>(mag * (kMotionBins / kMotionMax)), kMotionBins - 1)], 1u);
+        }
+    }
+    raw = WarpSum(raw);
+    warp = WarpSum(warp);
+    for (int o = 16; o > 0; o >>= 1) inner += __shfl_down_sync(0xffffffffu, inner, o);
+    if ((tid & 31) == 0 && inner) {
+        atomicAdd(&out->raw_sum, raw);
+        atomicAdd(&out->warp_sum, warp);
+        atomicAdd(&out->inner, inner);
+    }
+    __syncthreads();
+    for (int i = tid; i < kHistBins; i += nthreads) {
+        if (ha[i]) atomicAdd(&out->hist_a[i], ha[i]);
+        if (hb[i]) atomicAdd(&out->hist_b[i], hb[i]);
+    }
+    for (int i = tid; i < kMotionBins; i += nthreads)
+        if (hm[i]) atomicAdd(&out->motion[i], hm[i]);
+}
+
+Sampler MakeSampler(int size) {
+    return {static_cast<float>(2.0 / (size > 1 ? size - 1 : 1)), static_cast<float>(size - 1)};
+}
+
+}  // namespace kdetail
+
+using namespace kdetail;
+
+void LaunchYuvToNet(const YuvFrame& src, const NetGeometry& g, YuvCoeffs c, float* out, cudaStream_t s) {
+    YuvToNetKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(src, g, c, out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,
+                     PairStatsRaw* out, cudaStream_t s) {
+    FILMFI_CUDA(cudaMemsetAsync(out, 0, sizeof(PairStatsRaw), s));
+    const int bh = std::max(2, static_cast<int>(0.02 * g.nh)), bw = std::max(2, static_cast<int>(0.02 * g.nw));
+    PairStatsKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, fm05, g, bw, bh,
+                                                                        MakeSampler(g.nw), MakeSampler(g.nh), out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchMotion(const float* fm05, const NetGeometry& g, float* v, cudaStream_t s) {
+    MotionKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(fm05, g.pw, g.ph, v);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& g, double t, int iters,
+                          float* out, cudaStream_t s) {
+    DeriveParams p;
+    p.nd = static_cast<float>(-(t - 0.5));
+    p.nt = static_cast<float>(-t);
+    p.omt = static_cast<float>(1.0 - t);
+    p.t = static_cast<float>(t);
+    p.iters = iters;
+    DeriveKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(fm05, v, g.pw, g.ph, MakeSampler(g.pw),
+                                                                    MakeSampler(g.ph), p, out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g,
+                   const YuvFrame& out, cudaStream_t s) {
+    // Flows are in network pixels; scaled to the plane's pixels (1/res for luma, 0.5/res for chroma).
+    const double inv_res = static_cast<double>(g.width) / g.nw;
+    Upsampler uy{static_cast<float>(g.nw) / static_cast<float>(g.width),
+                 static_cast<float>(g.nh) / static_cast<float>(g.height), static_cast<float>(inv_res)};
+    WarpLumaKernel<<<Grid(g.width, g.height), dim3(kBlockX, kBlockY), 0, s>>>(
+        a, b, fm, g, uy, MakeSampler(g.width), MakeSampler(g.height), out);
+    FILMFI_CUDA(cudaGetLastError());
+    const int cw = g.width / 2, chh = g.height / 2;
+    Upsampler uc{static_cast<float>(g.nw) / static_cast<float>(cw), static_cast<float>(g.nh) / static_cast<float>(chh),
+                 static_cast<float>(0.5 * inv_res)};
+    WarpChromaKernel<<<Grid(cw, chh), dim3(kBlockX, kBlockY), 0, s>>>(a, b, fm, g, uc, MakeSampler(cw),
+                                                                       MakeSampler(chh), out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------- camera-motion fit
+// Mirrors filmvfi/realtime.py, camera_fit. Positions and motions in network pixels. The fit and the
+// Gauss-Newton refinement run on a sampled grid of the inner area; the normal equations are summed
+// in double precision and solved by a one-thread kernel, so the whole fit stays on the stream.
+namespace kdetail {
+
+constexpr int kCamThreads = 256;
+
+__device__ __forceinline__ void CamBasis(int x, int y, int nw, int nh, float b[6]) {
+    const float xn = -1.0f + 2.0f * static_cast<float>(x) / static_cast<float>(nw - 1);
+    const float yn = -1.0f + 2.0f * static_cast<float>(y) / static_cast<float>(nh - 1);
+    b[0] = 1.0f;
+    b[1] = xn;
+    b[2] = yn;
+    b[3] = xn * xn;
+    b[4] = xn * yn;
+    b[5] = yn * yn;
+}
+
+// Sums a value over the warp into *dst (all threads of the warp must call it).
+__device__ __forceinline__ void WarpAdd(double v, double* dst) {
+    v = WarpSum(v);
+    if ((threadIdx.x & 31) == 0 && v != 0.0) atomicAdd(dst, v);
+}
+
+// Sums N per-thread values over a 1-D block of kCamThreads into dst[0..N-1]: float within the warp,
+// double across the warps, one atomic per value and block (all threads of the block must call it).
+template <int N>
+__device__ __forceinline__ void BlockAddN(const float (&v)[N], double* dst) {
+    constexpr int kWarps = kCamThreads / 32;
+    __shared__ double sh[kWarps][N];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int n = 0; n < N; ++n) {
+        float x = v[n];
+        for (int o = 16; o > 0; o >>= 1) x += __shfl_down_sync(0xffffffffu, x, o);
+        if (lane == 0) sh[warp][n] = static_cast<double>(x);
+    }
+    __syncthreads();
+    for (int n = threadIdx.x; n < N; n += blockDim.x) {
+        double sum = 0.0;
+        for (int w = 0; w < kWarps; ++w) sum += sh[w][n];
+        if (sum != 0.0) atomicAdd(dst + n, sum);
+    }
+}
+
+// Grid point k of the sampled inner area.
+struct CamGrid {
+    int x0, y0, step, gw, gh;
+};
+__device__ __forceinline__ bool GridPoint(const CamGrid& gr, int k, int* x, int* y) {
+    if (k >= gr.gw * gr.gh) return false;
+    *x = gr.x0 + (k % gr.gw) * gr.step;
+    *y = gr.y0 + (k / gr.gw) * gr.step;
+    return true;
+}
+
+// Scratch planes (pw x ph each): 0-2 luma, d/dx, d/dy of frame a; 3-5 of frame b; 6 error with the
+// network's flow; 7 error with the camera motion; 8 blend weight; 9 temporary.
+__global__ void CamLumaKernel(const float* a, const float* b, NetGeometry g, float* s) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.nw || y >= g.nh) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+    s[i] = NetLuma(a, i, plane);
+    s[3 * plane + i] = NetLuma(b, i, plane);
+}
+
+// Central differences with replicated borders (conv2d with [-0.5, 0, 0.5]).
+__global__ void CamGradKernel(NetGeometry g, float* s) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.nw || y >= g.nh) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+    const size_t row = static_cast<size_t>(y) * g.pw;
+    const int xl = max(x - 1, 0), xr = min(x + 1, g.nw - 1), yu = max(y - 1, 0), yd = min(y + 1, g.nh - 1);
+    for (int f = 0; f < 2; ++f) {
+        const float* l = s + 3 * f * plane;
+        s[(3 * f + 1) * plane + i] = -0.5f * l[row + xl] + 0.0f * l[i] + 0.5f * l[row + xr];
+        s[(3 * f + 2) * plane + i] =
+            -0.5f * l[static_cast<size_t>(yu) * g.pw + x] + 0.0f * l[i] + 0.5f * l[static_cast<size_t>(yd) * g.pw + x];
+    }
+}
+
+// IRLS pass: normal equations with Cauchy weights from the current coefficients (weight 1 before the
+// first solve); with coefficients also the inlier count and mask (residual < scale).
+__global__ void CamIrlsKernel(const float* fm, NetGeometry g, CamGrid gr, double scale, CamState* st,
+                              unsigned char* inl_mask) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    int x, y;
+    float acc[33] = {};
+    float ic[2] = {};  // inliers, points
+    if (GridPoint(gr, k, &x, &y)) {
+        const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+        float b[6];
+        CamBasis(x, y, g.nw, g.nh, b);
+        const double vx = static_cast<double>(fm[2 * plane + i] - fm[i]);
+        const double vy = static_cast<double>(fm[3 * plane + i] - fm[plane + i]);
+        double w = 1.0;
+        if (st->have_coef) {
+            double mx = 0, my = 0;
+            for (int q = 0; q < 6; ++q) {
+                mx += static_cast<double>(b[q]) * st->coef[q];
+                my += static_cast<double>(b[q]) * st->coef[6 + q];
+            }
+            const double r = sqrt((vx - mx) * (vx - mx) + (vy - my) * (vy - my)) / scale;
+            w = 1.0 / (1.0 + r * r);
+            ic[0] = r < 1.0 ? 1.0f : 0.0f;
+            inl_mask[k] = r < 1.0 ? 1 : 0;
+        }
+        const float wf = static_cast<float>(w), vxf = static_cast<float>(vx), vyf = static_cast<float>(vy);
+        int n = 0;
+        for (int p = 0; p < 6; ++p)
+            for (int q = p; q < 6; ++q) acc[n++] = wf * b[p] * b[q];
+        for (int p = 0; p < 6; ++p) {
+            acc[21 + p] = wf * b[p] * vxf;
+            acc[27 + p] = wf * b[p] * vyf;
+        }
+        ic[1] = 1.0f;
+    }
+    BlockAddN<33>(acc, st->acc);
+    BlockAddN<2>(ic, &st->inl);
+}
+
+// Gauss-Newton on the luma difference at t = 0.5 at the inlier points of the IRLS fit.
+// pass 0: histogram of |residual| (for its median), pass 1: normal equations with robust weights.
+__global__ void CamGnKernel(const float* s, NetGeometry g, CamGrid gr, int pass, CamState* st,
+                            const unsigned char* inl_mask) {
+    if (!st->valid) return;  // the same for the whole grid
+    __shared__ unsigned int hist[kCamResBins];
+    if (pass == 0) {
+        for (int i = threadIdx.x; i < kCamResBins; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+    }
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    int x, y;
+    float acc[90] = {};
+    if (GridPoint(gr, k, &x, &y) && inl_mask[k]) {
+        const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+        float b[6];
+        CamBasis(x, y, g.nw, g.nh, b);
+        float mx = 0, my = 0;
+        for (int q = 0; q < 6; ++q) {
+            mx += b[q] * static_cast<float>(st->coef[q]);
+            my += b[q] * static_cast<float>(st->coef[6 + q]);
+        }
+        const float px = static_cast<float>(x), py = static_cast<float>(y);
+        const float wx = static_cast<float>(g.nw - 1), wy = static_cast<float>(g.nh - 1);
+        const Taps ta = MakeTaps(fminf(wx, fmaxf(px - 0.5f * mx, 0.0f)), fminf(wy, fmaxf(py - 0.5f * my, 0.0f)),
+                                 g.nw, g.nh);
+        const Taps tb = MakeTaps(fminf(wx, fmaxf(px + 0.5f * mx, 0.0f)), fminf(wy, fmaxf(py + 0.5f * my, 0.0f)),
+                                 g.nw, g.nh);
+        const float res = Bilinear(s + 3 * plane, g.pw, tb) - Bilinear(s, g.pw, ta);
+        if (pass == 0) {
+            const int bin = min(static_cast<int>(fabsf(res) * (kCamResBins / kCamResMax)), kCamResBins - 1);
+            atomicAdd(&hist[bin], 1u);
+        } else {
+            const float jx = 0.5f * (Bilinear(s + 4 * plane, g.pw, tb) + Bilinear(s + plane, g.pw, ta));
+            const float jy = 0.5f * (Bilinear(s + 5 * plane, g.pw, tb) + Bilinear(s + 2 * plane, g.pw, ta));
+            const float r = res / static_cast<float>(st->sig);
+            const float rw = 1.0f / (1.0f + r * r);
+            float J[12];
+            for (int q = 0; q < 6; ++q) {
+                J[q] = b[q] * jx;
+                J[6 + q] = b[q] * jy;
+            }
+            int n = 0;
+            for (int p = 0; p < 12; ++p)
+                for (int q = p; q < 12; ++q) acc[n++] = rw * J[p] * J[q];
+            for (int p = 0; p < 12; ++p) acc[78 + p] = rw * J[p] * res;
+        }
+    }
+    if (pass == 1) {
+        BlockAddN<90>(acc, st->acc);
+    } else {
+        __syncthreads();
+        for (int i = threadIdx.x; i < kCamResBins; i += blockDim.x)
+            if (hist[i]) atomicAdd(&st->hist[i], hist[i]);
+    }
+}
+
+// Solves the symmetric system A x = rhs (n <= 12, upper triangle packed row by row) with a 1e-9 ridge
+// by Cholesky; returns false if it is not positive definite.
+__device__ bool CamSolve(const double* packed, int n, const double* rhs, double* x) {
+    double L[12][12];
+    int idx = 0;
+    double A[12][12];
+    for (int p = 0; p < n; ++p)
+        for (int q = p; q < n; ++q) A[p][q] = A[q][p] = packed[idx++];
+    for (int p = 0; p < n; ++p) A[p][p] += 1e-9;
+    for (int j = 0; j < n; ++j) {
+        double d = A[j][j];
+        for (int k = 0; k < j; ++k) d -= L[j][k] * L[j][k];
+        if (!(d > 0.0)) return false;
+        L[j][j] = sqrt(d);
+        for (int i = j + 1; i < n; ++i) {
+            double v = A[i][j];
+            for (int k = 0; k < j; ++k) v -= L[i][k] * L[j][k];
+            L[i][j] = v / L[j][j];
+        }
+    }
+    double z[12];
+    for (int i = 0; i < n; ++i) {
+        double v = rhs[i];
+        for (int k = 0; k < i; ++k) v -= L[i][k] * z[k];
+        z[i] = v / L[i][i];
+    }
+    for (int i = n - 1; i >= 0; --i) {
+        double v = z[i];
+        for (int k = i + 1; k < n; ++k) v -= L[k][i] * x[k];
+        x[i] = v / L[i][i];
+    }
+    return true;
+}
+
+enum CamStep { kIrlsSolve, kIrlsCheck, kMedian, kGnSolve };
+
+__global__ void CamStepKernel(CamState* st, int step, double min_inliers) {
+    if (step == kIrlsSolve) {
+        double cx[6], cy[6];
+        const bool ok = CamSolve(st->acc, 6, st->acc + 21, cx) && CamSolve(st->acc, 6, st->acc + 27, cy);
+        if (ok) {
+            for (int q = 0; q < 6; ++q) {
+                st->coef[q] = cx[q];
+                st->coef[6 + q] = cy[q];
+            }
+            st->have_coef = 1;
+        } else {
+            st->failed = 1;
+        }
+    } else if (step == kIrlsCheck) {
+        st->inliers = st->count > 0 ? st->inl / st->count : 0.0;
+        st->valid = !st->failed && st->have_coef && st->inliers >= min_inliers;
+    } else if (step == kMedian) {
+        // Lower median of |residual| (like torch.median), linear within the bin.
+        unsigned int n = 0;
+        for (int i = 0; i < kCamResBins; ++i) n += st->hist[i];
+        double med = 0;
+        if (n > 0) {
+            const double target = static_cast<double>((n - 1) / 2);
+            double cum = 0;
+            for (int i = 0; i < kCamResBins; ++i) {
+                const double c = st->hist[i];
+                if (c > 0 && cum + c > target) {
+                    med = (i + (target - cum + 0.5) / c) * (kCamResMax / kCamResBins);
+                    break;
+                }
+                cum += c;
+            }
+        }
+        st->sig = fmax(med, 1e-4) * 3.0;
+        for (int i = 0; i < kCamResBins; ++i) st->hist[i] = 0;
+    } else if (step == kGnSolve && st->valid) {
+        double rhs[12], d[12];
+        for (int p = 0; p < 12; ++p) rhs[p] = -st->acc[78 + p];
+        if (CamSolve(st->acc, 12, rhs, d)) {
+            // Coefficients are float in the reference between the Gauss-Newton steps.
+            for (int p = 0; p < 12; ++p)
+                st->coef[p] = static_cast<double>(static_cast<float>(static_cast<float>(st->coef[p]) + static_cast<float>(d[p])));
+        }
+    }
+    for (int i = 0; i < 90; ++i) st->acc[i] = 0;
+    st->inl = st->count = 0;
+}
+
+// Per pixel: luma error at t = 0.5 with the network's flow and with the camera motion, and whether the
+// camera motion is within `near_px` of the network's.
+__global__ void CamErrKernel(const float* fm, const float* s, NetGeometry g, Sampler sx, Sampler sy, float near_px,
+                             const CamState* st, float* e_net, float* e_cam, float* close) {
+    if (!st->valid) return;
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.nw || y >= g.nh) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+    float b[6];
+    CamBasis(x, y, g.nw, g.nh, b);
+    float gx = 0, gy = 0;
+    for (int q = 0; q < 6; ++q) {
+        gx += static_cast<float>(st->coef[q]) * b[q];
+        gy += static_cast<float>(st->coef[6 + q]) * b[q];
+    }
+    const float f0x = fm[i], f0y = fm[plane + i], f1x = fm[2 * plane + i], f1y = fm[3 * plane + i];
+    const float* y0 = s;
+    const float* y1 = s + 3 * plane;
+    const Taps n0 = MakeTaps(SampleCoord(x, f0x, sx), SampleCoord(y, f0y, sy), g.nw, g.nh);
+    const Taps n1 = MakeTaps(SampleCoord(x, f1x, sx), SampleCoord(y, f1y, sy), g.nw, g.nh);
+    const Taps c0 = MakeTaps(SampleCoord(x, -0.5f * gx, sx), SampleCoord(y, -0.5f * gy, sy), g.nw, g.nh);
+    const Taps c1 = MakeTaps(SampleCoord(x, 0.5f * gx, sx), SampleCoord(y, 0.5f * gy, sy), g.nw, g.nh);
+    e_net[i] = fabsf(Bilinear(y0, g.pw, n0) - Bilinear(y1, g.pw, n1));
+    e_cam[i] = fabsf(Bilinear(y0, g.pw, c0) - Bilinear(y1, g.pw, c1));
+    const float dx = (f1x - f0x) - gx, dy = (f1y - f0y) - gy;
+    close[i] = sqrtf(dx * dx + dy * dy) < near_px ? 1.0f : 0.0f;
+}
+
+// Box average of (2r+1) samples along x (dir 0) or y (dir 1), borders replicated.
+__global__ void CamBoxKernel(const float* in, float* out, NetGeometry g, int r, int dir, const CamState* st) {
+    if (!st->valid) return;
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.nw || y >= g.nh) return;
+    float sum = 0.0f;
+    for (int d = -r; d <= r; ++d) {
+        const int xx = dir == 0 ? min(max(x + d, 0), g.nw - 1) : x;
+        const int yy = dir == 1 ? min(max(y + d, 0), g.nh - 1) : y;
+        sum += in[static_cast<size_t>(yy) * g.pw + xx];
+    }
+    out[static_cast<size_t>(y) * g.pw + x] = sum / static_cast<float>(2 * r + 1);
+}
+
+// |luma a - its box average| (texture before its own box average), in place on `mean`.
+__global__ void CamTexKernel(const float* y0, float* mean, NetGeometry g, const CamState* st) {
+    if (!st->valid) return;
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.nw || y >= g.nh) return;
+    const size_t i = static_cast<size_t>(y) * g.pw + x;
+    mean[i] = fabsf(y0[i] - mean[i]);
+}
+
+// Blend weight before its box average: near the network's motion and at least as good, or (repeating
+// patterns, alias > 0) far from it, at least about as good and small against the texture.
+__global__ void CamUseKernel(const float* e_net, const float* e_cam, const float* tex, float* close, NetGeometry g,
+                             float alias, float alias_tex, const CamState* st) {
+    if (!st->valid) return;
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.nw || y >= g.nh) return;
+    const size_t i = static_cast<size_t>(y) * g.pw + x;
+    const bool is_near = close[i] > 0.5f;
+    const bool near_use = e_cam[i] <= e_net[i] * 1.05f + 1e-4f && is_near;
+    const bool far_use = alias > 0.0f && !is_near && e_cam[i] <= e_net[i] * alias + 1e-4f && e_cam[i] < alias_tex * tex[i];
+    close[i] = (near_use || far_use) ? 1.0f : 0.0f;
+}
+
+// Moves the flows towards the camera motion by the blend weight; sums the weight.
+__global__ void CamApplyKernel(float* fm, const float* use, NetGeometry g, CamState* st) {
+    if (!st->valid) return;
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    double u = 0;
+    if (x < g.nw && y < g.nh) {
+        const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+        float b[6];
+        CamBasis(x, y, g.nw, g.nh, b);
+        float gx = 0, gy = 0;
+        for (int q = 0; q < 6; ++q) {
+            gx += static_cast<float>(st->coef[q]) * b[q];
+            gy += static_cast<float>(st->coef[6 + q]) * b[q];
+        }
+        const float w = use[i];
+        fm[i] += w * (-0.5f * gx - fm[i]);
+        fm[plane + i] += w * (-0.5f * gy - fm[plane + i]);
+        fm[2 * plane + i] += w * (0.5f * gx - fm[2 * plane + i]);
+        fm[3 * plane + i] += w * (0.5f * gy - fm[3 * plane + i]);
+        u = w;
+    }
+    WarpAdd(u, &st->used);
+}
+
+}  // namespace kdetail
+
+size_t CameraScratchFloats(const NetGeometry& g) { return 11 * static_cast<size_t>(g.pw) * g.ph; }
+size_t CameraMaskBytes(const NetGeometry& g, const CameraParams& p) {
+    const int bh = std::max(2, static_cast<int>(0.02 * g.nh)), bw = std::max(2, static_cast<int>(0.02 * g.nw));
+    const size_t gw = (g.nw - 2 * bw + p.step - 1) / p.step, gh = (g.nh - 2 * bh + p.step - 1) / p.step;
+    return gw * gh;
+}
+
+void LaunchCameraFit(const float* net_a, const float* net_b, float* fm05, const NetGeometry& g, const CameraParams& p,
+                     CamState* st, float* scratch, unsigned char* mask, cudaStream_t s, bool apply) {
+    using namespace kdetail;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    const int bh = std::max(2, static_cast<int>(0.02 * g.nh)), bw = std::max(2, static_cast<int>(0.02 * g.nw));
+    CamGrid gr{bw, bh, p.step, (g.nw - 2 * bw + p.step - 1) / p.step, (g.nh - 2 * bh + p.step - 1) / p.step};
+    const int points = gr.gw * gr.gh;
+    const dim3 grid1((points + kCamThreads - 1) / kCamThreads), block1(kCamThreads);
+    const dim3 grid2 = Grid(g.nw, g.nh), block2(kBlockX, kBlockY);
+
+    FILMFI_CUDA(cudaMemsetAsync(st, 0, sizeof(CamState), s));
+    CamLumaKernel<<<grid2, block2, 0, s>>>(net_a, net_b, g, scratch);
+    CamGradKernel<<<grid2, block2, 0, s>>>(g, scratch);
+    for (int it = 0; it <= p.iters; ++it) {
+        CamIrlsKernel<<<grid1, block1, 0, s>>>(fm05, g, gr, p.scale, st, mask);
+        CamStepKernel<<<1, 1, 0, s>>>(st, it < p.iters ? kIrlsSolve : kIrlsCheck, p.min_inliers);
+    }
+    for (int it = 0; it < p.refine; ++it) {
+        CamGnKernel<<<grid1, block1, 0, s>>>(scratch, g, gr, 0, st, mask);
+        CamStepKernel<<<1, 1, 0, s>>>(st, kMedian, p.min_inliers);
+        CamGnKernel<<<grid1, block1, 0, s>>>(scratch, g, gr, 1, st, mask);
+        CamStepKernel<<<1, 1, 0, s>>>(st, kGnSolve, p.min_inliers);
+    }
+    if (!apply) {
+        FILMFI_CUDA(cudaGetLastError());
+        return;
+    }
+    float* e_net = scratch + 6 * plane;
+    float* e_cam = scratch + 7 * plane;
+    float* use = scratch + 8 * plane;
+    float* tmp = scratch + 9 * plane;
+    float* tex = scratch + 10 * plane;
+    CamErrKernel<<<grid2, block2, 0, s>>>(fm05, scratch, g, MakeSampler(g.nw), MakeSampler(g.nh),
+                                          static_cast<float>(p.near_px), st, e_net, e_cam, use);
+    const int r = p.win / 2;
+    auto box = [&](const float* in, float* out) {
+        CamBoxKernel<<<grid2, block2, 0, s>>>(in, tmp, g, r, 0, st);
+        CamBoxKernel<<<grid2, block2, 0, s>>>(tmp, out, g, r, 1, st);
+    };
+    box(e_net, e_net);
+    box(e_cam, e_cam);
+    if (p.alias > 0) {
+        box(scratch, tex);                                   // local mean of luma a
+        CamTexKernel<<<grid2, block2, 0, s>>>(scratch, tex, g, st);
+        box(tex, tex);
+    }
+    CamUseKernel<<<grid2, block2, 0, s>>>(e_net, e_cam, tex, use, g, static_cast<float>(p.alias),
+                                          static_cast<float>(p.alias_tex), st);
+    box(use, use);
+    CamApplyKernel<<<grid2, block2, 0, s>>>(fm05, use, g, st);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+}  // namespace filmfi

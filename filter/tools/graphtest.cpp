@@ -1,0 +1,1016 @@
+// filmfi_graphtest: builds LAV Splitter -> LAV Video -> [FilmFI] -> sink and checks the pass-through.
+//
+//   filmfi_graphtest compare <file> [--start s] [--frames n]
+//       Runs the graph once without and once with FilmFI (forced to pass-through) into a checking sink and compares
+//       media type, timestamps, flags, pixel checksums and side data (HDR10, HDR10+, Dolby
+//       Vision) frame by frame.
+//   filmfi_graphtest rate <file> [--start s] [--frames n] [--fps r] [--mode high]
+//       Checks the rate conversion: spacing and duration of the output frames, which source
+//       frame each one shows, side data. Output frames between source frames are interpolated
+//       or show one of the two source frames (cuts, failed pairs); in every mode except off at
+//       least 90 % must be interpolated (unless FILMFI_UNSURE=1; else the test turns that fallback
+//       off), in mode off none.
+//
+// --mode sets FILMFI_MODE (off, 1-5, custom) for every command; rate defaults to 5.
+//   filmfi_graphtest seek <file> [--start s] [--fps r]
+//       Seeks while running and cycles stop/run; checks that nothing hangs and the output
+//       restarts at the new position.
+//   filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fps display|r]
+//       Plays into madVR in a window so the OSD (Ctrl+J) can be checked by eye. The output rate
+//       follows the display unless --fps forces one.
+//
+// LAV is loaded directly from its DLLs (default: the copy shipped with MPC-HC), so it does not
+// have to be registered; FilmFI is loaded from filmfi.ax next to this program.
+#include <streams.h>
+
+#include <dvdmedia.h>
+#include <initguid.h>
+
+#include <psapi.h>
+#include <dbghelp.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+#include "../src/filmfi_filter.h"
+#include "../src/interpolator.h"
+#include "../src/settings.h"
+#include "../src/side_data.h"
+
+// {B98D13E7-55DB-4385-A33D-09FD1BA26338}
+DEFINE_GUID(CLSID_LAVSplitterSource, 0xb98d13e7, 0x55db, 0x4385, 0xa3, 0x3d, 0x09, 0xfd, 0x1b, 0xa2, 0x63, 0x38);
+// {EE30215D-164F-4A92-A4EB-9D4C13390F9F}
+DEFINE_GUID(CLSID_LAVVideo, 0xee30215d, 0x164f, 0x4a92, 0xa4, 0xeb, 0x9d, 0x4c, 0x13, 0x39, 0x0f, 0x9f);
+// {E1A8B82A-32CE-4B0D-BE0D-AA68C772E423}
+DEFINE_GUID(CLSID_madVR, 0xe1a8b82a, 0x32ce, 0x4b0d, 0xbe, 0x0d, 0xaa, 0x68, 0xc7, 0x72, 0xe4, 0x23);
+
+// BaseClasses expects these when linked into an executable.
+CFactoryTemplate g_Templates[1] = {};
+int g_cTemplates = 0;
+
+namespace {
+
+#define CHECK(expr)                                                                       \
+    do {                                                                                  \
+        HRESULT hr_ = (expr);                                                             \
+        if (FAILED(hr_)) {                                                                \
+            fwprintf(stderr, L"failed (0x%08lx): %hs\n", static_cast<unsigned long>(hr_), #expr); \
+            exit(2);                                                                      \
+        }                                                                                 \
+    } while (0)
+
+template <class T>
+struct ComPtr {
+    T* p = nullptr;
+    ~ComPtr() { if (p) p->Release(); }
+    T** operator&() { return &p; }
+    T* operator->() const { return p; }
+    operator T*() const { return p; }
+};
+
+bool g_checksums = true;  // off in the speed test: the byte-wise CRC of a 4K frame takes ~30 ms
+
+uint32_t Crc32(const BYTE* data, size_t n, uint32_t crc) {
+    static uint32_t table[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        init = true;
+    }
+    crc = ~crc;
+    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+}
+
+HRESULT LoadFromDll(const std::wstring& path, REFCLSID clsid, IBaseFilter** out) {
+    HMODULE dll = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!dll) return HRESULT_FROM_WIN32(GetLastError());
+    using GetClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
+    auto get = reinterpret_cast<GetClassObject>(GetProcAddress(dll, "DllGetClassObject"));
+    if (!get) return E_NOINTERFACE;
+    ComPtr<IClassFactory> factory;
+    HRESULT hr = get(clsid, IID_IClassFactory, reinterpret_cast<void**>(&factory));
+    if (FAILED(hr)) return hr;
+    return factory->CreateInstance(nullptr, IID_IBaseFilter, reinterpret_cast<void**>(out));
+}
+
+IPin* FindPin(IBaseFilter* f, PIN_DIRECTION dir, bool video_only) {
+    ComPtr<IEnumPins> pins;
+    if (FAILED(f->EnumPins(&pins))) return nullptr;
+    IPin* pin = nullptr;
+    while (pins->Next(1, &pin, nullptr) == S_OK) {
+        PIN_DIRECTION d;
+        pin->QueryDirection(&d);
+        bool ok = d == dir;
+        if (ok && video_only) {
+            ok = false;
+            ComPtr<IEnumMediaTypes> types;
+            AM_MEDIA_TYPE* mt = nullptr;
+            if (SUCCEEDED(pin->EnumMediaTypes(&types))) {
+                while (!ok && types->Next(1, &mt, nullptr) == S_OK) {
+                    ok = mt->majortype == MEDIATYPE_Video;
+                    DeleteMediaType(mt);
+                }
+            }
+        }
+        if (ok) return pin;
+        pin->Release();
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checking sink
+
+struct FrameRecord {
+    REFERENCE_TIME start = 0, stop = 0;
+    bool time_valid = false;
+    DWORD flags = 0;  // sync point, discontinuity
+    uint32_t crc = 0;
+    // side data: size and checksum per type (0 = absent)
+    size_t hdr = 0, cll = 0, hdr10p = 0, dovi_rpu = 0, dovi_meta = 0;
+    uint32_t side_crc = 0;
+};
+
+struct StreamInfo {
+    GUID subtype{};
+    LONG width = 0, height = 0;
+    REFERENCE_TIME avg_time = 0;
+    DWORD control_flags = 0;  // DXVA_ExtendedFormat bits from VIDEOINFOHEADER2
+    // Field by field: memcmp would also compare the uninitialised padding at the end.
+    bool operator==(const StreamInfo& o) const {
+        return subtype == o.subtype && width == o.width && height == o.height && avg_time == o.avg_time &&
+               control_flags == o.control_flags;
+    }
+};
+
+class SinkPin : public CRendererInputPin {
+public:
+    SinkPin(CBaseRenderer* r, HRESULT* hr) : CRendererInputPin(r, hr, L"In") {}
+    STDMETHODIMP GetAllocator(IMemAllocator** allocator) override {
+        if (!allocator) return E_POINTER;
+        CAutoLock lock(m_pLock);
+        if (!m_pAllocator) {
+            HRESULT hr = S_OK;
+            auto* a = new filmfi::SideDataAllocator(&hr);
+            a->AddRef();
+            m_pAllocator = a;
+        }
+        m_pAllocator->AddRef();
+        *allocator = m_pAllocator;
+        return S_OK;
+    }
+};
+
+class CheckSink : public CBaseRenderer {
+public:
+    CheckSink(HRESULT* hr, int max_frames)
+        : CBaseRenderer(GUID_NULL, NAME("check sink"), nullptr, hr), max_frames_(max_frames) {
+        done_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    }
+    ~CheckSink() override { CloseHandle(done_); }
+
+    CBasePin* GetPin(int n) override {
+        CAutoLock lock(&m_InterfaceLock);
+        if (n != 0) return nullptr;
+        if (!m_pInputPin) {
+            HRESULT hr = S_OK;
+            m_pInputPin = new SinkPin(this, &hr);
+        }
+        return m_pInputPin;
+    }
+
+    HRESULT CheckMediaType(const CMediaType* mt) override {
+        return filmfi::ParseFormat(*mt).valid ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+    }
+
+    HRESULT SetMediaType(const CMediaType* mt) override {
+        mt_ = *mt;
+        fmt_ = filmfi::ParseFormat(*mt);
+        info_.subtype = *mt->Subtype();
+        if (*mt->FormatType() == FORMAT_VideoInfo2) {
+            auto* v = reinterpret_cast<const VIDEOINFOHEADER2*>(mt->Format());
+            info_.width = v->bmiHeader.biWidth;
+            info_.height = v->bmiHeader.biHeight;
+            info_.avg_time = v->AvgTimePerFrame;
+            info_.control_flags = v->dwControlFlags;
+            visible_w_ = v->rcSource.right > v->rcSource.left ? v->rcSource.right - v->rcSource.left : v->bmiHeader.biWidth;
+            visible_h_ = v->rcSource.bottom > v->rcSource.top ? v->rcSource.bottom - v->rcSource.top : std::abs(v->bmiHeader.biHeight);
+        }
+        return S_OK;
+    }
+
+    // Records up to `limit` frames in total; done() is signalled when they are there.
+    void SetLimit(int limit) {
+        CAutoLock lock(&records_lock_);
+        max_frames_ = limit;
+        if (static_cast<int>(frames.size()) >= max_frames_) SetEvent(done_); else ResetEvent(done_);
+    }
+    std::vector<FrameRecord> Snapshot() {
+        CAutoLock lock(&records_lock_);
+        return frames;
+    }
+
+    HRESULT DoRenderSample(IMediaSample* s) override {
+        CAutoLock lock(&records_lock_);
+        ++total;
+        if (static_cast<int>(frames.size()) >= max_frames_) return S_OK;
+        AM_MEDIA_TYPE* changed = nullptr;
+        if (s->GetMediaType(&changed) == S_OK && changed) {
+            CMediaType mt(*changed);
+            DeleteMediaType(changed);
+            SetMediaType(&mt);
+            ++type_changes;
+        }
+        FrameRecord r;
+        r.time_valid = s->GetTime(&r.start, &r.stop) == S_OK;
+        r.flags = (s->IsSyncPoint() == S_OK ? 1 : 0) | (s->IsDiscontinuity() == S_OK ? 2 : 0);
+        BYTE* p = nullptr;
+        s->GetPointer(&p);
+        // Checksum over the visible area only, so different strides compare equal.
+        const size_t row = static_cast<size_t>(visible_w_) * fmt_.bytes_per_px;
+        uint32_t crc = 0;
+        if (g_checksums) {
+            for (int y = 0; y < visible_h_; ++y) crc = Crc32(p + static_cast<size_t>(y) * fmt_.stride, row, crc);
+            const BYTE* uv = p + static_cast<size_t>(fmt_.stride) * fmt_.height;
+            for (int y = 0; y < visible_h_ / 2; ++y) crc = Crc32(uv + static_cast<size_t>(y) * fmt_.stride, row, crc);
+        }
+        r.crc = crc;
+        // GRAPHTEST_DUMP=<dir>: writes output frames 20-24 as raw files (visible area, Y then CbCr).
+        // GRAPHTEST_DUMP_RANGE=first,count changes the frames; GRAPHTEST_DUMP_Y8=1 writes only the
+        // luma plane as 8 bit (for long motion measurements).
+        size_t dump_first = 20, dump_count = 5;
+        if (const char* r = getenv("GRAPHTEST_DUMP_RANGE")) sscanf_s(r, "%zu,%zu", &dump_first, &dump_count);
+        const char* y8 = getenv("GRAPHTEST_DUMP_Y8");
+        if (const char* dir = getenv("GRAPHTEST_DUMP"); dir && y8 && frames.size() >= dump_first &&
+                                                       frames.size() < dump_first + dump_count) {
+            char name[MAX_PATH];
+            sprintf_s(name, "%s\\frame_%04zu.y8", dir, frames.size());
+            FILE* f = nullptr;
+            if (fopen_s(&f, name, "wb") == 0 && f) {
+                const int w = visible_w_;
+                const bool eight = fmt_.bytes_per_px == 1;
+                std::vector<BYTE> line(w);
+                for (int y = 0; y < visible_h_; ++y) {
+                    const BYTE* src = p + static_cast<size_t>(y) * fmt_.stride;
+                    for (int x = 0; x < w; ++x)
+                        line[x] = eight ? src[x] : static_cast<BYTE>(reinterpret_cast<const uint16_t*>(src)[x] >> 8);
+                    fwrite(line.data(), 1, w, f);
+                }
+                fclose(f);
+            }
+        } else if (const char* dir = getenv("GRAPHTEST_DUMP"); dir && frames.size() >= dump_first &&
+                                                              frames.size() < dump_first + dump_count) {
+            char name[MAX_PATH];
+            sprintf_s(name, "%s\\frame_%03zu.yuv", dir, frames.size());
+            FILE* f = nullptr;
+            if (fopen_s(&f, name, "wb") == 0 && f) {
+                for (int y = 0; y < visible_h_; ++y) fwrite(p + static_cast<size_t>(y) * fmt_.stride, 1, row, f);
+                const BYTE* uvp = p + static_cast<size_t>(fmt_.stride) * fmt_.height;
+                for (int y = 0; y < visible_h_ / 2; ++y) fwrite(uvp + static_cast<size_t>(y) * fmt_.stride, 1, row, f);
+                fclose(f);
+            }
+        }
+
+        ComPtr<IMediaSideData> sd;
+        if (SUCCEEDED(s->QueryInterface(__uuidof(IMediaSideData), reinterpret_cast<void**>(&sd)))) {
+            struct { const GUID* g; size_t* n; } types[] = {
+                {&IID_MediaSideDataHDR, &r.hdr}, {&IID_MediaSideDataHDRContentLightLevel, &r.cll},
+                {&IID_MediaSideDataHDR10Plus, &r.hdr10p}, {&IID_MediaSideDataDOVIRPU, &r.dovi_rpu},
+                {&IID_MediaSideDataDOVIMetadataV2, &r.dovi_meta}};
+            for (auto& t : types) {
+                const BYTE* d = nullptr;
+                size_t n = 0;
+                if (SUCCEEDED(sd->GetSideData(*t.g, &d, &n)) && d) {
+                    *t.n = n;
+                    r.side_crc = Crc32(d, n, r.side_crc);
+                }
+            }
+            if (frames.empty() && r.hdr == sizeof(SideDataMasteringDisplay)) {
+                const BYTE* d = nullptr; size_t n = 0;
+                sd->GetSideData(IID_MediaSideDataHDR, &d, &n);
+                hdr_first = *reinterpret_cast<const SideDataMasteringDisplay*>(d);
+                have_hdr_first = true;
+            }
+            if (frames.empty() && r.cll == sizeof(SideDataLightLevel)) {
+                const BYTE* d = nullptr; size_t n = 0;
+                sd->GetSideData(IID_MediaSideDataHDRContentLightLevel, &d, &n);
+                cll_first = *reinterpret_cast<const SideDataLightLevel*>(d);
+                have_cll_first = true;
+            }
+        }
+        frames.push_back(r);
+        if (static_cast<int>(frames.size()) >= max_frames_) SetEvent(done_);
+        return S_OK;
+    }
+
+    HANDLE done() const { return done_; }
+
+    std::vector<FrameRecord> frames;
+    std::atomic<uint64_t> total{0};  // all frames received, also beyond the record limit
+    StreamInfo info_;
+    int type_changes = 0;
+    SideDataMasteringDisplay hdr_first{};
+    SideDataLightLevel cll_first{};
+    bool have_hdr_first = false, have_cll_first = false;
+
+private:
+    int max_frames_;
+    HANDLE done_;
+    CCritSec records_lock_;
+    CMediaType mt_;
+    filmfi::FrameFormat fmt_;
+    int visible_w_ = 0, visible_h_ = 0;
+};
+
+// ---------------------------------------------------------------------------------------------
+
+struct Options {
+    std::wstring mode, file;
+    std::wstring lav_dir = L"C:\\Program Files\\MPC-HC\\LAVFilters64";
+    std::wstring filmfi_path;
+    double start = 0;
+    int frames = 240;
+    double seconds = 20;
+    bool without = false;
+    std::wstring fps = L"60000/1001";  // forced output rate for the rate/seek tests; madvr: "display"
+    std::wstring filmfi_mode;          // FILMFI_MODE, empty: the filter's default (rate test: high)
+    double seek_every = 0;             // soak: random seek every n seconds (wall time), 0 = none
+    long fail_after = 0;               // FILMFI_TEST_FAIL_AFTER: simulated GPU error after n frames
+    double apply_at = 0;               // soak: at n s switch the stored network resolution and apply it (as the property page)
+};
+
+struct Graph {
+    ComPtr<IGraphBuilder> graph;
+    ComPtr<IBaseFilter> source, decoder, filmfi, renderer;
+};
+
+void BuildChain(const Options& o, Graph& g, IBaseFilter* renderer, bool with_filmfi) {
+    CHECK(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder, reinterpret_cast<void**>(&g.graph)));
+    CHECK(LoadFromDll(o.lav_dir + L"\\LAVSplitter.ax", CLSID_LAVSplitterSource, &g.source));
+    CHECK(LoadFromDll(o.lav_dir + L"\\LAVVideo.ax", CLSID_LAVVideo, &g.decoder));
+    CHECK(g.graph->AddFilter(g.source, L"LAV Splitter Source"));
+    ComPtr<IFileSourceFilter> fs;
+    CHECK(g.source->QueryInterface(IID_IFileSourceFilter, reinterpret_cast<void**>(&fs)));
+    CHECK(fs->Load(o.file.c_str(), nullptr));
+    CHECK(g.graph->AddFilter(g.decoder, L"LAV Video Decoder"));
+    CHECK(g.graph->AddFilter(renderer, L"Renderer"));
+
+    ComPtr<IPin> src_out, dec_in, dec_out, rend_in;
+    src_out.p = FindPin(g.source, PINDIR_OUTPUT, true);
+    dec_in.p = FindPin(g.decoder, PINDIR_INPUT, false);
+    dec_out.p = FindPin(g.decoder, PINDIR_OUTPUT, false);
+    rend_in.p = FindPin(renderer, PINDIR_INPUT, false);
+    if (!src_out || !dec_in || !dec_out || !rend_in) {
+        fwprintf(stderr, L"pins not found\n");
+        exit(2);
+    }
+    CHECK(g.graph->ConnectDirect(src_out, dec_in, nullptr));
+    if (with_filmfi) {
+        CHECK(LoadFromDll(o.filmfi_path, filmfi::CLSID_FilmFI, &g.filmfi));
+        CHECK(g.graph->AddFilter(g.filmfi, L"FilmFI"));
+        ComPtr<IPin> f_in, f_out;
+        f_in.p = FindPin(g.filmfi, PINDIR_INPUT, false);
+        f_out.p = FindPin(g.filmfi, PINDIR_OUTPUT, false);
+        CHECK(g.graph->ConnectDirect(dec_out, f_in, nullptr));
+        CHECK(g.graph->ConnectDirect(f_out, rend_in, nullptr));
+    } else {
+        CHECK(g.graph->ConnectDirect(dec_out, rend_in, nullptr));
+    }
+    if (o.start > 0) {
+        ComPtr<IMediaSeeking> seek;
+        CHECK(g.graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void**>(&seek)));
+        REFERENCE_TIME pos = static_cast<REFERENCE_TIME>(o.start * 1e7);
+        CHECK(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning));
+    }
+}
+
+const wchar_t* SubtypeName(const GUID& g) {
+    if (g.Data1 == 0x3231564E) return L"NV12";
+    if (g.Data1 == 0x30313050) return L"P010";
+    if (g.Data1 == 0x36313050) return L"P016";
+    if (g.Data1 == 0x32315659) return L"YV12";
+    return L"other";
+}
+
+struct RunResult {
+    std::vector<FrameRecord> frames;
+    StreamInfo info;
+    int type_changes = 0;
+    SideDataMasteringDisplay hdr{};
+    SideDataLightLevel cll{};
+    bool have_hdr = false, have_cll = false;
+    DWORD ms = 0;  // run time from start to the last frame
+};
+
+RunResult RunToSink(const Options& o, bool with_filmfi) {
+    HRESULT hr = S_OK;
+    auto* sink = new CheckSink(&hr, o.frames);
+    sink->AddRef();
+    RunResult res;
+    {
+        Graph g;
+        BuildChain(o, g, sink, with_filmfi);
+        ComPtr<IMediaFilter> mf;
+        CHECK(g.graph->QueryInterface(IID_IMediaFilter, reinterpret_cast<void**>(&mf)));
+        CHECK(mf->SetSyncSource(nullptr));  // no clock: render as fast as possible
+        ComPtr<IMediaControl> ctl;
+        ComPtr<IMediaEvent> ev;
+        CHECK(g.graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&ctl)));
+        CHECK(g.graph->QueryInterface(IID_IMediaEvent, reinterpret_cast<void**>(&ev)));
+        HANDLE ev_handle = nullptr;
+        ev->GetEventHandle(reinterpret_cast<OAEVENT*>(&ev_handle));
+        CHECK(ctl->Run());
+        HANDLE handles[2] = {sink->done(), ev_handle};
+        DWORD start = GetTickCount();
+        // GRAPHTEST_WAIT_MS: longest wait without progress (default 120 s; engine builds take longer)
+        DWORD wait_ms = 120000;
+        if (const char* w = getenv("GRAPHTEST_WAIT_MS")) wait_ms = static_cast<DWORD>(atol(w));
+        for (;;) {
+            DWORD w = WaitForMultipleObjects(2, handles, FALSE, wait_ms);
+            if (w == WAIT_OBJECT_0) break;
+            if (w == WAIT_OBJECT_0 + 1) {
+                long code;
+                LONG_PTR p1, p2;
+                bool end = false;
+                while (ev->GetEvent(&code, &p1, &p2, 0) == S_OK) {
+                    if (code == EC_COMPLETE || code == EC_ERRORABORT || code == EC_USERABORT) end = true;
+                    if (code == EC_ERRORABORT) fwprintf(stderr, L"graph error 0x%08lx\n", static_cast<unsigned long>(p1));
+                    ev->FreeEventParams(code, p1, p2);
+                }
+                if (end) break;
+                continue;
+            }
+            fwprintf(stderr, L"timeout\n");
+            break;
+        }
+        DWORD ms = GetTickCount() - start;
+        res.ms = ms;
+        ctl->Stop();
+        res.frames = sink->frames;
+        res.info = sink->info_;
+        res.type_changes = sink->type_changes;
+        res.hdr = sink->hdr_first;
+        res.have_hdr = sink->have_hdr_first;
+        res.cll = sink->cll_first;
+        res.have_cll = sink->have_cll_first;
+        wprintf(L"  %-8s %zu frames in %lu ms (%.1f fps)\n", with_filmfi ? L"FilmFI" : L"direct", res.frames.size(),
+                ms, ms ? res.frames.size() * 1000.0 / ms : 0.0);
+    }
+    sink->Release();
+    return res;
+}
+
+int Compare(const Options& o) {
+    wprintf(L"Decoding %zu frames from %.1f s (FilmFI forced to pass-through)\n", static_cast<size_t>(o.frames), o.start);
+    SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", L"1");  // below the source rate -> pass-through
+    RunResult a = RunToSink(o, false);
+    RunResult b = RunToSink(o, true);
+
+    auto print_info = [](const wchar_t* name, const RunResult& r) {
+        wprintf(L"  %-8s %s %ldx%ld, AvgTimePerFrame %lld, dwControlFlags 0x%08lx, type changes %d\n", name,
+                SubtypeName(r.info.subtype), r.info.width, r.info.height, r.info.avg_time,
+                static_cast<unsigned long>(r.info.control_flags), r.type_changes);
+    };
+    print_info(L"direct", a);
+    print_info(L"FilmFI", b);
+    if (b.have_hdr) {
+        wprintf(L"  HDR10 mastering: R %.4f,%.4f G %.4f,%.4f B %.4f,%.4f WP %.4f,%.4f L %.4f-%.0f cd/m2\n",
+                b.hdr.primary_x[2], b.hdr.primary_y[2], b.hdr.primary_x[0],
+                b.hdr.primary_y[0], b.hdr.primary_x[1], b.hdr.primary_y[1],
+                b.hdr.white_x, b.hdr.white_y, b.hdr.min_luminance,
+                b.hdr.max_luminance);
+    }
+    if (b.have_cll) wprintf(L"  MaxCLL %u, MaxFALL %u\n", b.cll.max_cll, b.cll.max_fall);
+
+    int errors = 0;
+    auto fail = [&](size_t i, const wchar_t* what) {
+        if (errors < 10) wprintf(L"  frame %zu: %s differs\n", i, what);
+        ++errors;
+    };
+    if (a.frames.size() != b.frames.size()) {
+        wprintf(L"  frame count differs: %zu vs %zu\n", a.frames.size(), b.frames.size());
+        ++errors;
+    }
+    if (!(a.info == b.info)) {
+        wprintf(L"  media type differs\n");
+        ++errors;
+    }
+    size_t with_hdr = 0, with_cll = 0, with_rpu = 0, with_meta = 0, with_hdr10p = 0;
+    for (size_t i = 0; i < std::min(a.frames.size(), b.frames.size()); ++i) {
+        const FrameRecord &x = a.frames[i], &y = b.frames[i];
+        if (x.time_valid != y.time_valid || x.start != y.start || x.stop != y.stop) fail(i, L"timestamp");
+        if (x.flags != y.flags) fail(i, L"sample flags");
+        if (x.crc != y.crc) fail(i, L"pixel checksum");
+        if (x.hdr != y.hdr || x.cll != y.cll || x.hdr10p != y.hdr10p || x.dovi_rpu != y.dovi_rpu ||
+            x.dovi_meta != y.dovi_meta || x.side_crc != y.side_crc)
+            fail(i, L"side data");
+        with_hdr += y.hdr > 0;
+        with_cll += y.cll > 0;
+        with_rpu += y.dovi_rpu > 0;
+        with_meta += y.dovi_meta > 0;
+        with_hdr10p += y.hdr10p > 0;
+    }
+    size_t direct_hdr = 0, direct_rpu = 0;
+    size_t direct_hdr10p = 0;
+    for (auto& x : a.frames) { direct_hdr += x.hdr > 0; direct_rpu += x.dovi_rpu > 0; direct_hdr10p += x.hdr10p > 0; }
+    wprintf(L"  side data on direct output: HDR10 %zu, HDR10+ %zu, DoVi RPU %zu of %zu frames\n", direct_hdr, direct_hdr10p,
+            direct_rpu, a.frames.size());
+    wprintf(L"  side data on FilmFI output: HDR10 %zu, CLL %zu, HDR10+ %zu, DoVi RPU %zu, DoVi metadata %zu of %zu frames\n",
+            with_hdr, with_cll, with_hdr10p, with_rpu, with_meta, b.frames.size());
+    wprintf(errors ? L"RESULT: %d differences\n" : L"RESULT: identical (%d differences)\n", errors);
+    return errors ? 1 : 0;
+}
+
+bool WaitForSink(IMediaEvent* ev, CheckSink* sink, DWORD timeout_ms) {
+    HANDLE ev_handle = nullptr;
+    ev->GetEventHandle(reinterpret_cast<OAEVENT*>(&ev_handle));
+    HANDLE handles[2] = {sink->done(), ev_handle};
+    for (;;) {
+        DWORD w = WaitForMultipleObjects(2, handles, FALSE, timeout_ms);
+        if (w == WAIT_OBJECT_0) return true;
+        if (w != WAIT_OBJECT_0 + 1) return false;
+        long code;
+        LONG_PTR p1, p2;
+        bool end = false;
+        while (ev->GetEvent(&code, &p1, &p2, 0) == S_OK) {
+            if (code == EC_COMPLETE || code == EC_ERRORABORT || code == EC_USERABORT) end = true;
+            if (code == EC_ERRORABORT) wprintf(L"  graph error 0x%08lx\n", static_cast<unsigned long>(p1));
+            ev->FreeEventParams(code, p1, p2);
+        }
+        if (end) return WaitForSingleObject(sink->done(), 0) == WAIT_OBJECT_0;
+    }
+}
+
+// Speed: source frames per second through the chain, without checksums, with and without FilmFI.
+int SpeedTest(const Options& o) {
+    g_checksums = false;
+    SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
+    SetEnvironmentVariableW(L"FILMFI_WAIT_ENGINES", L"1");
+    filmfi::Rational out = filmfi::CapRate(filmfi::ParseRate(o.fps), filmfi::Settings::Load().max_fps);
+    wprintf(L"Speed test: %d source frames from %.1f s -> %u/%u fps\n", o.frames, o.start, out.num, out.den);
+    RunResult ref = RunToSink(o, false);
+    if (ref.frames.size() < 3) { wprintf(L"RESULT: no frames\n"); return 1; }
+    const double src_fps = 1e7 / ref.info.avg_time;
+    Options o2 = o;
+    o2.frames = static_cast<int>((ref.frames.back().start - ref.frames.front().start) * out.value() / 1e7);
+    RunResult res = RunToSink(o2, true);
+    const double need = src_fps;  // source frames per second needed for real time
+    const double got = res.ms > 0 ? ref.frames.size() * 1000.0 / res.ms : 0;
+    wprintf(L"  decoder alone %.1f source fps, with FilmFI %.1f source fps (%.1f output fps); real time needs %.1f\n",
+            ref.ms > 0 ? ref.frames.size() * 1000.0 / ref.ms : 0, got, res.ms > 0 ? res.frames.size() * 1000.0 / res.ms : 0,
+            need);
+    wprintf(got >= need ? L"RESULT: faster than real time\n" : L"RESULT: slower than real time\n");
+    return got >= need ? 0 : 1;
+}
+
+// Rate conversion: output spacing, count, chosen source frame, side data.
+int RateTest(const Options& o) {
+    filmfi::Rational out = filmfi::CapRate(filmfi::ParseRate(o.fps), filmfi::Settings::Load().max_fps);  // as the filter does
+    SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
+    // Interpolate from the first frame on; GRAPHTEST_NO_WAIT=1 keeps the filter's behaviour during an
+    // engine build (source frames with the progress display).
+    if (!getenv("GRAPHTEST_NO_WAIT")) SetEnvironmentVariableW(L"FILMFI_WAIT_ENGINES", L"1");
+    // The fallback on unsure fast motion shows source frames on purpose: off unless FILMFI_UNSURE is
+    // set, and with it the 90 % rule below does not apply.
+    const bool unsure = GetEnvironmentVariableW(L"FILMFI_UNSURE", nullptr, 0) > 0 && filmfi::Settings::Load().unsure;
+    if (GetEnvironmentVariableW(L"FILMFI_UNSURE", nullptr, 0) == 0) SetEnvironmentVariableW(L"FILMFI_UNSURE", L"0");
+    wprintf(L"Rate test: %d source frames from %.1f s -> %u/%u fps\n", o.frames, o.start, out.num, out.den);
+    RunResult ref = RunToSink(o, false);  // source frames as reference
+    if (ref.frames.size() < 3) { wprintf(L"RESULT: no reference frames\n"); return 1; }
+    const double src_fps = 1e7 / ref.info.avg_time;
+    if (out.value() <= src_fps * 1.05) {
+        // Display not faster than the source: FilmFI must pass the frames through unchanged.
+        RunResult res = RunToSink(o, true);
+        int errors = 0;
+        for (size_t i = 0; i < std::min(res.frames.size(), ref.frames.size()); ++i) {
+            const FrameRecord &x = ref.frames[i], &y = res.frames[i];
+            if (x.start != y.start || x.stop != y.stop || x.crc != y.crc || x.side_crc != y.side_crc) ++errors;
+        }
+        if (res.frames.size() != ref.frames.size() || res.info.avg_time != ref.info.avg_time) ++errors;
+        wprintf(L"  %.3f fps display is not faster than the %.3f fps source: pass-through, %zu frames\n", out.value(),
+                src_fps, res.frames.size());
+        wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok, identical to the source (%d errors)\n", errors);
+        return errors ? 1 : 0;
+    }
+    const int expected = static_cast<int>((ref.frames.back().start - ref.frames.front().start) * out.value() / 1e7);
+    Options o2 = o;
+    o2.frames = expected;
+    RunResult res = RunToSink(o2, true);
+
+    int errors = 0;
+    auto fail = [&](const wchar_t* what, size_t i) { if (errors < 10) wprintf(L"  output %zu: %s\n", i, what); ++errors; };
+    const int64_t period = 10'000'000LL * out.den / out.num;
+    wprintf(L"  source %.3f fps, output AvgTimePerFrame %lld (expected %lld), %zu output frames\n", src_fps,
+            res.info.avg_time, period, res.frames.size());
+    if (res.info.avg_time < period - 1 || res.info.avg_time > period + 1) fail(L"AvgTimePerFrame", 0);
+    if (static_cast<int>(res.frames.size()) < expected) fail(L"too few output frames", res.frames.size());
+    size_t n = 0, repeats = 0, with_side = 0, interpolated = 0, between = 0, as_source = 0;
+    for (size_t i = 0; i < res.frames.size(); ++i) {
+        const FrameRecord& f = res.frames[i];
+        if (i > 0) {
+            const int64_t d = f.start - res.frames[i - 1].start;
+            if (d < period - 1 || d > period + 1) fail(L"irregular spacing", i);
+        }
+        if (f.stop - f.start < period - 1 || f.stop - f.start > period + 1) fail(L"wrong duration", i);
+        if ((f.flags & 2) != (i == 0 ? 2 : 0)) fail(L"discontinuity flag", i);
+        // expected content: nearer source frame
+        while (n + 1 < ref.frames.size() && ref.frames[n + 1].start <= f.start) ++n;
+        if (n + 1 >= ref.frames.size()) break;
+        const double phase = static_cast<double>(f.start - ref.frames[n].start) / (ref.frames[n + 1].start - ref.frames[n].start);
+        // Output frames on a source frame show it exactly. All others are interpolated, or show one
+        // of the two source frames (cut, mode), with that frame's side data; interpolated frames
+        // carry the side data of one of the two.
+        const FrameRecord &a = ref.frames[n], &b = ref.frames[n + 1];
+        if (phase < 1e-3) {
+            if (f.crc != a.crc) fail(L"shows the wrong source frame", i);
+        } else if (phase < 0.01 || phase > 0.99) {
+            // Within 1 % of a source frame (timestamps rounded to ms): that frame or an intermediate one.
+        } else {
+            ++between;
+            if (f.crc != a.crc && f.crc != b.crc) ++interpolated;
+            else if (a.crc != b.crc) ++as_source;
+        }
+        if (f.crc == a.crc || (f.crc != b.crc && f.side_crc == a.side_crc)) {
+            if (f.side_crc != a.side_crc) fail(L"side data not from the frame shown", i);
+        } else if (f.side_crc != b.side_crc) {
+            fail(L"side data not from the frame shown", i);
+        }
+        if (i > 0 && f.crc == res.frames[i - 1].crc) ++repeats;
+        with_side += f.hdr > 0;
+    }
+    wprintf(L"  %zu of %zu output frames lie between source frames: %zu interpolated, %zu show a source frame "
+            L"(cuts, failed pairs; mode %s); %zu repeat the previous output frame; HDR side data on %zu\n",
+            between, res.frames.size(), interpolated, as_source, o.filmfi_mode.c_str(), repeats, with_side);
+    // Every mode except off interpolates every shot (fixed strength); only cuts and failed pairs show a source frame.
+    if (o.filmfi_mode != L"off" && !unsure && between && interpolated * 10 < between * 9) fail(L"less than 90 % interpolated", 0);
+    if (o.filmfi_mode == L"off" && interpolated) fail(L"mode off: frames interpolated", 0);
+    wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
+    return errors ? 1 : 0;
+}
+
+// Seeking while running, stop/run cycles: no hang, output restarts at the new position.
+int SeekTest(const Options& o) {
+    SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
+    wprintf(L"Seek test from %.1f s at %s fps\n", o.start, o.fps.c_str());
+    HRESULT hr = S_OK;
+    auto* sink = new CheckSink(&hr, 60);
+    sink->AddRef();
+    int errors = 0;
+    {
+        Graph g;
+        BuildChain(o, g, sink, true);
+        ComPtr<IMediaFilter> mf;
+        ComPtr<IMediaControl> ctl;
+        ComPtr<IMediaEvent> ev;
+        ComPtr<IMediaSeeking> seek;
+        CHECK(g.graph->QueryInterface(IID_IMediaFilter, reinterpret_cast<void**>(&mf)));
+        CHECK(mf->SetSyncSource(nullptr));
+        CHECK(g.graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&ctl)));
+        CHECK(g.graph->QueryInterface(IID_IMediaEvent, reinterpret_cast<void**>(&ev)));
+        CHECK(g.graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void**>(&seek)));
+
+        struct Step { const wchar_t* what; double target; bool stop_first; };
+        const Step steps[] = {{L"start", -1, false},
+                              {L"seek forward while running", o.start + 300, false},
+                              {L"seek back while running", o.start + 30, false},
+                              {L"stop, seek, run", o.start + 600, true},
+                              {L"stop, run again (same position)", -1, true},
+                              {L"seek while running", o.start + 120, false}};
+        int total = 0;
+        for (const Step& st : steps) {
+            if (st.stop_first) CHECK(ctl->Stop());
+            if (st.target >= 0) {
+                REFERENCE_TIME pos = static_cast<REFERENCE_TIME>(st.target * 1e7);
+                CHECK(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning));
+            }
+            const size_t before = sink->Snapshot().size();
+            total = static_cast<int>(before) + 60;
+            sink->SetLimit(total);
+            DWORD t0 = GetTickCount();
+            if (st.stop_first || &st == &steps[0]) CHECK(ctl->Run());
+            const bool ok = WaitForSink(ev, sink, 30000);
+            auto frames = sink->Snapshot();
+            const FrameRecord* first = frames.size() > before ? &frames[before] : nullptr;
+            wprintf(L"  %-32s %s, %zu frames in %lu ms, first at %.3f s%s\n", st.what, ok ? L"ok" : L"TIMEOUT",
+                    frames.size() - before, GetTickCount() - t0, first ? first->start / 1e7 : -1.0,
+                    first && (first->flags & 2) ? L" (discontinuity)" : L"");
+            if (!ok) ++errors;
+            // after a seek the output starts near the target, relative to the new segment (0 = target)
+            if (first && st.target >= 0 && (first->start < -5'000'000 || first->start > 20'000'000)) {
+                wprintf(L"    first output not at the seek target\n");
+                ++errors;
+            }
+        }
+        DWORD t0 = GetTickCount();
+        ctl->Stop();
+        wprintf(L"  final stop in %lu ms\n", GetTickCount() - t0);
+    }
+    sink->Release();
+    wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
+    return errors ? 1 : 0;
+}
+
+double PrivateMB() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+    return pmc.PrivateUsage / 1048576.0;
+}
+
+// Long run: plays the file as fast as possible (no clock) for --seconds (0: to the end), with
+// optional random seeks. Fails on graph errors, a stall of 30 s, a slow stop or memory growth.
+int SoakTest(const Options& o) {
+    g_checksums = false;
+    SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
+    if (o.fail_after > 0) SetEnvironmentVariableW(L"FILMFI_TEST_FAIL_AFTER", std::to_wstring(o.fail_after).c_str());
+    HRESULT hr = S_OK;
+    auto* sink = new CheckSink(&hr, 0);  // counts frames, keeps no records
+    sink->AddRef();
+    int errors = 0;
+    {
+        Graph g;
+        BuildChain(o, g, sink, !o.without);
+        ComPtr<IMediaFilter> mf;
+        ComPtr<IMediaControl> ctl;
+        ComPtr<IMediaEvent> ev;
+        ComPtr<IMediaSeeking> seek;
+        ComPtr<filmfi::IFilmFIStatus> status;
+        CHECK(g.graph->QueryInterface(IID_IMediaFilter, reinterpret_cast<void**>(&mf)));
+        CHECK(mf->SetSyncSource(nullptr));
+        CHECK(g.graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&ctl)));
+        CHECK(g.graph->QueryInterface(IID_IMediaEvent, reinterpret_cast<void**>(&ev)));
+        CHECK(g.graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void**>(&seek)));
+        if (g.filmfi) g.filmfi->QueryInterface(filmfi::IID_IFilmFIStatus, reinterpret_cast<void**>(&status));
+        REFERENCE_TIME duration = 0;
+        seek->GetDuration(&duration);
+        if (o.start > 0) {
+            REFERENCE_TIME pos = static_cast<REFERENCE_TIME>(o.start * 1e7);
+            CHECK(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning));
+        }
+        wprintf(L"Soak test: %s, %.0f min file from %.0f s, %s, %s fps%s%s\n", o.without ? L"without FilmFI" : L"with FilmFI",
+                duration / 6e8, o.start, o.seconds > 0 ? (std::to_wstring(static_cast<int>(o.seconds)) + L" s").c_str() : L"to the end",
+                o.fps.c_str(), o.seek_every > 0 ? L", random seeks" : L"", o.fail_after > 0 ? L", simulated GPU error" : L"");
+        std::mt19937 rng(12345);
+        CHECK(ctl->Run());
+        const DWORD t0 = GetTickCount();
+        DWORD last_progress = t0, last_print = t0, last_seek = t0;
+        uint64_t last_count = 0;
+        double mem_ref = -1, mem_max = 0;
+        int seeks = 0;
+        bool complete = false;
+        bool o_apply_done = false;
+        HANDLE ev_handle = nullptr;
+        ev->GetEventHandle(reinterpret_cast<OAEVENT*>(&ev_handle));
+        auto print = [&](const wchar_t* tag) {
+            const double el = (GetTickCount() - t0) / 1000.0;
+            REFERENCE_TIME pos = 0;
+            seek->GetCurrentPosition(&pos);
+            filmfi::FilmFIStatus st;
+            if (status) status->GetStatus(&st);
+            wprintf(L"  %s %6.0f s: position %7.1f s, %llu output frames (%.1f/s), interpolated %llu, engine %d, "
+                    L"%.0f MB%s%s\n", tag, el, pos / 1e7, static_cast<unsigned long long>(sink->total.load()),
+                    el > 0 ? sink->total.load() / el : 0.0, static_cast<unsigned long long>(st.interpolated), st.engine,
+                    PrivateMB(), st.message[0] ? L", error: " : L"", st.message);
+        };
+        for (;;) {
+            if (WaitForSingleObject(ev_handle, 500) == WAIT_OBJECT_0) {
+                long code;
+                LONG_PTR p1, p2;
+                while (ev->GetEvent(&code, &p1, &p2, 0) == S_OK) {
+                    if (code == EC_COMPLETE) complete = true;
+                    if (code == EC_ERRORABORT || code == EC_USERABORT) {
+                        wprintf(L"  graph error 0x%08lx\n", static_cast<unsigned long>(p1));
+                        ++errors;
+                        complete = true;
+                    }
+                    ev->FreeEventParams(code, p1, p2);
+                }
+            }
+            const DWORD now = GetTickCount();
+            const uint64_t count = sink->total.load();
+            if (count != last_count) {
+                last_count = count;
+                last_progress = now;
+            } else if (now - last_progress > 30000) {
+                wprintf(L"  STALL: no output frame for 30 s\n");
+                ++errors;
+                break;
+            }
+            const double mem = PrivateMB();
+            if (mem_ref < 0 && now - t0 > 60000) mem_ref = mem;  // after warm-up (engines, buffers)
+            mem_max = std::max(mem_max, mem);
+            if (now - last_print >= 60000) {
+                print(L"at");
+                last_print = now;
+            }
+            if (complete) break;
+            if (o.seconds > 0 && now - t0 >= o.seconds * 1000) break;
+            if (o.apply_at > 0 && !o_apply_done && status && now - t0 >= o.apply_at * 1000) {
+                filmfi::Settings st = filmfi::Settings::LoadStored();
+                const double old = st.network_res;
+                st.network_res = old == 0.25 ? 0.1875 : 0.25;
+                st.Save();
+                const HRESULT ahr = status->ApplySettings();
+                st.network_res = old;
+                st.Save();  // restored; the running filter has read the switched value already
+                wprintf(L"  applied network %.3f from the stored settings: 0x%08lx\n", old == 0.5 ? 0.375 : 0.5,
+                        static_cast<unsigned long>(ahr));
+                if (FAILED(ahr)) ++errors;
+                o_apply_done = true;
+            }
+            if (o.seek_every > 0 && now - last_seek >= o.seek_every * 1000 && duration > 1200000000LL) {
+                std::uniform_real_distribution<double> d(0, duration / 1e7 - 60);
+                REFERENCE_TIME pos = static_cast<REFERENCE_TIME>(d(rng) * 1e7);
+                if (FAILED(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning))) {
+                    wprintf(L"  seek failed\n");
+                    ++errors;
+                }
+                ++seeks;
+                last_seek = now;
+                last_progress = now;
+            }
+        }
+        print(complete ? L"end" : L"stop");
+        // Stop must finish promptly even in the middle of interpolation.
+        struct StopArgs { IMediaControl* ctl; } args{ctl.p};
+        HANDLE th = CreateThread(nullptr, 0, [](void* p) -> DWORD { static_cast<StopArgs*>(p)->ctl->Stop(); return 0; },
+                                 &args, 0, nullptr);
+        const DWORD s0 = GetTickCount();
+        const bool stopped = WaitForSingleObject(th, 15000) == WAIT_OBJECT_0;
+        wprintf(L"  stop %s in %lu ms; %d seeks; memory after warm-up %.0f MB, peak %.0f MB, end %.0f MB\n",
+                stopped ? L"done" : L"HANGS", GetTickCount() - s0, seeks, mem_ref, mem_max, PrivateMB());
+        if (!stopped) {
+            ++errors;
+            wprintf(L"RESULT: stop hangs\n");
+            fflush(stdout);
+            TerminateProcess(GetCurrentProcess(), 3);
+        }
+        CloseHandle(th);
+        if (mem_ref > 0 && mem_max > mem_ref + 512) {
+            wprintf(L"  memory grew by %.0f MB\n", mem_max - mem_ref);
+            ++errors;
+        }
+        if (o.fail_after <= 0 && status) {
+            filmfi::FilmFIStatus st;
+            status->GetStatus(&st);
+            if (st.engine == 3) {
+                wprintf(L"  interpolation failed: %s\n", st.message);
+                ++errors;
+            }
+        }
+    }
+    sink->Release();
+    wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
+    return errors ? 1 : 0;
+}
+
+int PlayMadVR(const Options& o) {
+    if (!o.fps.empty() && o.fps != L"display") SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
+    ComPtr<IBaseFilter> madvr;
+    CHECK(CoCreateInstance(CLSID_madVR, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, reinterpret_cast<void**>(&madvr)));
+    Graph g;
+    BuildChain(o, g, madvr, !o.without);
+    ComPtr<IVideoWindow> vw;
+    if (SUCCEEDED(g.graph->QueryInterface(IID_IVideoWindow, reinterpret_cast<void**>(&vw)))) {
+        vw->put_Caption(const_cast<BSTR>(o.without ? L"graphtest: LAV -> madVR" : L"graphtest: LAV -> FilmFI -> madVR"));
+        vw->SetWindowPosition(40, 40, 1600, 900);
+    }
+    ComPtr<IMediaControl> ctl;
+    CHECK(g.graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&ctl)));
+    CHECK(ctl->Run());
+    wprintf(L"Playing for %.0f s (madVR OSD: Ctrl+J)\n", o.seconds);
+    DWORD end = GetTickCount() + static_cast<DWORD>(o.seconds * 1000);
+    while (GetTickCount() < end) {
+        MSG msg;
+        while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+        Sleep(10);
+    }
+    ctl->Stop();
+    if (vw) vw->put_Visible(OAFALSE);
+    return 0;
+}
+
+}  // namespace
+
+// Prints the call stack of an unhandled exception (needs the PDBs next to the binaries).
+LONG WINAPI CrashReport(EXCEPTION_POINTERS* ep) {
+    HANDLE process = GetCurrentProcess(), thread = GetCurrentThread();
+    fwprintf(stderr, L"CRASH: exception 0x%08lx at %p\n", ep->ExceptionRecord->ExceptionCode,
+             ep->ExceptionRecord->ExceptionAddress);
+    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+    SymInitialize(process, nullptr, TRUE);
+    CONTEXT ctx = *ep->ContextRecord;
+    STACKFRAME64 f{};
+    f.AddrPC.Offset = ctx.Rip;
+    f.AddrPC.Mode = AddrModeFlat;
+    f.AddrFrame.Offset = ctx.Rbp;
+    f.AddrFrame.Mode = AddrModeFlat;
+    f.AddrStack.Offset = ctx.Rsp;
+    f.AddrStack.Mode = AddrModeFlat;
+    for (int i = 0; i < 40 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, thread, &f, &ctx, nullptr,
+                                          SymFunctionTableAccess64, SymGetModuleBase64, nullptr); ++i) {
+        char buf[sizeof(SYMBOL_INFO) + 256] = {};
+        auto* sym = reinterpret_cast<SYMBOL_INFO*>(buf);
+        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym->MaxNameLen = 255;
+        DWORD64 disp = 0;
+        IMAGEHLP_LINE64 line{sizeof(line)};
+        DWORD ldisp = 0;
+        const bool has_sym = SymFromAddr(process, f.AddrPC.Offset, &disp, sym);
+        const bool has_line = SymGetLineFromAddr64(process, f.AddrPC.Offset, &ldisp, &line);
+        char mod[MAX_PATH] = "?";
+        if (DWORD64 base = SymGetModuleBase64(process, f.AddrPC.Offset))
+            GetModuleFileNameA(reinterpret_cast<HMODULE>(base), mod, MAX_PATH);
+        fprintf(stderr, "  %s!%s  %s:%lu\n", strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod,
+                has_sym ? sym->Name : "?", has_line ? line.FileName : "", has_line ? line.LineNumber : 0);
+    }
+    fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    SetUnhandledExceptionFilter(CrashReport);
+    if (argc < 3) {
+        fwprintf(stderr,
+                 L"usage: filmfi_graphtest compare <file> [--start s] [--frames n] [--lav dir]\n"
+                 L"       filmfi_graphtest rate <file> [--start s] [--frames n] [--fps 60000/1001] [--mode high]\n"
+                 L"       filmfi_graphtest speed <file> [--start s] [--frames n] [--fps 60000/1001]\n"
+                 L"       filmfi_graphtest seek <file> [--start s] [--fps 60000/1001]\n"
+                 L"       filmfi_graphtest soak <file> [--start s] [--seconds n|0] [--seek-every s] [--fail-after n] [--without]\n"
+                 L"       filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fps display|rate]\n");
+        return 2;
+    }
+    // prebuild <setting> [<fast motion 0|1>, default 1]: "Build engines now" of the
+    // property page (FILMFI_ENGINES applies).
+    if (std::wstring(argv[1]) == L"prebuild") {
+        const double res = _wtof(argv[2]);
+        const bool adaptive = argc <= 3 || _wtoi(argv[3]) != 0;
+        if (!filmfi::Interpolator::StartPrebuild(res, adaptive, 0, 0)) {
+            wprintf(L"RESULT: not started\n");
+            return 1;
+        }
+        std::string last;
+        for (;;) {
+            const auto st = filmfi::Interpolator::PrebuildState();
+            char line[256];
+            sprintf_s(line, "%d of %d done, %s %d %%", st.done, st.total, st.current.c_str(),
+                      static_cast<int>(st.progress * 100));
+            if (line != last) {
+                last = line;
+                printf("%s\n", line);
+                fflush(stdout);
+            }
+            if (!st.running) {
+                printf("RESULT: %s\n", st.error.empty() ? "ok" : st.error.c_str());
+                return st.error.empty() ? 0 : 1;
+            }
+            Sleep(2000);
+        }
+    }
+    Options o;
+    o.mode = argv[1];
+    o.file = argv[2];
+    bool fps_given = false;
+    for (int i = 3; i < argc; ++i) {
+        std::wstring a = argv[i];
+        if (a == L"--start" && i + 1 < argc) o.start = _wtof(argv[++i]);
+        else if (a == L"--frames" && i + 1 < argc) o.frames = _wtoi(argv[++i]);
+        else if (a == L"--seconds" && i + 1 < argc) o.seconds = _wtof(argv[++i]);
+        else if (a == L"--lav" && i + 1 < argc) o.lav_dir = argv[++i];
+        else if (a == L"--without") o.without = true;
+        else if (a == L"--fps" && i + 1 < argc) { o.fps = argv[++i]; fps_given = true; }
+        else if (a == L"--mode" && i + 1 < argc) o.filmfi_mode = argv[++i];
+        else if (a == L"--seek-every" && i + 1 < argc) o.seek_every = _wtof(argv[++i]);
+        else if (a == L"--fail-after" && i + 1 < argc) o.fail_after = _wtol(argv[++i]);
+        else if (a == L"--apply-at" && i + 1 < argc) o.apply_at = _wtof(argv[++i]);
+    }
+    if (o.filmfi_mode.empty() && o.mode == L"rate") o.filmfi_mode = L"high";
+    if (!o.filmfi_mode.empty()) SetEnvironmentVariableW(L"FILMFI_MODE", o.filmfi_mode.c_str());
+    if (o.mode == L"madvr" && !fps_given) o.fps = L"display";  // follow the display by default
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    o.filmfi_path = exe;
+    o.filmfi_path = o.filmfi_path.substr(0, o.filmfi_path.find_last_of(L'\\') + 1) + L"filmfi.ax";
+
+    CHECK(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    int rc = o.mode == L"madvr" ? PlayMadVR(o)
+             : o.mode == L"rate" ? RateTest(o)
+             : o.mode == L"speed" ? SpeedTest(o)
+             : o.mode == L"seek" ? SeekTest(o)
+             : o.mode == L"soak" ? SoakTest(o)
+                                 : Compare(o);
+    CoUninitialize();
+    return rc;
+}

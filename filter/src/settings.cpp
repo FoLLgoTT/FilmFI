@@ -1,0 +1,157 @@
+#include "settings.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cwchar>
+#include <string>
+
+namespace filmfi {
+
+namespace {
+
+constexpr wchar_t kKey[] = L"Software\\FilmFI";
+
+std::wstring Env(const wchar_t* name) {
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(name, buf, MAX_PATH);
+    return n && n < MAX_PATH ? std::wstring(buf) : std::wstring();
+}
+
+bool ReadString(HKEY key, const wchar_t* name, std::wstring* out) {
+    wchar_t buf[64];
+    DWORD size = sizeof(buf), type = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(buf), &size) != ERROR_SUCCESS ||
+        type != REG_SZ)
+        return false;
+    buf[std::min<size_t>(size / sizeof(wchar_t), 63)] = 0;
+    *out = buf;
+    return true;
+}
+
+bool ReadDword(HKEY key, const wchar_t* name, DWORD* out) {
+    DWORD size = sizeof(DWORD), type = 0;
+    return RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(out), &size) == ERROR_SUCCESS &&
+           type == REG_DWORD;
+}
+
+// Custom strength: kCustomMin..kCustomMax.
+double ValidCustom(double v, double fallback) { return v >= kCustomMin && v <= kCustomMax ? v : fallback; }
+
+double ValidRes(double r, double fallback) {
+    for (double v : kNetworkResolutions)
+        if (std::fabs(r - v) < 1e-6) return v;
+    return r >= 0.1 && r <= 1.0 ? r : fallback;  // other values for tests (needs matching models)
+}
+
+std::wstring Format(double v) {
+    wchar_t buf[32];
+    swprintf_s(buf, L"%g", v);
+    return buf;
+}
+
+}  // namespace
+
+Settings Settings::LoadStored() {
+    Settings s;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return s;
+    std::wstring v;
+    DWORD d = 0;
+    Mode m;
+    bool medium = false;
+    if (ReadString(key, L"Mode", &v) && ParseMode(v, &m, &medium)) s.mode = m;
+    if (ReadString(key, L"NetworkResolution", &v)) {
+        double r = _wtof(v.c_str());
+        // stored by versions with RIFE (0.5 / 0.375; IFRNet ran at half of them); since
+        // SettingsVersion 2 (20 Dec 2026) 0.5 and 0.375 are network settings of their own
+        DWORD version = 0;
+        ReadDword(key, L"SettingsVersion", &version);
+        if (version < 2) {
+            if (std::fabs(r - 0.5) < 1e-6) r = 0.25;
+            else if (std::fabs(r - 0.375) < 1e-6) r = 0.1875;
+        }
+        if (std::fabs(r - kFastNetworkRes) < 1e-6) r = 0.1875;   // dialog choice until 21 Dec 2026
+        s.network_res = ValidRes(r, s.network_res);
+    }
+    if (ReadString(key, L"MaxFps", &v)) {
+        // one of kMaxFpsChoices; others (50 and 48 of earlier versions) become 60
+        const double f = _wtof(v.c_str());
+        s.max_fps = 60.0;
+        for (double c : kMaxFpsChoices)
+            if (std::fabs(f - c) < 0.01) s.max_fps = c;
+    }
+    if (ReadDword(key, L"Log", &d)) s.log = d != 0;
+    if (ReadDword(key, L"LogPairs", &d)) s.log_pairs = d != 0;
+    if (ReadDword(key, L"AdaptiveResolution", &d)) s.adaptive_res = d != 0;
+    if (ReadDword(key, L"CameraFit", &d)) s.camera = d != 0;
+    if (ReadDword(key, L"UnsureFallback", &d)) s.unsure = d != 0;
+    if (ReadString(key, L"CustomStrength", &v)) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
+    if (medium) s.custom = 0.6;   // Medium (until 21 Dec 2026) is Custom 0.6
+    RegCloseKey(key);
+    return s;
+}
+
+Settings Settings::Load() {
+    Settings s = LoadStored();
+    Mode m;
+    bool medium = false;
+    if (std::wstring v = Env(L"FILMFI_MODE"); !v.empty() && ParseMode(v, &m, &medium)) s.mode = m;
+    if (std::wstring v = Env(L"FILMFI_NETWORK_RES"); !v.empty()) s.network_res = ValidRes(_wtof(v.c_str()), s.network_res);
+    if (std::wstring v = Env(L"FILMFI_MAX_FPS"); !v.empty()) {
+        const double f = _wtof(v.c_str());
+        if (f >= 24.0 && f <= 240.0) s.max_fps = f;
+    }
+    if (!Env(L"FILMFI_LOG_PAIRS").empty()) s.log_pairs = true;
+    if (std::wstring v = Env(L"FILMFI_ADAPTIVE_RES"); !v.empty()) s.adaptive_res = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_CAMERA"); !v.empty()) s.camera = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_UNSURE"); !v.empty()) s.unsure = v != L"0";
+    if (medium) s.custom = 0.6;
+    if (std::wstring v = Env(L"FILMFI_CUSTOM"); !v.empty()) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
+    return s;
+}
+
+bool Settings::Save() const {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    auto put_s = [&](const wchar_t* name, const std::wstring& v) {
+        return RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(v.c_str()),
+                              static_cast<DWORD>((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    };
+    auto put_d = [&](const wchar_t* name, DWORD v) {
+        return RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v)) == ERROR_SUCCESS;
+    };
+    const std::string name = ModeName(mode);
+    bool ok = put_s(L"Mode", std::wstring(name.begin(), name.end()));
+    ok &= put_s(L"NetworkResolution", Format(network_res));
+    ok &= put_d(L"SettingsVersion", 2);
+    ok &= put_s(L"MaxFps", Format(max_fps));
+    ok &= put_d(L"Log", log ? 1 : 0);
+    ok &= put_d(L"LogPairs", log_pairs ? 1 : 0);
+    ok &= put_d(L"AdaptiveResolution", adaptive_res ? 1 : 0);
+    ok &= put_d(L"CameraFit", camera ? 1 : 0);
+    ok &= put_d(L"UnsureFallback", unsure ? 1 : 0);
+    ok &= put_s(L"CustomStrength", Format(custom));
+    // values of earlier versions (per-shot modes, choice of motion network, static check, split mode)
+    for (const wchar_t* old : {L"FullStrengthSlow", L"CustomFast", L"CustomSlow", L"CustomAllShots", L"Model", L"StillObjects", L"MotionNetwork",
+                               L"LargeNetwork", L"CameraFullStrength", L"ShowObjectMask"})
+        RegDeleteValueW(key, old);
+    RegCloseKey(key);
+    return ok;
+}
+
+std::wstring Settings::DataDir() {
+    const std::wstring base = Env(L"LOCALAPPDATA");
+    return base.empty() ? std::wstring() : base + L"\\FilmFI";
+}
+
+std::wstring Settings::LogPath() const {
+    if (std::wstring v = Env(L"FILMFI_LOG"); !v.empty()) return v;
+    if (!log) return {};
+    const std::wstring dir = DataDir();
+    return dir.empty() ? std::wstring() : dir + L"\\filmfi.log";
+}
+
+}  // namespace filmfi

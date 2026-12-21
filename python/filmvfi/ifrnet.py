@@ -1,0 +1,105 @@
+"""IFRNet (Kong et al., CVPR 2022): flow + blend mask at network resolution, so warping and
+blending run at full resolution.
+
+IFRNet also predicts a residual image that is added after blending; it is left out here, because
+the filter derives other times from the t=0.5 flow and the residual belongs to one time only.
+Only IFRNet-L is kept (21 Dec 2026; IFRNet and IFRNet-S removed).
+Checkpoint: models/ifrnet/IFRNet_L_Vimeo90K.pth (trained on t=0.5 triplets).
+"""
+from __future__ import annotations
+
+import importlib, math, os
+
+import torch
+import torch.nn.functional as F
+
+VARIANTS = {"ifrnet-l": "IFRNet_L"}
+MODEL_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "models", "ifrnet")
+
+
+class Ifrnet:
+    def __init__(self, width: int, height: int, variant: str = "ifrnet-l", res: float = 1.0,
+                 device="cuda", fp16: bool = True):
+        self.device = torch.device(device)
+        self.dtype = torch.float16 if fp16 else torch.float32
+        self.w, self.h, self.res = width, height, res
+        self.nw, self.nh = round(width * res), round(height * res)
+        # pad to multiples of 16 (IFRNet's encoder works down to 1/16); 64 cost 6-11 % network time for nothing
+        self.pw, self.ph = math.ceil(self.nw / 16) * 16, math.ceil(self.nh / 16) * 16
+        self.pad = (0, self.pw - self.nw, 0, self.ph - self.nh)
+        name = VARIANTS[variant]
+        mod = importlib.import_module(f"filmvfi.ifrnet_arch.{name}")
+        net = mod.Model()
+        sd = torch.load(os.path.join(MODEL_DIR, f"{name}_Vimeo90K.pth"), map_location="cpu", weights_only=True)
+        net.load_state_dict(sd)
+        self.net = net.eval().to(self.device, self.dtype)
+
+    def small(self, img):
+        x = img.to(self.device, self.dtype)
+        if self.res != 1.0:
+            x = F.interpolate(x, size=(self.nh, self.nw), mode="bilinear", align_corners=False, antialias=True)
+        if any(self.pad):
+            x = F.pad(x, self.pad, mode="replicate")
+        return x
+
+    @torch.inference_mode()
+    def prepare(self, img: torch.Tensor):
+        return img, self.small(img), None
+
+    @torch.inference_mode()
+    def flow_mask(self, a, b, t: float):
+        """(1,5,ph,pw): F_t->0, F_t->1 in network pixels, mask for frame 0."""
+        x0, x1 = a[1], b[1]
+        # fixed_mean: subtract 0.5 instead of the pair's mean, so each frame's encoder output can be
+        # cached and reused for two pairs (as in the filter; no measurable quality difference).
+        mean = 0.5 if getattr(self, "fixed_mean", False) else torch.cat([x0, x1], 2).mean((1, 2, 3), keepdim=True)
+        embt = torch.full((1, 1, 1, 1), t, dtype=self.dtype, device=self.device)
+        return decode(self.net, self.net.encoder(x0 - mean), self.net.encoder(x1 - mean), embt)
+
+
+def decode(n, fa, fb, embt):
+    """IFRNet decoders from the encoder pyramids of both frames -> flows to t + mask (no residual)."""
+    up = lambda f: 2.0 * F.interpolate(f, scale_factor=2.0, mode="bilinear", align_corners=False)
+    o = n.decoder4(fa[3], fb[3], embt)
+    fl0, fl1, ft = o[:, 0:2], o[:, 2:4], o[:, 4:]
+    o = n.decoder3(ft, fa[2], fb[2], fl0, fl1)
+    fl0, fl1, ft = o[:, 0:2] + up(fl0), o[:, 2:4] + up(fl1), o[:, 4:]
+    o = n.decoder2(ft, fa[1], fb[1], fl0, fl1)
+    fl0, fl1, ft = o[:, 0:2] + up(fl0), o[:, 2:4] + up(fl1), o[:, 4:]
+    o = n.decoder1(ft, fa[0], fb[0], fl0, fl1)
+    fl0, fl1 = o[:, 0:2] + up(fl0), o[:, 2:4] + up(fl1)
+    return torch.cat([fl0, fl1, torch.sigmoid(o[:, 4:5])], 1)
+
+
+# ONNX wrappers for the filter (export_onnx.py):
+#   enc:  img (1,3,ph,pw) in [0,1] -> out: the four encoder levels, flattened and concatenated, fp16
+#   flow: img0, img1 (unused, not in the graph), t (1,1,1,1), f0, f1 (fp16) -> out (1,5,ph,pw)
+# The features pass between the two engines as fp16: TensorRT computes them in fp16 anyway, and
+# fp32 I/O cost a conversion of every feature set per pair (flow network 7.8 -> 6.9 ms at 960x400).
+class EncOnnx(torch.nn.Module):
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, img):
+        return torch.cat([f.reshape(-1) for f in self.net.encoder(img - 0.5)]).half()
+
+
+class FlowOnnx(torch.nn.Module):
+    def __init__(self, net, pw: int, ph: int):
+        super().__init__()
+        self.net = net
+        x = torch.zeros(1, 3, ph, pw, device=next(net.parameters()).device)
+        with torch.no_grad():
+            self.shapes = [tuple(f.shape) for f in net.encoder(x)]
+
+    def unpack(self, f):
+        out, at = [], 0
+        for s in self.shapes:
+            n = s[0] * s[1] * s[2] * s[3]
+            out.append(f[at:at + n].reshape(s).float())
+            at += n
+        return out
+
+    def forward(self, img0, img1, t, f0, f1):
+        return decode(self.net, self.unpack(f0), self.unpack(f1), t)

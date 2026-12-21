@@ -1,0 +1,185 @@
+// Connects the filter's output thread with the GPU core (filter/core) and the decision logic
+// (policy.h).
+//
+// Configure() prepares the core for a stream format: the TensorRT engines are loaded, or built on
+// the first start (a few minutes) in a background thread; until the core is ready the filter keeps
+// repeating source frames.
+//
+// Push() hands over every source frame in order. Each frame is uploaded and kept on the GPU; with
+// the previous frame it forms a pair, which is analysed at once (flow network, statistics, cut rule) and
+// passed to the ShotPolicy. With a fast-motion resolution (StreamFormat::fast_res) the core holds
+// a second, smaller network set, and the ResolutionSwitch picks the set for each pair from the
+// motion of the pair before. The decision for a pair is known once `kLookahead` further pairs have
+// been pushed (0: right after its analysis; at the end of the stream, Finish()). The filter holds the output frames of a pair
+// until then and renders them with Render() (intermediate frame) or RenderSource() (a source frame
+// from the GPU copy), then releases the pair with Done().
+//
+// Push/Render/Reset are called by the output thread only; Configure while the output thread is idle.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "kernels.h"  // Matrix
+#include "policy.h"
+#include "settings.h"
+
+namespace filmfi {
+
+class FilmCore;
+struct CoreConfig;
+
+struct StreamFormat {
+    int width = 0, height = 0;  // allocated frame size in pixels
+    bool nv12 = false;          // 8-bit NV12, else P010 (10-bit in 16-bit samples)
+    Matrix matrix = Matrix::BT709;
+    double network_res = 0.25;
+    double fast_res = 0;        // network setting for very fast motion (kFastNetworkRes), 0: none
+    // Same core (engines, buffers); the matrix can change without reloading.
+    bool SameCore(const StreamFormat& o) const {
+        return width == o.width && height == o.height && nv12 == o.nv12 && network_res == o.network_res &&
+               fast_res == o.fast_res;
+    }
+};
+
+const char* MatrixName(Matrix m);
+
+class Interpolator {
+public:
+    static constexpr int kLookahead = 0;  // pairs; a decision needs only its own pair
+
+    Interpolator();
+    ~Interpolator();  // cancels a running engine build
+    Interpolator(const Interpolator&) = delete;
+    Interpolator& operator=(const Interpolator&) = delete;
+
+    // Core configuration (models, engine folder, sizes) for a stream format; size: padded network size "WxH".
+    static CoreConfig MakeConfig(const StreamFormat& f, std::string* size);
+
+    // Building the engines ahead of playback (property page): in a background thread, for the
+    // network setting in the usual frame sizes (UHD and FHD, 16:9 and 2.40:1) plus the given one
+    // (the playing video, 0 for none). Missing engines are built, existing ones only loaded.
+    struct PrebuildStatus {
+        bool running = false;
+        int done = 0, total = 0;     // network sizes
+        std::string current;         // e.g. "IFRNet-L 720x416"
+        double progress = -1;        // of the current size, 0..1
+        std::string error;           // last error, or empty
+    };
+    static bool StartPrebuild(double network_res, bool adaptive, int extra_width, int extra_height);
+    static PrebuildStatus PrebuildState();
+
+    // Starts preparing the core for this format; keeps the current core if only the matrix or the
+    // mode changed (LAV adds the colour information with the first frame). The mode only changes
+    // between streams (start, seek), when no pairs are held. Returns false if this format cannot
+    // be interpolated.
+    bool Configure(const StreamFormat& f, const Settings& s);
+    // Description of the strength for the log.
+    std::string PolicyNote() const;
+    // State for the property page.
+    enum class State { Idle, Loading, Ready, Failed };
+    State state() const { return state_.load(); }
+    std::string last_error() const;
+    // Progress of a running engine build, 0..1; -1 if no engine is being built.
+    double BuildProgress() const { return state_.load() == State::Loading ? build_progress_.load() : -1.0; }
+    int network_width() const { return net_w_; }
+    // Network resolution of the fast-motion set (relative to this frame size), 0 if none.
+    double fast_res() const { return fast_res_; }
+    uint64_t pair_count() const { return pair_count_.load(); }
+    uint64_t fast_pair_count() const { return fast_count_.load(); }
+    int network_height() const { return net_h_; }
+    // Test hook: FILMFI_TEST_FAIL_AFTER=n makes the n-th Push fail like a CUDA error.
+    bool Ready() const { return state_.load() == State::Ready; }
+    // Waits while the engines are loading or building (tests); true if ready.
+    bool WaitReady(unsigned timeout_ms);
+    const StreamFormat& format() const { return fmt_; }
+    Mode mode() const { return mode_; }
+
+    // Forgets all frames and pairs (flush, new segment, dropped frame, end of stream).
+    void Reset();
+    // Stops interpolating and frees the GPU core (mode off, unsupported format); the next
+    // Configure sets it up again (cached engines load in about 0.1 s).
+    void Release();
+    // Upload + analysis of the next source frame. Layout: Y plane with `stride` bytes per row,
+    // CbCr plane right after it at the same stride. Returns the index of the new pair (previous
+    // pushed frame, this frame), -1 if the frame starts a new sequence, -2 on failure.
+    int64_t Push(uint64_t seq, const uint8_t* frame, int width, int height, int stride);
+    // End of the stream: all pushed pairs can be decided.
+    void Finish();
+    // Decision for a pair, once it is known.
+    bool Decided(int64_t pair, Decision* d);
+    // Intermediate frame at time t (0 < t < 1) of a pair, same layout as Push.
+    bool Render(int64_t pair, double t, uint8_t* dst, int stride);
+    // A pushed source frame from the GPU copy.
+    bool RenderSource(uint64_t seq, uint8_t* dst, int stride);
+    // The filter has output every frame of pairs <= pair.
+    void Done(int64_t pair);
+
+private:
+    void Shutdown();
+    void Fail(const char* what, const char* msg);
+    struct PairInfo;
+    const PairInfo* FindPair(int64_t pair) const;
+    struct Uploaded {
+        int slot = -1;
+        int pair_slot = -1;  // -1: no pair (first frame of a sequence)
+    };
+    // Upload, encoder and (with a previous frame) analysis of a frame into the next slots; throws.
+    Uploaded UploadFrame(const uint8_t* frame, int height, int stride);
+
+    std::thread loader_;
+    std::atomic<bool> cancel_{false};
+    std::atomic<State> state_{State::Idle};
+    std::atomic<double> build_progress_{-1.0};  // set by the loader thread while building
+    StreamFormat fmt_;
+    std::unique_ptr<FilmCore> core_;  // set by the loader thread before state_ becomes Ready
+    std::atomic<int> matrix_{0};      // wanted matrix (Matrix), applied by Push
+    Matrix core_matrix_ = Matrix::BT709;
+    Mode mode_ = Mode::Level3;
+    double custom_ = 0.6;             // Settings::custom
+    bool unsure_ = true;              // Settings::unsure
+    ShotPolicy policy_;
+    CutDetector cuts_;
+    ResolutionSwitch switch_;         // network set of the next pair
+    double fast_res_ = 0;
+    std::atomic<uint64_t> pair_count_{0}, fast_count_{0};
+    bool log_pairs_ = false;          // FILMFI_LOG_PAIRS: statistics and decision of every pair
+    bool camera_ = true;              // camera-motion fit per pair (Settings::camera)
+    bool final_ = false;              // Finish() called
+    mutable std::mutex err_mu_;
+    std::string last_error_;
+    int net_w_ = 0, net_h_ = 0;
+    long fail_after_ = 0, pushes_ = 0;
+    static constexpr int kMaxRetries = 2;
+    bool runtime_failed_ = false;   // failed during playback (push/render), not while loading
+    int runtime_failures_ = 0;      // for the current format
+    StreamFormat last_core_fmt_;
+
+    // GPU slots: frames needed by pairs that are not yet output plus the newest frame, and the pairs.
+    static constexpr int kFrameSlots = kLookahead + 5;
+    static constexpr int kPairSlots = kLookahead + 3;
+    struct PairInfo {
+        int64_t index = -1;
+        uint64_t a_seq = 0, b_seq = 0;
+        int a = -1, b = -1, slot = -1;
+        PairStats st;
+        bool cut = false;
+        int level = 0;                // network set (1: fast motion)
+        bool logged = false;
+    };
+    uint64_t frame_seq_[kFrameSlots] = {};
+    bool frame_valid_[kFrameSlots] = {};
+    std::vector<PairInfo> pairs_;     // not yet released, in order
+    int next_frame_ = 0;
+    int last_frame_ = -1;             // slot of the last pushed frame (-1: none since Reset)
+    uint64_t last_seq_ = 0;
+    int64_t next_pair_ = 0;           // index of the next pair (policy numbering)
+    int next_pair_slot_ = 0;
+};
+
+}  // namespace filmfi
