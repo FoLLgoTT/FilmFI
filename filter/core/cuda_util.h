@@ -1,0 +1,129 @@
+// Small CUDA helpers: error checks and owning device/host buffers.
+#pragma once
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+
+namespace filmfi {
+
+struct CoreError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+inline void CudaCheck(cudaError_t e, const char* what, const char* file, int line) {
+    if (e != cudaSuccess) {
+        throw CoreError(std::string(what) + " failed: " + cudaGetErrorString(e) + " (" + file + ":" +
+                        std::to_string(line) + ")");
+    }
+}
+
+#define FILMFI_CUDA(x) ::filmfi::CudaCheck((x), #x, __FILE__, __LINE__)
+
+// Device memory for n elements of T (not initialised).
+template <typename T>
+class DeviceBuffer {
+public:
+    DeviceBuffer() = default;
+    explicit DeviceBuffer(size_t n) { Alloc(n); }
+    ~DeviceBuffer() { Free(); }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+    DeviceBuffer(DeviceBuffer&& o) noexcept : p_(o.p_), n_(o.n_) { o.p_ = nullptr; o.n_ = 0; }
+    DeviceBuffer& operator=(DeviceBuffer&& o) noexcept {
+        if (this != &o) {
+            Free();
+            p_ = o.p_; n_ = o.n_;
+            o.p_ = nullptr; o.n_ = 0;
+        }
+        return *this;
+    }
+
+    void Alloc(size_t n) {
+        Free();
+        if (n) FILMFI_CUDA(cudaMalloc(reinterpret_cast<void**>(&p_), n * sizeof(T)));
+        n_ = n;
+    }
+    void Free() {
+        if (p_) cudaFree(p_);
+        p_ = nullptr;
+        n_ = 0;
+    }
+    T* get() const { return p_; }
+    size_t size() const { return n_; }
+    size_t bytes() const { return n_ * sizeof(T); }
+
+private:
+    T* p_ = nullptr;
+    size_t n_ = 0;
+};
+
+// Pitched device memory for a 2D plane (width in bytes x rows).
+class DevicePlane {
+public:
+    DevicePlane() = default;
+    ~DevicePlane() { Free(); }
+    DevicePlane(const DevicePlane&) = delete;
+    DevicePlane& operator=(const DevicePlane&) = delete;
+    DevicePlane(DevicePlane&& o) noexcept : p_(o.p_), pitch_(o.pitch_), width_bytes_(o.width_bytes_), rows_(o.rows_) {
+        o.p_ = nullptr;
+    }
+    DevicePlane& operator=(DevicePlane&& o) noexcept {
+        if (this != &o) {
+            Free();
+            p_ = o.p_; pitch_ = o.pitch_; width_bytes_ = o.width_bytes_; rows_ = o.rows_;
+            o.p_ = nullptr;
+        }
+        return *this;
+    }
+
+    void Alloc(size_t width_bytes, size_t rows) {
+        Free();
+        FILMFI_CUDA(cudaMallocPitch(&p_, &pitch_, width_bytes, rows));
+        width_bytes_ = width_bytes;
+        rows_ = rows;
+    }
+    void Free() {
+        if (p_) cudaFree(p_);
+        p_ = nullptr;
+    }
+    void* get() const { return p_; }
+    size_t pitch() const { return pitch_; }
+    size_t width_bytes() const { return width_bytes_; }
+    size_t rows() const { return rows_; }
+
+private:
+    void* p_ = nullptr;
+    size_t pitch_ = 0, width_bytes_ = 0, rows_ = 0;
+};
+
+// Page-locked host memory (fast, asynchronous copies).
+class PinnedBuffer {
+public:
+    PinnedBuffer() = default;
+    explicit PinnedBuffer(size_t bytes) { Alloc(bytes); }
+    ~PinnedBuffer() { Free(); }
+    PinnedBuffer(const PinnedBuffer&) = delete;
+    PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+
+    void Alloc(size_t bytes) {
+        Free();
+        if (bytes) FILMFI_CUDA(cudaMallocHost(&p_, bytes));
+        bytes_ = bytes;
+    }
+    void Free() {
+        if (p_) cudaFreeHost(p_);
+        p_ = nullptr;
+        bytes_ = 0;
+    }
+    void* get() const { return p_; }
+    size_t bytes() const { return bytes_; }
+
+private:
+    void* p_ = nullptr;
+    size_t bytes_ = 0;
+};
+
+}  // namespace filmfi

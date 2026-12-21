@@ -1,0 +1,543 @@
+#include "interpolator.h"
+
+#include <cstring>
+
+#include "filmfi_filter.h"  // Log; includes windows.h via the BaseClasses
+
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <mutex>
+#include <stdexcept>
+
+#include "film_core.h"
+
+namespace fs = std::filesystem;
+
+namespace filmfi {
+
+namespace {
+// The look-ahead slots are all taken: frames were pushed while nothing was output (the renderer
+// refused a frame, the graph is stopping). Not a GPU error: the history is dropped and the frame
+// goes the direct way; before 21 Dec 2026 it counted as a runtime failure, and after three of them
+// interpolation stayed off for the format.
+struct LookaheadFull : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+}  // namespace
+
+const char* MatrixName(Matrix m) {
+    return m == Matrix::BT2020 ? "BT.2020" : m == Matrix::BT709 ? "BT.709" : "BT.601";
+}
+
+namespace {
+
+constexpr int kPadMultiple = 16;    // IFRNet needs multiples of 16 (its encoder works down to 1/16)
+
+fs::path ModuleDir() {
+    HMODULE h = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&ModuleDir), &h);
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(h, path, MAX_PATH);
+    return n ? fs::path(path).parent_path() : fs::path();
+}
+
+fs::path EnvPath(const wchar_t* name) {
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(name, buf, MAX_PATH);
+    return n && n < MAX_PATH ? fs::path(buf) : fs::path();
+}
+
+// TensorRT DLLs: next to filmfi.ax (installation), else the SDK used for the build (development).
+fs::path TensorRtDir() {
+    if (fs::path p = EnvPath(L"FILMFI_TENSORRT"); !p.empty()) return p;
+    if (fs::path p = ModuleDir(); fs::exists(p / "nvinfer_10.dll")) return p;
+    return fs::path(FILMFI_TENSORRT_DEV_DIR);
+}
+
+fs::path ModelDir() {
+    if (fs::path p = EnvPath(L"FILMFI_MODELS"); !p.empty()) return p;
+    if (fs::path p = ModuleDir() / "models"; fs::exists(p)) return p;
+    return fs::path(FILMFI_MODELS_DEV_DIR);
+}
+
+fs::path EngineDir() {
+    if (fs::path p = EnvPath(L"FILMFI_ENGINES"); !p.empty()) return p;
+    return EnvPath(L"LOCALAPPDATA") / "FilmFI" / "engines";
+}
+
+// The filter links TensorRT with delay loading, so a missing TensorRT never stops filmfi.ax from
+// loading. The DLLs are loaded here by full path; the delay-load helper then finds them by name.
+// The builder resource DLL for this GPU is loaded too: TensorRT looks it up by name only.
+bool LoadTensorRt(std::string* err) {
+    static std::mutex mu;
+    static int result = -1;
+    static std::string error;
+    std::lock_guard<std::mutex> lock(mu);
+    if (result < 0) {
+        const fs::path dir = TensorRtDir();
+        result = 1;
+        for (const char* name : {"nvinfer_10.dll", "nvonnxparser_10.dll"}) {
+            if (!LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
+                error = "cannot load " + (dir / name).string() + " (error " + std::to_string(GetLastError()) + ")";
+                result = 0;
+                break;
+            }
+        }
+        if (result) {
+            int dev = 0;
+            cudaDeviceProp p{};
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+                const std::string sm = "nvinfer_builder_resource_sm" + std::to_string(p.major) + std::to_string(p.minor) + "_10.dll";
+                for (const std::string& name : {sm, std::string("nvinfer_builder_resource_ptx_10.dll")})
+                    if (fs::exists(dir / name)) LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            } else {
+                error = "no CUDA device";
+                result = 0;
+            }
+        }
+        Log("TensorRT from %s: %s", dir.string().c_str(), result ? "loaded" : error.c_str());
+    }
+    if (!result && err) *err = error;
+    return result == 1;
+}
+
+}  // namespace
+
+// Encoder and flow model files exist.
+static bool HaveModels(const std::string& enc, const std::string& flow) { return fs::exists(enc) && fs::exists(flow); }
+
+CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size) {
+    const double res = FrameNetworkRes(f.width, f.network_res);
+    const auto sized = [&](double r) {
+        return std::to_string(PaddedNetworkSize(f.width, r, kPadMultiple)) + "x" +
+               std::to_string(PaddedNetworkSize(f.height, r, kPadMultiple));
+    };
+    *size = sized(res);
+    const fs::path models = ModelDir();
+    CoreConfig cfg;
+    cfg.width = f.width;
+    cfg.height = f.height;
+    cfg.res = res;
+    cfg.nv12 = f.nv12;
+    cfg.matrix = f.matrix;
+    const std::string prefix = "ifrnetl";   // IFRNet-L, export_onnx.py (models/onnx/ifrnetl_{enc,flow}_<size>.onnx)
+    cfg.enc_onnx = (models / (prefix + "_enc_" + *size + ".onnx")).string();
+    cfg.flow_onnx = (models / (prefix + "_flow_" + *size + ".onnx")).string();
+    cfg.engine_dir = EngineDir().string();
+    cfg.slots = kFrameSlots;
+    cfg.pairs = kPairSlots;
+    // Second network set for very fast motion; only below the set resolution, and only with models.
+    if (f.fast_res > 0) {
+        const double fres = FrameNetworkRes(f.width, f.fast_res);
+        if (fres < res) {
+            const std::string fsize = sized(fres);
+            cfg.fast_enc_onnx = (models / (prefix + "_enc_" + fsize + ".onnx")).string();
+            cfg.fast_flow_onnx = (models / (prefix + "_flow_" + fsize + ".onnx")).string();
+            if (HaveModels(cfg.fast_enc_onnx, cfg.fast_flow_onnx)) cfg.fast_res = fres;
+        }
+    }
+    return cfg;
+}
+
+// ---- Building the engines ahead of playback (property page) ----
+
+namespace {
+
+struct PrebuildShared {
+    std::mutex mu;
+    Interpolator::PrebuildStatus st;
+    std::vector<StreamFormat> todo;
+};
+PrebuildShared& Prebuild() {
+    static PrebuildShared s;
+    return s;
+}
+
+// The thread holds a reference on filmfi.ax, so that the player cannot unload it while building.
+DWORD WINAPI PrebuildThread(void*) {
+    PrebuildShared& ps = Prebuild();
+    std::vector<StreamFormat> todo;
+    {
+        std::lock_guard<std::mutex> lock(ps.mu);
+        todo = ps.todo;
+    }
+    std::string err;
+    if (!LoadTensorRt(&err)) {
+        std::lock_guard<std::mutex> lock(ps.mu);
+        ps.st.error = err;
+        todo.clear();
+    }
+    for (size_t i = 0; i < todo.size(); ++i) {
+        std::string size;
+        CoreConfig cfg = Interpolator::MakeConfig(todo[i], &size);
+        const std::string name = "IFRNet-L " + size +
+                                 (cfg.fast_res > 0 ? " + fast motion" : "");
+        {
+            std::lock_guard<std::mutex> lock(ps.mu);
+            ps.st.current = name;
+            ps.st.progress = 0;
+        }
+        try {
+            if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) throw CoreError("no model for " + size);
+            cfg.build.progress = [&ps](double f) {
+                std::lock_guard<std::mutex> lock(ps.mu);
+                ps.st.progress = f;
+            };
+            Log("engine prebuild: %s (%dx%d)", name.c_str(), todo[i].width, todo[i].height);
+            FilmCore core;  // loads the engines, building those that are missing
+            core.Init(cfg, [](const std::string& m) { Log("%s", m.c_str()); });
+        } catch (const std::exception& e) {
+            Log("engine prebuild: %s failed: %s", name.c_str(), e.what());
+            std::lock_guard<std::mutex> lock(ps.mu);
+            ps.st.error = name + ": " + e.what();
+        }
+        std::lock_guard<std::mutex> lock(ps.mu);
+        ps.st.done = static_cast<int>(i) + 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(ps.mu);
+        ps.st.running = false;
+        ps.st.current.clear();
+        ps.st.progress = -1;
+    }
+    Log("engine prebuild finished");
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&PrebuildThread), &self);
+    FreeLibraryAndExitThread(self, 0);
+}
+
+}  // namespace
+
+bool Interpolator::StartPrebuild(double network_res, bool adaptive, int extra_width, int extra_height) {
+    PrebuildShared& ps = Prebuild();
+    std::lock_guard<std::mutex> lock(ps.mu);
+    if (ps.st.running) return false;
+    // The usual sizes (UHD and FHD, 16:9 and 2.40:1) and the playing video's; one entry per network size.
+    std::vector<std::pair<int, int>> sizes = {{3840, 2160}, {3840, 1600}, {1920, 1080}, {1920, 800}};
+    if (extra_width > 0 && extra_height > 0) sizes.insert(sizes.begin(), {extra_width & ~1, extra_height & ~1});
+    std::vector<StreamFormat> todo;
+    std::vector<std::string> seen;
+    for (const auto& [w, h] : sizes) {
+        StreamFormat f;
+        f.width = w;
+        f.height = h;
+        f.network_res = network_res;
+        f.fast_res = adaptive ? kFastNetworkRes : 0.0;
+        std::string size;
+        const CoreConfig cfg = MakeConfig(f, &size);
+        size += "|" + cfg.fast_flow_onnx;
+        if (std::find(seen.begin(), seen.end(), size) != seen.end()) continue;
+        seen.push_back(size);
+        todo.push_back(f);
+    }
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&PrebuildThread), &self))
+        return false;
+    ps.todo = todo;
+    ps.st = PrebuildStatus();
+    ps.st.running = true;
+    ps.st.total = static_cast<int>(todo.size());
+    HANDLE t = CreateThread(nullptr, 0, PrebuildThread, nullptr, 0, nullptr);
+    if (!t) {
+        ps.st.running = false;
+        FreeLibrary(self);
+        return false;
+    }
+    CloseHandle(t);
+    return true;
+}
+
+Interpolator::PrebuildStatus Interpolator::PrebuildState() {
+    PrebuildShared& ps = Prebuild();
+    std::lock_guard<std::mutex> lock(ps.mu);
+    return ps.st;
+}
+
+Interpolator::Interpolator() = default;
+
+Interpolator::~Interpolator() { Shutdown(); }
+
+void Interpolator::Release() {
+    if (state_.load() != State::Idle) Log("interpolation: core released");
+    Shutdown();
+    fmt_ = StreamFormat();
+}
+
+void Interpolator::Shutdown() {
+    cancel_ = true;
+    if (loader_.joinable()) loader_.join();
+    cancel_ = false;
+    core_.reset();
+    state_ = State::Idle;
+    Reset();
+}
+
+void Interpolator::Fail(const char* what, const char* msg) {
+    Log("interpolation off: %s: %s", what, msg);
+    if (std::strcmp(what, "push") == 0 || std::strcmp(what, "render") == 0) {
+        runtime_failed_ = true;
+        ++runtime_failures_;
+    }
+    {
+        std::lock_guard<std::mutex> lock(err_mu_);
+        last_error_ = std::string(what) + ": " + msg;
+    }
+    state_ = State::Failed;
+}
+
+std::string Interpolator::last_error() const {
+    std::lock_guard<std::mutex> lock(err_mu_);
+    return last_error_;
+}
+
+std::string Interpolator::PolicyNote() const {
+    char buf[64] = "";
+    if (mode_ != Mode::Off)
+        sprintf_s(buf, " (strength %.2f%s)", ModeStrength(mode_, custom_), unsure_ ? ", fallback on unsure fast motion" : "");
+    return buf;
+}
+
+bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
+    log_pairs_ = s.log_pairs;
+    camera_ = s.camera;
+    {
+        wchar_t buf[32];
+        fail_after_ = GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_AFTER", buf, 32) ? _wtol(buf) : 0;
+        pushes_ = 0;
+    }
+    // After an error during playback the core is rebuilt at the next stream start or seek, at most
+    // kMaxRetries times per format (a broken CUDA context fails every time).
+    if (state_.load() == State::Failed && runtime_failed_ && f.SameCore(fmt_) && runtime_failures_ <= kMaxRetries) {
+        Log("interpolation: restarting the core after an error (%d of %d)", runtime_failures_, kMaxRetries);
+        Shutdown();
+        fmt_ = StreamFormat();  // forces the full set-up below
+    }
+    if (state_.load() != State::Idle && f.SameCore(fmt_)) {
+        if (f.matrix != fmt_.matrix) Log("interpolation: matrix %s", MatrixName(f.matrix));
+        fmt_.matrix = f.matrix;
+        matrix_ = static_cast<int>(f.matrix);
+        if ((s.mode != mode_ || s.custom != custom_ || s.unsure != unsure_) && pairs_.empty()) {
+            mode_ = s.mode;
+            custom_ = s.custom;
+            unsure_ = s.unsure;
+            policy_ = ShotPolicy(mode_, custom_, kLookahead, unsure_);
+            Log("interpolation: mode %s%s", ModeName(mode_), PolicyNote().c_str());
+        }
+        return state_.load() != State::Failed;
+    }
+    Shutdown();
+    if (!f.SameCore(last_core_fmt_)) runtime_failures_ = 0;
+    last_core_fmt_ = f;
+    runtime_failed_ = false;
+    {
+        std::lock_guard<std::mutex> lock(err_mu_);
+        last_error_.clear();
+    }
+    fmt_ = f;
+    matrix_ = static_cast<int>(f.matrix);
+    if (f.width <= 0 || f.height <= 0 || f.width % 2 || f.height % 2) {
+        Fail("configure", "unsupported frame size");
+        return false;
+    }
+    std::string size;
+    CoreConfig cfg = MakeConfig(f, &size);
+    const double res = cfg.res;
+    const int nw = NetworkSize(f.width, res), nh = NetworkSize(f.height, res);
+    net_w_ = nw;
+    net_h_ = nh;
+    fast_res_ = cfg.fast_res;
+    pair_count_ = 0;
+    fast_count_ = 0;
+    const fs::path models = ModelDir();
+    const std::string prefix = "IFRNet-L";
+    cfg.build.cancel = &cancel_;
+    build_progress_ = -1.0;
+    cfg.build.progress = [this](double f) { build_progress_ = f; };
+    mode_ = s.mode;
+    custom_ = s.custom;
+    unsure_ = s.unsure;
+    policy_ = ShotPolicy(mode_, custom_, kLookahead, unsure_);
+    Log("interpolation: %dx%d %s %s, mode %s%s, network %s %.3f = %dx%d (%s), models %s", f.width, f.height,
+        f.nv12 ? "NV12" : "P010", MatrixName(f.matrix), ModeName(mode_), PolicyNote().c_str(),
+        prefix.c_str(), res, nw, nh, size.c_str(),
+        models.string().c_str());
+    if (f.fast_res > 0 && cfg.fast_res > 0)
+        Log("interpolation: very fast motion at %.4g (%s)", cfg.fast_res, fs::path(cfg.fast_flow_onnx).stem().string().c_str());
+    else if (f.fast_res > 0)
+        Log("interpolation: very fast motion at the set resolution (no smaller model for this size)");
+    if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) {
+        Fail("configure", (std::string("no ") + prefix + " model for network size " + size).c_str());
+        return false;
+    }
+    state_ = State::Loading;
+    loader_ = std::thread([this, cfg] {
+        try {
+            std::string err;
+            if (!LoadTensorRt(&err)) throw CoreError(err);
+            const auto t0 = GetTickCount64();
+            auto core = std::make_unique<FilmCore>();
+            core->Init(cfg, [](const std::string& m) { Log("%s", m.c_str()); });
+            core_matrix_ = cfg.matrix;
+            core_ = std::move(core);
+            Log("interpolation ready after %.1f s", (GetTickCount64() - t0) / 1000.0);
+            state_ = State::Ready;
+        } catch (const std::exception& e) {
+            Fail("engine", e.what());
+        }
+    });
+    return true;
+}
+
+bool Interpolator::WaitReady(unsigned timeout_ms) {
+    const auto end = GetTickCount64() + timeout_ms;
+    while (state_.load() == State::Loading && GetTickCount64() < end) Sleep(10);
+    return Ready();
+}
+
+void Interpolator::Reset() {
+    for (bool& v : frame_valid_) v = false;
+    pairs_.clear();
+    last_frame_ = -1;
+    last_seq_ = 0;
+    next_pair_ = 0;
+    final_ = false;
+    policy_.Reset();
+    cuts_.Reset();
+    switch_.Reset();
+}
+
+Interpolator::Uploaded Interpolator::UploadFrame(const uint8_t* frame, int height, int stride) {
+    if (const Matrix m = static_cast<Matrix>(matrix_.load()); m != core_matrix_) {
+        core_->SetMatrix(m);
+        core_matrix_ = m;
+    }
+    // Frame slot: must not hold the last frame or a frame of a pair that is not yet output.
+    if (fail_after_ > 0 && ++pushes_ >= fail_after_) throw CoreError("test failure (FILMFI_TEST_FAIL_AFTER)");
+    const int slot = next_frame_;
+    bool busy = slot == last_frame_;
+    for (const PairInfo& p : pairs_) busy |= p.a == slot || p.b == slot;
+    if (busy) throw LookaheadFull("look-ahead buffer full (frames)");
+    int ps = -1;
+    if (last_frame_ >= 0) {
+        ps = next_pair_slot_;
+        for (const PairInfo& p : pairs_)
+            if (p.slot == ps) throw LookaheadFull("look-ahead buffer full (pairs)");
+    }
+    next_frame_ = (next_frame_ + 1) % kFrameSlots;
+    frame_valid_[slot] = false;
+    core_->Upload(slot, frame, stride, frame + static_cast<size_t>(stride) * height, stride);
+    core_->Prepare(slot);
+    if (ps >= 0) {
+        next_pair_slot_ = (next_pair_slot_ + 1) % kPairSlots;
+        core_->Analyze(last_frame_, slot, ps, core_->has_fast() && switch_.fast() ? 1 : 0);
+    }
+    return {slot, ps};
+}
+
+int64_t Interpolator::Push(uint64_t seq, const uint8_t* frame, int width, int height, int stride) {
+    if (!Ready()) return -2;
+    if (width != fmt_.width || height != fmt_.height || stride < width * (fmt_.nv12 ? 1 : 2)) {
+        Reset();
+        return -2;
+    }
+    try {
+        const Uploaded st = UploadFrame(frame, height, stride);
+        const int slot = st.slot;
+        frame_seq_[slot] = seq;
+        frame_valid_[slot] = true;
+
+        int64_t index = -1;
+        if (st.pair_slot >= 0) {
+            const int ps = st.pair_slot;
+            PairInfo p;
+            p.index = index = next_pair_++;
+            p.a_seq = last_seq_;
+            p.b_seq = seq;
+            p.a = last_frame_;
+            p.b = slot;
+            p.slot = ps;
+            p.st = core_->Stats(ps);
+            p.cut = cuts_.Push(p.st);
+            p.level = core_->PairLevel(ps);
+            if (core_->has_fast()) switch_.Push(p.st, p.cut);
+            ++pair_count_;
+            if (p.level) ++fast_count_;
+            if (camera_ && !p.cut) core_->CameraFit(ps);
+            policy_.Push(p.st, p.cut);
+            pairs_.push_back(p);
+        }
+        last_frame_ = slot;
+        last_seq_ = seq;
+        return index;
+    } catch (const LookaheadFull& e) {
+        Log("interpolation: %s, history dropped", e.what());
+        Reset();
+        return -2;
+    } catch (const std::exception& e) {
+        Fail("push", e.what());
+        return -2;
+    }
+}
+
+void Interpolator::Finish() { final_ = true; }
+
+const Interpolator::PairInfo* Interpolator::FindPair(int64_t pair) const {
+    for (const PairInfo& p : pairs_)
+        if (p.index == pair) return &p;
+    return nullptr;
+}
+
+bool Interpolator::Decided(int64_t pair, Decision* d) {
+    const PairInfo* p = FindPair(pair);
+    if (!p || policy_.Ready(final_) <= pair) return false;
+    *d = policy_.At(pair);
+    if (log_pairs_ && !p->logged) {
+        const_cast<PairInfo*>(p)->logged = true;
+        const CameraInfo cam = core_->Camera(p->slot);
+        Log("pair %lld%s: raw %.4f warp %.4f ratio %.3f hist %.4f motion p50 %.5f p95 %.5f%s camera %.2f -> "
+            "strength %.3f %s%s",
+            static_cast<long long>(pair), p->level ? " (fast)" : "", p->st.raw_err, p->st.warp_err, p->st.warp_ratio, p->st.hist_corr,
+            p->st.motion_p50, p->st.motion_p95, p->cut ? " CUT" : "", cam.used, d->strength, d->reason,
+            camera_ && !p->cut && !cam.valid ? " (no camera fit)" : "");
+    }
+    return true;
+}
+
+bool Interpolator::Render(int64_t pair, double t, uint8_t* dst, int stride) {
+    const PairInfo* p = FindPair(pair);
+    if (!Ready() || !p) return false;
+    try {
+        core_->Synthesize(p->slot, t);
+        core_->Download(dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
+        return true;
+    } catch (const std::exception& e) {
+        Fail("render", e.what());
+        return false;
+    }
+}
+
+bool Interpolator::RenderSource(uint64_t seq, uint8_t* dst, int stride) {
+    if (!Ready()) return false;
+    for (int i = 0; i < kFrameSlots; ++i) {
+        if (!frame_valid_[i] || frame_seq_[i] != seq) continue;
+        try {
+            core_->DownloadFrame(i, dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
+            return true;
+        } catch (const std::exception& e) {
+            Fail("render", e.what());
+            return false;
+        }
+    }
+    return false;
+}
+
+void Interpolator::Done(int64_t pair) {
+    while (!pairs_.empty() && pairs_.front().index <= pair) pairs_.erase(pairs_.begin());
+    policy_.Trim(pair + 1);
+}
+
+}  // namespace filmfi

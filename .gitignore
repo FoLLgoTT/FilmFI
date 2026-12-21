@@ -1,0 +1,32 @@
+# Build output
+build/
+out/
+*.user
+.vs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Models and engines (large; made with export_onnx.py from the IFRNet checkpoint)
+models/
+*.onnx
+*.engine
+*.pth
+*.pt
+
+# Video material: excerpts of films must never be published
+samples/
+testdata/
+*.mkv
+*.mp4
+*.m2ts
+*.npy
+
+# Local work that is not part of the filter
+training/
+prototype/
+PLAN_DirectShow_Filter.md
+DEAD_ENDS.md

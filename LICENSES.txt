@@ -1,0 +1,22 @@
+Third-party components
+
+FilmFI itself is licensed under the MIT license (LICENSE). It contains or uses:
+
+DirectShow BaseClasses (third_party/baseclasses)
+  Source: github.com/microsoft/Windows-classic-samples, Samples/Win7Samples/multimedia/directshow/baseclasses
+  Licence: MIT, Copyright (c) Microsoft Corporation (third_party/baseclasses/LICENSE)
+  Compiled unchanged into filmfi.ax.
+
+IFRNet (python/filmvfi/ifrnet_arch; the motion network, exported to ONNX by python/export_onnx.py)
+  Source: github.com/ltkong218/IFRNet (model code; Vimeo90K checkpoints from the link in its README)
+  Licence: MIT, Copyright (c) 2022 Lingtong Kong (python/filmvfi/ifrnet_arch/LICENSE)
+  The checkpoint and the ONNX files made from it are not part of this repository.
+
+Side data interface (filter/src/media_side_data.h)
+  Written for FilmFI. It declares the binary interface ID, the two methods and the type GUIDs
+  with which decoders (LAV Video) and renderers (madVR and others) exchange HDR and Dolby Vision
+  metadata on media samples; no code of those projects is included.
+
+Not included, installed by the user:
+  NVIDIA CUDA Toolkit and TensorRT (NVIDIA licence terms; filmfi.ax loads the TensorRT DLLs at run time)
+  LAV Filters, madVR, MPC-HC (players and filters the graph test drives)

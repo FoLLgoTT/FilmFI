@@ -1,0 +1,382 @@
+#include "trt_engine.h"
+
+#include "cuda_util.h"
+
+#include <NvInfer.h>
+#include <NvOnnxParser.h>
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+// BuilderFlag::kFP16 is deprecated in favour of strongly typed networks; the weakly typed path is
+// what the Python reference uses (fp16 everywhere except the grid_sample coordinates).
+#pragma warning(disable : 4996)
+
+namespace filmfi {
+
+using namespace nvinfer1;
+
+// TensorRT keeps the first logger it is given for the whole process, so there is exactly one.
+struct TrtEngine::Logger : ILogger {
+    std::mutex mutex;
+    LogFn fn;
+    void Set(const LogFn& f) {
+        std::lock_guard<std::mutex> lock(mutex);
+        fn = f;
+    }
+    void log(Severity severity, const AsciiChar* msg) noexcept override {
+        if (severity > Severity::kWARNING) return;
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (fn) fn(std::string(severity <= Severity::kERROR ? "TensorRT error: " : "TensorRT: ") + msg);
+        } catch (...) {
+        }
+    }
+    static Logger& Get() {
+        static Logger instance;
+        return instance;
+    }
+};
+
+template <typename T>
+struct TrtDeleter {
+    void operator()(T* p) const { delete p; }
+};
+template <typename T>
+using TrtPtr = std::unique_ptr<T, TrtDeleter<T>>;
+
+namespace {
+
+bool IsFloat(DataType t) { return t == DataType::kFLOAT || t == DataType::kHALF; }
+
+bool OutputsFloat(ILayer* l) {
+    for (int j = 0; j < l->getNbOutputs(); ++j)
+        if (!IsFloat(l->getOutput(j)->getType())) return false;
+    return true;
+}
+
+// Keeps every GRID_SAMPLE layer and the arithmetic that computes its grid (up to `depth` layers back,
+// stopping at convolutions/activations) in fp32: grid values in [-1, 1] have only ~0.5 px resolution
+// in fp16 at 4K.
+int PinGridPathFp32(INetworkDefinition* net, int depth = 8) {
+    std::unordered_map<std::string, ILayer*> producer;
+    for (int i = 0; i < net->getNbLayers(); ++i) {
+        ILayer* l = net->getLayer(i);
+        for (int j = 0; j < l->getNbOutputs(); ++j) producer[l->getOutput(j)->getName()] = l;
+    }
+    std::set<std::string> pinned;
+    auto pin = [&](ILayer* l) {
+        if (pinned.count(l->getName()) || !OutputsFloat(l)) return;
+        pinned.insert(l->getName());
+        l->setPrecision(DataType::kFLOAT);
+        for (int j = 0; j < l->getNbOutputs(); ++j)
+            if (IsFloat(l->getOutputType(j))) l->setOutputType(j, DataType::kFLOAT);
+    };
+    for (int i = 0; i < net->getNbLayers(); ++i) {
+        ILayer* l = net->getLayer(i);
+        if (l->getType() != LayerType::kGRID_SAMPLE) continue;
+        pin(l);
+        std::vector<std::pair<ITensor*, int>> todo{{l->getInput(1), 0}};  // input 1 = grid
+        while (!todo.empty()) {
+            auto [t, d] = todo.back();
+            todo.pop_back();
+            if (!t) continue;
+            auto it = producer.find(t->getName());
+            if (it == producer.end()) continue;
+            ILayer* src = it->second;
+            const LayerType ty = src->getType();
+            if (ty == LayerType::kCONVOLUTION || ty == LayerType::kDECONVOLUTION || ty == LayerType::kACTIVATION ||
+                d >= depth || !OutputsFloat(src))
+                continue;
+            pin(src);
+            if (ty == LayerType::kCONSTANT) continue;
+            for (int k = 0; k < src->getNbInputs(); ++k) todo.push_back({src->getInput(k), d + 1});
+        }
+    }
+    return static_cast<int>(pinned.size());
+}
+
+// Lets a running build be aborted (e.g. when the player closes during the first start) and reports
+// its progress. TensorRT reports nested phases with step counts, but nearly all of the time goes into
+// two of them (TensorRT 10.16, IFRNet on an RTX 3060 Ti): "Timing graph nodes" (about 70 %, one step
+// per layer group) and "Timing tensor reformats" (about 25 %). The progress follows their steps:
+// 0-5 % before, 5-75 % and 75-95 % during them, then 95-99 %; 100 % once the engine is written.
+class BuildMonitor : public IProgressMonitor {
+public:
+    BuildMonitor(const std::atomic<bool>* cancel, std::function<void(double)> progress, LogFn log)
+        : cancel_(cancel), progress_(std::move(progress)), log_(std::move(log)) {}
+    void phaseStart(const char* name, const char* parent, int32_t steps) noexcept override {
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            const std::string n = name;
+            if (n == kNodes) Enter(1, steps);
+            else if (n == kReformats) Enter(2, steps);
+            else if (stage_ == 0 && !parent) Set(0.02);
+            if (log_ && debug_ && n != "Measuring tactic time" && n != "Evaluating tactic times" &&
+                n != "Computing reformatting costs")
+                log_("TensorRT phase " + n + " in " + (parent ? parent : "-") + " (" + std::to_string(steps) +
+                     " steps)");
+        } catch (...) {
+        }
+    }
+    bool stepComplete(const char* name, int32_t step) noexcept override {
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            const std::string n = name;
+            const double f = steps_ > 0 ? (std::min)(1.0, (step + 1.0) / steps_) : 0.0;
+            if (n == kNodes && stage_ == 1) Set(0.05 + 0.70 * f);
+            else if (n == kReformats && stage_ == 2) Set(0.75 + 0.20 * f);
+        } catch (...) {
+        }
+        return !(cancel_ && cancel_->load());
+    }
+    void phaseFinish(const char* name) noexcept override {
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            const std::string n = name;
+            if (n == kNodes) Set(0.75);
+            else if (n == kReformats) {
+                stage_ = 3;
+                Set(0.95);
+            } else if (stage_ == 3) {
+                Set((std::min)(0.99, best_ + 0.01));
+            }
+        } catch (...) {
+        }
+    }
+
+private:
+    static constexpr const char* kNodes = "Timing graph nodes";
+    static constexpr const char* kReformats = "Timing tensor reformats";
+    void Enter(int stage, int steps) {
+        stage_ = (std::max)(stage_, stage);
+        steps_ = steps > 0 ? steps : 1;
+        Set(stage == 1 ? 0.05 : 0.75);
+    }
+    void Set(double f) {
+        if (!progress_ || f <= best_) return;
+        best_ = (std::min)(f, 0.99);
+        if (debug_ && log_ && best_ >= logged_ + 0.05) {
+            logged_ = best_;
+            log_("TensorRT build progress " + std::to_string(static_cast<int>(best_ * 100)) + " %");
+        }
+        progress_(best_);
+    }
+    const std::atomic<bool>* cancel_;
+    std::function<void(double)> progress_;
+    LogFn log_;
+    const bool debug_ = std::getenv("FILMFI_LOG_BUILD") != nullptr;
+    std::mutex mu_;
+    int stage_ = 0;  // 0 before timing, 1 graph nodes, 2 reformats, 3 after
+    int steps_ = 1;
+    double best_ = 0, logged_ = 0;
+};
+
+}  // namespace
+
+TrtEngine::TrtEngine() = default;
+
+TrtEngine::~TrtEngine() {
+    for (auto& g : graphs_) cudaGraphExecDestroy(g.second);
+    delete ctx_;
+    delete engine_;
+    delete runtime_;
+}
+
+void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_path, const BuildOptions& opt,
+                      const LogFn& log) {
+    Logger& logger = Logger::Get();
+    logger.Set(log);
+    TrtPtr<IBuilder> builder(createInferBuilder(logger));
+    if (!builder) throw CoreError("TensorRT: createInferBuilder failed");
+    TrtPtr<INetworkDefinition> net(builder->createNetworkV2(0));
+    TrtPtr<nvonnxparser::IParser> parser(nvonnxparser::createParser(*net, logger));
+    if (!parser->parseFromFile(onnx_path.c_str(), static_cast<int>(ILogger::Severity::kWARNING))) {
+        std::string msg = "TensorRT: cannot parse " + onnx_path;
+        for (int i = 0; i < parser->getNbErrors(); ++i) msg += std::string("\n  ") + parser->getError(i)->desc();
+        throw CoreError(msg);
+    }
+    TrtPtr<IBuilderConfig> cfg(builder->createBuilderConfig());
+    cfg->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, opt.workspace_bytes);
+    if (opt.fp16) {
+        cfg->setFlag(BuilderFlag::kFP16);
+        cfg->setFlag(BuilderFlag::kOBEY_PRECISION_CONSTRAINTS);
+        const int n = PinGridPathFp32(net.get());
+        if (log) log("TensorRT: " + std::to_string(n) + " grid layers pinned to fp32");
+    }
+    cfg->setBuilderOptimizationLevel(opt.optimization_level);
+    BuildMonitor monitor(opt.cancel, opt.progress, log);
+    cfg->setProgressMonitor(&monitor);
+    TrtPtr<IHostMemory> data(builder->buildSerializedNetwork(*net, *cfg));
+    if (opt.cancel && opt.cancel->load()) throw CoreError("TensorRT: engine build cancelled");
+    if (!data) throw CoreError("TensorRT: engine build failed for " + onnx_path);
+    std::filesystem::create_directories(std::filesystem::path(engine_path).parent_path());
+    RemoveStaleTemps(std::filesystem::path(engine_path).parent_path());
+    // Own temp name per build: two builds of the same engine (the dialog's "build now" while a
+    // player builds, two players) wrote the same .tmp before and could interleave (review 21 Dec 2026).
+    const std::string tmp = engine_path + "." +
+                            std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) ^
+                                           static_cast<size_t>(std::chrono::steady_clock::now().time_since_epoch().count())) +
+                            ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        f.write(static_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
+        if (!f) throw CoreError("cannot write " + tmp);
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, engine_path, ec);  // a half-written engine is never picked up
+    if (ec) {
+        // The other build finished first and its engine is in use: keep that one.
+        std::filesystem::remove(tmp, ec);
+        if (!std::filesystem::exists(engine_path)) throw CoreError("cannot rename " + tmp + " to " + engine_path);
+    }
+    if (opt.progress) opt.progress(1.0);
+}
+
+// Temp files of builds that never finished (process killed while writing; the names are unique
+// since 21 Dec 2026, so nothing overwrites them). Older than an hour: no build still writes them.
+void TrtEngine::RemoveStaleTemps(const std::filesystem::path& dir) {
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (e.path().extension() != ".tmp") continue;
+        std::error_code ec2;
+        const auto t = std::filesystem::last_write_time(e.path(), ec2);
+        if (!ec2 && now - t > std::chrono::hours(1)) std::filesystem::remove(e.path(), ec2);
+    }
+}
+
+void TrtEngine::LoadOrBuild(const std::string& onnx_path, const std::string& engine_path, const BuildOptions& opt,
+                            const LogFn& log) {
+    Logger::Get().Set(log);
+    if (!std::filesystem::exists(engine_path)) {
+        if (log) log("building engine " + engine_path);
+        Build(onnx_path, engine_path, opt, log);
+    }
+    if (!runtime_) runtime_ = createInferRuntime(Logger::Get());
+    if (!runtime_) throw CoreError("TensorRT: createInferRuntime failed");
+    for (int attempt = 0; attempt < 2 && !engine_; ++attempt) {
+        if (attempt > 0) {
+            // The file could not be loaded. Too little free video memory (e.g. next to the
+            // renderer at 4K) is not the file's fault: keep it and fail this time. Otherwise it is
+            // damaged or from another TensorRT version: it is kept as .bad and built again once,
+            // without the progress display (its share of the progress bar is 0, it would stand
+            // still). Second review, 21 Dec 2026.
+            size_t free_bytes = 0, total_bytes = 0;
+            const auto size = std::filesystem::file_size(engine_path);
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes < 2 * size + (size_t(512) << 20))
+                throw CoreError("TensorRT: cannot load " + engine_path + " (" + std::to_string(free_bytes >> 20) +
+                                " MB video memory free)");
+            if (log) log("cannot load " + engine_path + ", keeping it as .bad and building it again");
+            std::error_code ec;
+            std::filesystem::rename(engine_path, engine_path + ".bad", ec);
+            if (ec) std::filesystem::remove(engine_path, ec);
+            BuildOptions quiet = opt;
+            quiet.progress = nullptr;
+            Build(onnx_path, engine_path, quiet, log);
+        }
+        std::vector<char> data;
+        {
+            std::ifstream f(engine_path, std::ios::binary);
+            data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        if (!data.empty()) engine_ = runtime_->deserializeCudaEngine(data.data(), data.size());
+        if (!engine_ && data.empty()) throw CoreError("cannot read " + engine_path);
+    }
+    if (!engine_) throw CoreError("TensorRT: cannot load " + engine_path);
+    ctx_ = engine_->createExecutionContext();
+    if (!ctx_) throw CoreError("TensorRT: createExecutionContext failed");
+}
+
+size_t TrtEngine::Elements(const char* name) const {
+    const Dims d = engine_->getTensorShape(name);
+    if (d.nbDims < 0) throw CoreError(std::string("TensorRT: unknown tensor ") + name);
+    size_t n = 1;
+    for (int i = 0; i < d.nbDims; ++i) {
+        if (d.d[i] < 0) throw CoreError(std::string("TensorRT: dynamic shape not supported: ") + name);
+        n *= static_cast<size_t>(d.d[i]);
+    }
+    return n;
+}
+
+size_t TrtEngine::Bytes(const char* name) const {
+    const DataType t = engine_->getTensorDataType(name);
+    if (!IsFloat(t)) throw CoreError(std::string("TensorRT: tensor is not float32/float16: ") + name);
+    return Elements(name) * (t == DataType::kHALF ? 2 : 4);
+}
+
+std::vector<long long> TrtEngine::Shape(const char* name) const {
+    const Dims d = engine_->getTensorShape(name);
+    if (d.nbDims < 0) throw CoreError(std::string("TensorRT: unknown tensor ") + name);
+    return std::vector<long long>(d.d, d.d + d.nbDims);
+}
+
+bool TrtEngine::Has(const char* name) const {
+    for (int i = 0; i < engine_->getNbIOTensors(); ++i)
+        if (std::string(engine_->getIOTensorName(i)) == name) return true;
+    return false;
+}
+
+std::vector<std::string> TrtEngine::TensorNames() const {
+    std::vector<std::string> r;
+    for (int i = 0; i < engine_->getNbIOTensors(); ++i) r.emplace_back(engine_->getIOTensorName(i));
+    return r;
+}
+
+void TrtEngine::SetTensor(const char* name, void* device_ptr) {
+    if (!IsFloat(engine_->getTensorDataType(name)))
+        throw CoreError(std::string("TensorRT: tensor is not float32/float16: ") + name);
+    if (!ctx_->setTensorAddress(name, device_ptr)) throw CoreError(std::string("TensorRT: cannot bind ") + name);
+    bound_[name] = device_ptr;
+}
+
+void TrtEngine::Enqueue(cudaStream_t s) {
+    if (!graphs_off_) {
+        if (auto it = graphs_.find(bound_); it != graphs_.end()) {
+            FILMFI_CUDA(cudaGraphLaunch(it->second, s));
+            return;
+        }
+        // The first run with these addresses runs directly (TensorRT may allocate or initialise on
+        // it); the second is captured.
+        if (seen_[bound_]++ >= 1) {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            bool ok = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+            const bool enq = ok && ctx_->enqueueV3(s);
+            if (ok) ok = cudaStreamEndCapture(s, &g) == cudaSuccess && enq;
+            if (ok) ok = cudaGraphInstantiate(&exec, g, 0) == cudaSuccess;
+            if (g) cudaGraphDestroy(g);
+            if (ok) {
+                graphs_[bound_] = exec;
+                FILMFI_CUDA(cudaGraphLaunch(exec, s));
+                return;
+            }
+            // Not capturable: run directly from now on.
+            cudaGetLastError();
+            if (exec) cudaGraphExecDestroy(exec);
+            graphs_off_ = true;
+        }
+    }
+    if (!ctx_->enqueueV3(s)) throw CoreError("TensorRT: enqueueV3 failed");
+}
+
+std::string TrtEngine::Tag(int device) {
+    cudaDeviceProp p{};
+    FILMFI_CUDA(cudaGetDeviceProperties(&p, device));
+    const int v = getInferLibVersion();  // e.g. 101601 = 10.16.1
+    return "trt" + std::to_string(v / 10000) + "." + std::to_string(v / 100 % 100) + "." + std::to_string(v % 100) +
+           "_sm" + std::to_string(p.major) + std::to_string(p.minor);
+}
+
+}  // namespace filmfi

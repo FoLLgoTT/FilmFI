@@ -1,0 +1,391 @@
+#include "film_core.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
+namespace filmfi {
+
+int NetworkSize(int frame_size, double res) { return static_cast<int>(std::lround(frame_size * res)); }
+
+double FrameNetworkRes(int frame_width, double setting) {
+    constexpr int kUhdWidth = 3840;
+    if (frame_width <= 0 || frame_width >= kUhdWidth) return setting;
+    return (std::min)(1.0, setting * kUhdWidth / frame_width);
+}
+
+int PaddedNetworkSize(int frame_size, double res, int multiple) {
+    const int n = NetworkSize(frame_size, res);
+    return (n + multiple - 1) / multiple * multiple;
+}
+
+YuvFrame FilmCore::Slot::frame() const {
+    YuvFrame f;
+    f.y = y.get();
+    f.y_pitch = y.pitch();
+    f.uv = uv.get();
+    f.uv_pitch = uv.pitch();
+    return f;
+}
+
+FilmCore::~FilmCore() {
+    if (stream_) cudaStreamSynchronize(stream_);
+    if (render_) cudaStreamSynchronize(render_);
+    for (auto* v : {&slot_ready_, &pair_ready_, &stats_ready_, &cam_ready_})
+        for (cudaEvent_t e : *v)
+            if (e) cudaEventDestroy(e);
+    if (render_idle_) cudaEventDestroy(render_idle_);
+    if (render_) cudaStreamDestroy(render_);
+    if (stream_) cudaStreamDestroy(stream_);
+}
+
+// FNV-1a 64 of the file, 8 hex digits: a re-exported model gets new engines instead of stale ones.
+static std::string FileStamp(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw CoreError("FilmCore: cannot read " + path);
+    uint64_t h = 1469598103934665603ull;
+    std::vector<char> buf(1 << 20);
+    while (in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        for (std::streamsize i = 0; i < in.gcount(); ++i) {
+            h ^= static_cast<unsigned char>(buf[static_cast<size_t>(i)]);
+            h *= 1099511628211ull;
+        }
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(hex, 8);
+}
+
+std::string FilmCore::EnginePath(const std::string& onnx) const {
+    int dev = 0;
+    FILMFI_CUDA(cudaGetDevice(&dev));
+    const std::string stem = std::filesystem::path(onnx).stem().string();
+    return (std::filesystem::path(cfg_.engine_dir) /
+            (stem + "_" + FileStamp(onnx) + "_" + (cfg_.build.fp16 ? "fp16" : "fp32") + "_o" +
+             std::to_string(cfg_.build.optimization_level) + "_" + TrtEngine::Tag(dev) + ".engine"))
+        .string();
+}
+
+void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
+    cfg_ = cfg;
+    if (cfg.width <= 0 || cfg.height <= 0 || cfg.width % 2 || cfg.height % 2 || cfg.res <= 0.0 || cfg.res > 1.0 ||
+        cfg.slots < 2)
+        throw CoreError("FilmCore: invalid configuration");
+    FILMFI_CUDA(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    int least = 0, greatest = 0;
+    FILMFI_CUDA(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    FILMFI_CUDA(cudaStreamCreateWithPriority(&render_, cudaStreamNonBlocking, greatest));
+    auto events = [](std::vector<cudaEvent_t>& v, size_t n, unsigned flags) {
+        v.assign(n, nullptr);
+        for (cudaEvent_t& e : v) FILMFI_CUDA(cudaEventCreateWithFlags(&e, flags));
+    };
+    // Host waits block the thread instead of spinning a CPU core.
+    const unsigned host_wait = cudaEventDisableTiming | cudaEventBlockingSync;
+    events(slot_ready_, cfg.slots, cudaEventDisableTiming);
+    events(pair_ready_, cfg.pairs, cudaEventDisableTiming);
+    events(stats_ready_, cfg.pairs, host_wait);
+    events(cam_ready_, cfg.pairs, host_wait);
+    FILMFI_CUDA(cudaEventCreateWithFlags(&render_idle_, cudaEventDisableTiming));
+    FILMFI_CUDA(cudaEventRecord(render_idle_, render_));
+
+    // Build progress over the engines to build: the encoder takes about a third of the time of the
+    // flow network; the second set scales with its network area.
+    const bool fast = cfg.fast_res > 0 && cfg.fast_res < cfg.res;
+    struct Job { const std::string* onnx; double weight; bool build; };
+    const double fs = fast ? (cfg.fast_res / cfg.res) * (cfg.fast_res / cfg.res) : 0.0;
+    Job jobs[4] = {{&cfg.enc_onnx, 1.0, false}, {&cfg.flow_onnx, 3.0, false},
+                   {&cfg.fast_enc_onnx, fs, false}, {&cfg.fast_flow_onnx, 3.0 * fs, false}};
+    double total = 0;
+    for (int i = 0; i < (fast ? 4 : 2); ++i) {
+        jobs[i].build = !std::filesystem::exists(EnginePath(*jobs[i].onnx));
+        if (jobs[i].build) total += jobs[i].weight;
+    }
+    BuildOptions builds[4];
+    double done = 0;
+    for (int i = 0; i < 4; ++i) {
+        builds[i] = cfg.build;
+        const double lo = total > 0 ? done / total : 0.0;
+        const double hi = total > 0 && jobs[i].build ? (done + jobs[i].weight) / total : lo;
+        if (jobs[i].build) done += jobs[i].weight;
+        if (cfg.build.progress)
+            builds[i].progress = [p = cfg.build.progress, lo, hi](double f) { p(lo + (hi - lo) * f); };
+    }
+    InitLevel(levels_[0], cfg.res, cfg.enc_onnx, cfg.flow_onnx, builds[0], builds[1], log);
+    if (fast) InitLevel(levels_[1], cfg.fast_res, cfg.fast_enc_onnx, cfg.fast_flow_onnx, builds[2], builds[3], log);
+    const NetGeometry& geo = levels_[0].geo;
+    const size_t plane = static_cast<size_t>(geo.pw) * geo.ph;   // level 0 is the larger one
+
+    coeffs_ = MatrixCoeffs(cfg.matrix);
+    const size_t row = static_cast<size_t>(cfg.width) * (cfg.nv12 ? 1 : 2);
+    slots_.resize(cfg.slots);
+    for (Slot& s : slots_) {
+        s.y.Alloc(row, cfg.height);
+        s.uv.Alloc(row, cfg.height / 2);
+    }
+    pairs_.resize(cfg.pairs);
+    for (Pair& p : pairs_) {
+        p.fm05.Alloc(5 * plane);
+    }
+    t_half_.Alloc(1);
+    const float half = 0.5f;
+    FILMFI_CUDA(cudaMemcpy(t_half_.get(), &half, sizeof(half), cudaMemcpyHostToDevice));
+    motion_.Alloc(2 * plane);
+    fm_t_.Alloc(5 * plane);
+    stats_dev_.Alloc(cfg.pairs);
+    stats_host_.Alloc(sizeof(PairStatsRaw) * cfg.pairs);
+    cam_dev_.Alloc(1);
+    cam_scratch_.Alloc(CameraScratchFloats(geo));
+    cam_mask_.Alloc(CameraMaskBytes(geo, cfg.camera));
+    cam_host_.Alloc(sizeof(CamState) * cfg.pairs);
+    cam_done_.assign(cfg.pairs, false);
+    out_y_.Alloc(row, cfg.height);
+    out_uv_.Alloc(row, cfg.height / 2);
+
+    // Engine I/O that never changes.
+    for (Level& lv : levels_)
+        if (lv.active) lv.flow.SetTensor("t", t_half_.get());
+}
+
+void FilmCore::InitLevel(Level& lv, double res, const std::string& enc_onnx, const std::string& flow_onnx,
+                         const BuildOptions& enc_build, const BuildOptions& flow_build, const LogFn& log) {
+    lv.enc.LoadOrBuild(enc_onnx, EnginePath(enc_onnx), enc_build, log);
+    lv.flow.LoadOrBuild(flow_onnx, EnginePath(flow_onnx), flow_build, log);
+    NetGeometry& g = lv.geo;
+    g.width = cfg_.width;
+    g.height = cfg_.height;
+    g.nv12 = cfg_.nv12;
+    g.nw = NetworkSize(cfg_.width, res);
+    g.nh = NetworkSize(cfg_.height, res);
+    // Exactly 1/k with k even and dividing the frame: box average (validated path for 0.5).
+    const double inv = 1.0 / res;
+    const int k = static_cast<int>(std::lround(inv));
+    g.box = (std::fabs(inv - k) < 1e-9 && k % 2 == 0 && cfg_.width % k == 0 && cfg_.height % k == 0) ? k : 0;
+    const auto shape = lv.enc.Shape("img");  // (1, 3, ph, pw)
+    if (shape.size() != 4 || shape[1] != 3) throw CoreError("FilmCore: unexpected encoder input shape");
+    g.ph = static_cast<int>(shape[2]);
+    g.pw = static_cast<int>(shape[3]);
+    if (g.pw < g.nw || g.ph < g.nh)
+        throw CoreError("FilmCore: the engines were built for a smaller network size (" + std::to_string(g.pw) +
+                        "x" + std::to_string(g.ph) + ") than " + std::to_string(g.nw) + "x" +
+                        std::to_string(g.nh));
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    // Encoder features (fp16 in models exported since 20 Dec 2026, fp32 before).
+    const size_t feat = lv.enc.Bytes("out");
+    // The flow network only uses the encoder features (no image inputs).
+    if (lv.flow.Bytes("f0") != feat || lv.flow.Bytes("f1") != feat || lv.flow.Elements("out") != 5 * plane)
+        throw CoreError("FilmCore: encoder and flow engines do not match");
+    for (NetSlot& n : lv.nets) {
+        n.net.Alloc(3 * plane);
+        n.feat.Alloc(feat);
+    }
+    lv.active = true;
+}
+
+void FilmCore::Upload(int slot, const void* y, size_t y_pitch, const void* uv, size_t uv_pitch) {
+    Slot& s = slots_.at(slot);
+    // The slot's old frame is gone: forget its network input.
+    for (Level& lv : levels_)
+        for (NetSlot& n : lv.nets)
+            if (n.frame == slot) n.frame = -1;
+    // The slot may still be read by an earlier render.
+    FILMFI_CUDA(cudaStreamWaitEvent(stream_, render_idle_, 0));
+    FILMFI_CUDA(cudaMemcpy2DAsync(s.y.get(), s.y.pitch(), y, y_pitch, s.y.width_bytes(), s.y.rows(),
+                                  cudaMemcpyHostToDevice, stream_));
+    FILMFI_CUDA(cudaMemcpy2DAsync(s.uv.get(), s.uv.pitch(), uv, uv_pitch, s.uv.width_bytes(), s.uv.rows(),
+                                  cudaMemcpyHostToDevice, stream_));
+    FILMFI_CUDA(cudaEventRecord(slot_ready_.at(slot), stream_));
+}
+
+void FilmCore::Prepare(int slot) {
+    Slot& s = slots_.at(slot);
+    for (Level& lv : levels_) {
+        if (!lv.active) continue;
+        NetSlot& n = lv.nets[lv.next_net];
+        lv.next_net = (lv.next_net + 1) % kNetSlots;
+        n.frame = slot;
+        LaunchYuvToNet(s.frame(), lv.geo, coeffs_, n.net.get(), stream_);
+        lv.enc.SetTensor("img", n.net.get());
+        lv.enc.SetTensor("out", n.feat.get());
+        lv.enc.Enqueue(stream_);
+    }
+}
+
+const FilmCore::NetSlot& FilmCore::Net(int slot, int level) const {
+    for (const NetSlot& n : levels_[level].nets)
+        if (n.frame == slot && slot >= 0) return n;
+    throw CoreError("FilmCore: frame slot " + std::to_string(slot) + " has no network input");
+}
+
+const float* FilmCore::net_input(int slot, int level) const { return Net(slot, level).net.get(); }
+
+void FilmCore::PairDone(int a, int b, int pair) {
+    Pair& p = pairs_[pair];
+    p.a = a;
+    p.b = b;
+    if (motion_pair_ == pair) motion_pair_ = -1;
+    cam_done_[pair] = false;
+    LaunchPairStats(Net(a, p.level).net.get(), Net(b, p.level).net.get(), p.fm05.get(), levels_[p.level].geo,
+                    stats_dev_.get() + pair, stream_);
+    FILMFI_CUDA(cudaMemcpyAsync(static_cast<PairStatsRaw*>(stats_host_.get()) + pair, stats_dev_.get() + pair,
+                                sizeof(PairStatsRaw), cudaMemcpyDeviceToHost, stream_));
+    FILMFI_CUDA(cudaEventRecord(stats_ready_[pair], stream_));
+    FILMFI_CUDA(cudaEventRecord(pair_ready_[pair], stream_));
+}
+
+void FilmCore::Analyze(int a, int b, int pair, int level) {
+    if (level < 0 || level > 1 || !levels_[level].active) throw CoreError("FilmCore: network level not loaded");
+    Level& lv = levels_[level];
+    const NetSlot& na = Net(a, level);
+    const NetSlot& nb = Net(b, level);
+    Pair& p = pairs_.at(pair);
+    p.level = level;
+    lv.flow.SetTensor("f0", na.feat.get());
+    lv.flow.SetTensor("f1", nb.feat.get());
+    lv.flow.SetTensor("out", p.fm05.get());
+    lv.flow.Enqueue(stream_);
+    PairDone(a, b, pair);
+}
+
+void FilmCore::SetPairFlow(int a, int b, const float* host_fm05, int pair) {
+    if (a < 0 || b < 0 || a >= static_cast<int>(slots_.size()) || b >= static_cast<int>(slots_.size()))
+        throw CoreError("FilmCore: invalid slot");
+    Pair& p = pairs_.at(pair);
+    p.level = 0;
+    FILMFI_CUDA(cudaMemcpyAsync(p.fm05.get(), host_fm05, p.fm05.bytes(), cudaMemcpyHostToDevice, stream_));
+    PairDone(a, b, pair);
+}
+
+PairStats FilmCore::Stats(int pair) {
+    if (pair < 0 || pair >= static_cast<int>(pairs_.size()) || pairs_[pair].a < 0)
+        throw CoreError("FilmCore: no statistics for this pair");
+    FILMFI_CUDA(cudaEventSynchronize(stats_ready_[pair]));
+    return FinishPairStats(static_cast<const PairStatsRaw*>(stats_host_.get())[pair]);
+}
+
+void FilmCore::CameraFit(int pair, bool apply) {
+    Pair& p = pairs_.at(pair);
+    if (p.a < 0) throw CoreError("FilmCore: CameraFit without Analyze");
+    LaunchCameraFit(Net(p.a, p.level).net.get(), Net(p.b, p.level).net.get(), p.fm05.get(), levels_[p.level].geo, cfg_.camera, cam_dev_.get(),
+                    cam_scratch_.get(), cam_mask_.get(), stream_, apply);
+    FILMFI_CUDA(cudaMemcpyAsync(static_cast<CamState*>(cam_host_.get()) + pair, cam_dev_.get(), sizeof(CamState),
+                                cudaMemcpyDeviceToHost, stream_));
+    FILMFI_CUDA(cudaEventRecord(cam_ready_[pair], stream_));
+    FILMFI_CUDA(cudaEventRecord(pair_ready_[pair], stream_));
+    if (motion_pair_ == pair) motion_pair_ = -1;
+    cam_done_[pair] = true;
+}
+
+CameraInfo FilmCore::Camera(int pair) {
+    CameraInfo info;
+    if (pair < 0 || pair >= static_cast<int>(pairs_.size()) || !cam_done_[pair]) return info;
+    FILMFI_CUDA(cudaEventSynchronize(cam_ready_[pair]));
+    const CamState& s = static_cast<const CamState*>(cam_host_.get())[pair];
+    const NetGeometry& geo = levels_[pairs_[pair].level].geo;
+    info.valid = s.valid != 0;
+    info.inliers = s.inliers;
+    info.used = info.valid ? s.used / (static_cast<double>(geo.nw) * geo.nh) : 0.0;
+    return info;
+}
+
+void FilmCore::Synthesize(int pair, double t) {
+    const Pair& p = pairs_.at(pair);
+    if (p.a < 0) throw CoreError("FilmCore: Synthesize without Analyze");
+    FILMFI_CUDA(cudaStreamWaitEvent(render_, pair_ready_[pair], 0));
+    const NetGeometry& geo = levels_[p.level].geo;
+    if (motion_pair_ != pair) {
+        LaunchMotion(p.fm05.get(), geo, motion_.get(), render_);
+        motion_pair_ = pair;
+    }
+    const float* fm = p.fm05.get();
+    if (t < 0.5 - 1e-6 || t > 0.5 + 1e-6) {
+        LaunchDeriveFlowMask(p.fm05.get(), motion_.get(), geo, t, cfg_.derive_iters, fm_t_.get(), render_);
+        fm = fm_t_.get();
+    }
+    YuvFrame out;
+    out.y = out_y_.get();
+    out.y_pitch = out_y_.pitch();
+    out.uv = out_uv_.get();
+    out.uv_pitch = out_uv_.pitch();
+    LaunchWarpYuv(slots_.at(p.a).frame(), slots_.at(p.b).frame(), fm, geo, out, render_);
+}
+
+void FilmCore::Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch) {
+    FILMFI_CUDA(cudaMemcpy2DAsync(y, y_pitch, out_y_.get(), out_y_.pitch(), out_y_.width_bytes(), out_y_.rows(),
+                                  cudaMemcpyDeviceToHost, render_));
+    FILMFI_CUDA(cudaMemcpy2DAsync(uv, uv_pitch, out_uv_.get(), out_uv_.pitch(), out_uv_.width_bytes(),
+                                  out_uv_.rows(), cudaMemcpyDeviceToHost, render_));
+    FinishRender();
+}
+
+void FilmCore::DownloadFrame(int slot, void* y, size_t y_pitch, void* uv, size_t uv_pitch) {
+    const Slot& s = slots_.at(slot);
+    FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(slot), 0));
+    FILMFI_CUDA(cudaMemcpy2DAsync(y, y_pitch, s.y.get(), s.y.pitch(), s.y.width_bytes(), s.y.rows(),
+                                  cudaMemcpyDeviceToHost, render_));
+    FILMFI_CUDA(cudaMemcpy2DAsync(uv, uv_pitch, s.uv.get(), s.uv.pitch(), s.uv.width_bytes(), s.uv.rows(),
+                                  cudaMemcpyDeviceToHost, render_));
+    FinishRender();
+}
+
+void FilmCore::FinishRender() {
+    FILMFI_CUDA(cudaEventRecord(render_idle_, render_));
+    FILMFI_CUDA(cudaStreamSynchronize(render_));
+}
+
+void FilmCore::Sync() {
+    FILMFI_CUDA(cudaStreamSynchronize(stream_));
+    FILMFI_CUDA(cudaStreamSynchronize(render_));
+}
+
+PairStats FinishPairStats(const PairStatsRaw& r) {
+    PairStats st;
+    const double inner = r.inner ? static_cast<double>(r.inner) : 1.0;
+    st.raw_err = r.raw_sum / (3.0 * inner);
+    st.warp_err = r.warp_sum / (3.0 * inner);
+    st.warp_ratio = st.warp_err / std::max(st.raw_err, 1e-4);
+    // Histogram correlation of the normalised histograms (as in realtime.py).
+    double sa = 0, sb = 0;
+    for (int i = 0; i < kHistBins; ++i) {
+        sa += r.hist_a[i];
+        sb += r.hist_b[i];
+    }
+    double ha[kHistBins], hb[kHistBins], ma = 0, mb = 0;
+    for (int i = 0; i < kHistBins; ++i) {
+        ha[i] = sa > 0 ? r.hist_a[i] / sa : 0;
+        hb[i] = sb > 0 ? r.hist_b[i] / sb : 0;
+        ma += ha[i];
+        mb += hb[i];
+    }
+    ma /= kHistBins;
+    mb /= kHistBins;
+    double dot = 0, na = 0, nb = 0;
+    for (int i = 0; i < kHistBins; ++i) {
+        const double a = ha[i] - ma, b = hb[i] - mb;
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    st.hist_corr = dot / std::max(std::sqrt(na) * std::sqrt(nb), 1e-12);
+    // Quantiles of the motion from its histogram, linear within a bin.
+    auto quantile = [&](double q) {
+        const double target = q * r.inner;
+        double cum = 0;
+        for (int i = 0; i < kMotionBins; ++i) {
+            const double n = r.motion[i];
+            if (n > 0 && cum + n >= target) return (i + (target - cum) / n) * (kMotionMax / kMotionBins);
+            cum += n;
+        }
+        return static_cast<double>(kMotionMax);
+    };
+    st.motion_p50 = r.inner ? quantile(0.5) : 0.0;
+    st.motion_p95 = r.inner ? quantile(0.95) : 0.0;
+    return st;
+}
+
+}  // namespace filmfi

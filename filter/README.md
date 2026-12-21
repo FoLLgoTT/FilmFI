@@ -1,0 +1,210 @@
+# FilmFI: technical notes
+
+For an overview, building and installation see the [README](../README.md). This file describes
+the filter in detail: settings, output rate, runtime files, tests and design.
+
+## Settings in detail
+
+| Setting | Registry value | Environment override | Meaning |
+|---|---|---|---|
+| Mode | `Mode` | `FILMFI_MODE` (`off`, `1`–`5`, `custom`) | fixed strength for the whole film: 0.40 / 0.55 / 0.70 (default) / 0.85 / 1.00; off repeats source frames |
+| Custom strength | `CustomStrength` | `FILMFI_CUSTOM` | 0.25–1.00 |
+| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | network width = setting × 3840 pixels, at most the source width (0.25: 960 for UHD and FHD) |
+| Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
+| Lower network resolution on very fast motion | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | see "Motion-adaptive network resolution" |
+| Steady camera pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
+| Source frame where very fast motion is not matched | `UnsureFallback` | `FILMFI_UNSURE` (`0`/`1`) | see "Decisions per pair" |
+| Log file | `Log`, `LogPairs` | `FILMFI_LOG` (path), `FILMFI_LOG_PAIRS` | `%LOCALAPPDATA%\FilmFI\filmfi.log`, restarted above 20 MB (the old one is kept as `.old`) |
+
+The registry values are in `HKCU\Software\FilmFI`. The page names any environment override that
+is set; a player inherits the environment when it starts. "Apply" asks the graph to seek to the
+current position; the flush makes the filter read the settings again, and the picture re-syncs
+within about half a second.
+
+Strength s places the intermediate frame at t · s instead of t (measured from the earlier source
+frame).
+
+## Output rate
+
+The filter reads the exact refresh rate of the display that shows the video (`QueryDisplayConfig`,
+e.g. 60000/1001) when playback starts, after a seek and after Apply, and once a second during
+playback (on a thread of its own, only when the renderer's window identifies the monitor). The
+output rate is that rate divided by the smallest whole number that keeps it at or below the
+maximum output rate, so every output frame is shown for the same number of refreshes. The filter
+only converts if this adds frames (output more than 5 % above the source rate, playback at 1×);
+otherwise it passes the source frames through unchanged.
+
+| Refresh rate | Max 60 (default) | Max 120 | Max 144 |
+|---|---|---|---|
+| 47.952 / 48 Hz | 47.952 / 48 | 47.952 / 48 | 47.952 / 48 |
+| 50 Hz | 50 | 50 | 50 |
+| 59.94 / 60 Hz | 59.94 / 60 | 59.94 / 60 | 59.94 / 60 |
+| 95.904 / 96 Hz | 47.952 / 48 (÷ 2) | 95.904 / 96 | 95.904 / 96 |
+| 100 Hz | 50 (÷ 2) | 100 | 100 |
+| 119.88 / 120 Hz | 59.94 / 60 (÷ 2) | 119.88 / 120 | 119.88 / 120 |
+| 144 Hz | 48 (÷ 3) | 72 (÷ 2) | 144 |
+| 165 Hz | 55 (÷ 3) | 82.5 (÷ 2) | 82.5 (÷ 2) |
+| 240 Hz | 60 (÷ 4) | 120 (÷ 2) | 120 (÷ 2) |
+
+Output frames lie on an exact integer grid of the output rate, anchored at the first frame after a
+start or seek (no drift over hours). The ratio does not have to be whole: 23.976 → 59.94 fps gives
+the phases 0, 0.4, 0.8, 0.2, 0.6.
+
+| Source | Typical material | 47.952 / 48 Hz | 50 Hz | 59.94 / 60 Hz |
+|---|---|---|---|---|
+| 23.976 fps | most films and series | × 2 | × 2.09 | × 2.5 |
+| 24.000 fps | some Blu-rays, cinema masters | × 2 | × 2.08 | × 2.5 |
+| 25 fps | European TV productions | × 1.92 | × 2 | × 2.4 |
+| 29.97 fps | US TV productions, 30p video | × 1.6 | × 1.67 | × 2 |
+| 50 / 59.94 fps | live TV and sport | pass-through | pass-through | × 1.2 / pass-through |
+
+## Runtime files
+
+`filmfi.ax` links TensorRT with delay loading, so the filter also loads without TensorRT (it then
+repeats frames).
+
+| What | Search order |
+|---|---|
+| TensorRT DLLs | `FILMFI_TENSORRT`, next to `filmfi.ax`, `<TENSORRT_ROOT>\bin` of the build |
+| Models (ONNX) | `FILMFI_MODELS`, `models\` next to `filmfi.ax`, `models\onnx` of the source tree |
+| Engine cache | `FILMFI_ENGINES`, `%LOCALAPPDATA%\FilmFI\engines` |
+
+Models: `python/export_onnx.py` writes `ifrnetl_enc_<W>x<H>.onnx` (encoder; IFRNet's four feature
+levels packed into one tensor) and `ifrnetl_flow_<W>x<H>.onnx` (decoder at t = 0.5, returns flows
+and mask) per network size, padded to multiples of 16. Other source sizes: `--sizes WxH` with the
+source size × resolution rounded up to a multiple of 16.
+
+Engines are built by TensorRT on the user's machine on the first use of a size (2–4 minutes; fp16,
+the grid-sample coordinate path pinned to fp32). Meanwhile the filter shows the source frames with
+a progress panel, and the property page shows a progress bar. "Build engines now" on the page (or
+`filmfi_graphtest prebuild <setting> [<fast 0|1>]`) builds the usual sizes (UHD and FHD, 16:9 and
+2.40:1) ahead. Engine file names carry the TensorRT version, the GPU and a stamp of the ONNX file,
+so a new driver, GPU or model gets new engines. An engine that cannot be loaded is renamed to
+`.bad` and built again once (not if the load failed for lack of video memory).
+
+## Tests
+
+```powershell
+# Output grid and rate helpers
+filmfi_scheduler_test
+# Decision logic against python/filmvfi/policy.py (3000 generated pairs per mode setting)
+python python/export_policy_ref.py                 # writes build\policy_ref.txt
+filmfi_policy_test
+# GPU core against the Python reference python/filmvfi/core_ref.py (TensorRT DLLs on PATH)
+python python/export_core_ref.py "<video.mkv>"    # writes build\refdata
+filmfi_core_test [--ref <dir>] [--onnx <dir>] [--engines <dir>] [--fp32] [--bench n]
+
+# Graph tests: LAV is loaded from its DLLs (--lav <folder>, default the MPC-HC LAV folder),
+# FilmFI from filmfi.ax next to the test program; nothing has to be registered.
+filmfi_graphtest compare <file>   # pass-through must be identical to the graph without FilmFI
+filmfi_graphtest rate <file> [--start s] [--frames n] [--fps 60000/1001] [--mode 5]
+filmfi_graphtest speed <file>     # source frames per second with and without FilmFI
+filmfi_graphtest seek <file>      # seeks and stop/run cycles: no hang, output restarts
+filmfi_graphtest soak <file> [--seconds n|0] [--seek-every s] [--fail-after n] [--apply-at s]
+filmfi_graphtest madvr <file> [--seconds n] [--fps display|rate]   # plays into madVR in a window
+```
+
+`rate` checks spacing, duration and side data; output frames on a source frame must show it
+exactly, and in mode 5 at least 90 % of the frames between source frames must be interpolated.
+`soak` fails on graph errors, 30 s without output, a stop slower than 15 s, more than 512 MB memory
+growth or an interpolation error; `--fail-after n` simulates a GPU error after n frames.
+
+Diagnostic variables:
+
+| Variable | Effect |
+|---|---|
+| `FILMFI_TARGET_FPS` | forces the display rate, e.g. `60000/1001` or `144` (turns the periodic check off) |
+| `FILMFI_WAIT_ENGINES` | the output thread waits for the engines instead of repeating frames |
+| `FILMFI_LOG_BUILD` | logs TensorRT's build phases |
+| `FILMFI_TEST_FAIL_AFTER` | simulates a GPU error after n source frames |
+| `GRAPHTEST_DUMP` | `filmfi_graphtest` writes output frames 20–24 as raw files to this folder |
+
+## Design
+
+### Threads and data flow
+
+- `Receive()` only queues the source frame (at most 4 waiting) and returns, so GPU work never
+  blocks the decoder. An output thread takes the frames from the queue, drives the GPU core and
+  delivers the output frames straight into the renderer's buffers. A third thread polls the
+  display rate.
+- Flush (seek): `BeginFlush` empties the queue; `EndFlush` waits until the output thread has
+  dropped everything from before the seek.
+- A media type change from the decoder travels with its frame and is attached to the first output
+  frame that shows it.
+
+### Side data
+
+LAV attaches side data only to samples that implement `IMediaSideData` (`src/media_side_data.h`),
+so the input pin offers its own allocator (`side_data.cpp`). It must honour the requested
+allocator properties exactly; otherwise LAV switches to its own allocator and the HDR metadata is
+lost. Every output frame carries the side data of the source frame it shows (intermediate frames:
+the nearer one). The YCbCr matrix comes from LAV's DXVA extended format bits, else from the frame
+size and bit depth.
+
+### GPU core (`core/`)
+
+- `FilmCore` keeps 5 source frames and 3 pairs on the GPU. The decoder's sample is released right
+  after the upload (a copy of its side data is kept).
+- Per source frame: upload, conversion to network resolution (box average, limited-range YCbCr →
+  RGB with the stream's matrix, in the signal domain, i.e. PQ for HDR, zero-padded to the engine
+  size) and the encoder. The encoder output is reused for both pairs the frame belongs to (a fixed
+  input mean of 0.5 instead of IFRNet's per-pair mean gives the same results).
+- Per pair: the flow network once, at t = 0.5, giving flows and a blend mask (IFRNet's residual
+  image is not used).
+- Per output frame at time t: a fixed-point iteration finds each pixel's position at t = 0.5;
+  there the network's own flows are taken and scaled (F_t→0 = 2t · F_0.5→0, F_t→1 = 2(1 − t) ·
+  F_0.5→1), which avoids second contours at occlusion edges. Flows and mask are upsampled to the
+  luma and chroma grids, both source frames are sampled backwards and blended at full resolution,
+  then rounded to the output bit depth.
+- All work runs on one CUDA stream.
+
+### Decisions per pair
+
+The core computes pair statistics on the GPU: mean difference of the two frames, difference after
+warping both to t = 0.5 (warp ratio: how much of the difference the flow fails to explain), luma
+histogram correlation, median and 95th percentile of the motion.
+
+- **Cut** (`CutDetector`): warp ratio > 0.6 with a mean difference > 0.12; or histogram
+  correlation < 0.6; or warp ratio > 0.6 with a mean difference > 0.04 that is more than 3× the
+  median of the previous 6 pairs; or warp ratio > 0.6 with a warped difference > 0.03 that is
+  more than 5× its median of the previous 6 pairs. Cuts show source frames and are never blended.
+- **`ShotPolicy`** decides each pair on its own: cut → source frame; warp ratio > 0.9 with motion
+  of at least 0.5 % of the width (flashes, fire) → source frame; with the fallback on, median
+  motion of at least 3 % of the width and warp ratio ≥ 0.5 → the nearer source frame (whip pans
+  with heavy motion blur, where the network finds only part of the motion); otherwise the mode's
+  strength.
+- `src/policy.cpp` is a line-by-line port of `python/filmvfi/policy.py`; `filmfi_policy_test`
+  checks that both decide every generated pair the same way.
+
+### Motion-adaptive network resolution
+
+IFRNet searches motion over a limited range in network pixels. At a high network resolution very
+fast motion spans many network pixels and is partly missed, which leaves smears and wavy contours.
+The core therefore holds two network sets: the set resolution and 0.125 (FHD: 0.25). Every frame is
+encoded at both; the flow network runs once per pair at the size `ResolutionSwitch` chooses
+(`src/policy.h`, port of `AdaptiveVFI` in `python/filmvfi/realtime.py`): to 0.125 when the motion's
+95th percentile of the pair before exceeds 2.5 % of the width and the median motion is at least
+0.2 × that percentile (most of the picture moves); back after 3 pairs in a row below 1.8 %, and
+after a cut. Thin objects standing still in front of racing terrain keep the set resolution,
+because the small network breaks them up.
+
+### Camera-motion fit
+
+At reduced network resolution the flow is noisy by a few tenths of a pixel, so fine rigid detail
+can wobble on slow pans. Per pair (not at cuts) a quadratic motion field (pan, zoom, rotation,
+perspective) is fitted to the network's motion with robust weights and refined on the luma
+difference at t = 0.5. It replaces the network's flow where its luma error is not larger and it
+lies within 3 network pixels; on repeating patterns, where the network can match one period off,
+also where its error is small compared with the local texture. Elsewhere (people, water,
+parallax) the network's flow stays. The fit is skipped when less than 30 % of the picture follows
+it.
+
+### Robustness
+
+- A GPU error during playback switches interpolation off (source frames are repeated); the core
+  is rebuilt at the next start or seek, at most twice per format.
+- A new frame size mid-stream is accepted if the renderer accepts it; the held frames are output
+  first and the core is rebuilt.
+- A timestamp jump back by more than 1 s re-anchors the output grid once three frames confirm it;
+  a gap longer than 10 s re-anchors at once.
+- The filter registers with `MERIT_DO_NOT_USE`, so it is never inserted automatically.
