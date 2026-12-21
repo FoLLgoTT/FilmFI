@@ -12,15 +12,18 @@ network.
 ## Why
 
 Films run at 24 frames per second. On a large screen, camera pans and fast motion judder visibly,
-and the larger the picture, the more it shows. The usual cure, the motion interpolation built into
-TVs and other displays, smooths the judder away. But it turns the picture into the
-"soap opera" look, and in fast scenes it smears, tears and adds halos around moving objects.
+and the larger the picture, the more it shows. Full motion interpolation smooths the judder away,
+but turns the picture into the "soap opera" look. TVs and other displays therefore offer their
+interpolation in several strengths, so that some of the film's motion character can be kept; in
+fast scenes, though, their interpolation smears, tears and adds halos around moving objects.
 
-FilmFI aims at the middle ground:
+On the PC, frame interpolation in the player so far meant full smoothness or none: there was no
+interpolation whose strength could be set freely. FilmFI closes that gap:
 
 - **Adjustable smoothness.** The strength sets how far the intermediate frames move towards full
-  smoothness. At low strengths some of the film's motion character is kept and the judder is
-  gone. At full strength motion is completely fluid. The strength is fixed for the whole film,
+  smoothness: five levels from 0.40 to 1.00, or any value from 0.25 to 1.00 in steps of 0.05. At
+  low strengths some of the film's motion character is kept and the judder is gone. At full
+  strength motion is completely fluid. The strength is fixed for the whole film,
   so nothing switches between scenes.
 - **As few artefacts as possible.** The motion network is IFRNet-L, which handles real footage
   with grain, motion blur and large motion far better than classic block matching. Around it,
