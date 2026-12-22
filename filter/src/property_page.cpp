@@ -247,17 +247,21 @@ void FilmFIPropertyPage::UpdateStatus() {
         if (st.message[0]) text += std::wstring(L"Last error: ") + st.message + L"\n";
     }
     // Engines built ahead of playback ("Build engines now").
-    auto wide = [](const std::string& s) { return std::wstring(s.begin(), s.end()); };
-    wchar_t line[512];
+    auto wide = [](const std::string& s) {
+        std::wstring w(MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), static_cast<int>(w.size()));
+        return w;
+    };
     if (pb.running) {
-        swprintf_s(line, L"Building engines: %d of %d sizes done%s%s%s.", pb.done, pb.total,
-                   pb.current.empty() ? L"" : L", now ", wide(pb.current).c_str(),
-                   pb.progress >= 0 ? (L" " + std::to_wstring(static_cast<int>(pb.progress * 100)) + L" %").c_str() : L"");
-        text += line;
+        text += L"Building engines: " + std::to_wstring(pb.done) + L" of " + std::to_wstring(pb.total) + L" sizes done";
+        if (!pb.current.empty()) text += L", now " + wide(pb.current);
+        if (pb.progress >= 0) text += L" " + std::to_wstring(static_cast<int>(pb.progress * 100)) + L" %";
+        text += L".";
     } else if (pb.total > 0) {
-        swprintf_s(line, L"Engines built for %d sizes%s%s.", pb.total, pb.error.empty() ? L"" : L"; error: ",
-                   wide(pb.error).c_str());
-        text += line;
+        // The error can be long (all messages of the ONNX parser): no fixed buffer.
+        text += L"Engines built for " + std::to_wstring(pb.total) + L" sizes";
+        if (!pb.error.empty()) text += L"; error: " + wide(pb.error.substr(0, 1000));
+        text += L".";
     } else if (!(status_ && st.streaming)) {
         text += L"\"Build engines now\" prepares the network setting above for UHD and FHD (16:9, 2.40:1), "
                 L"1-4 minutes per size.";

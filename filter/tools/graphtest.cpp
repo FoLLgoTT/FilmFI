@@ -35,6 +35,7 @@
 #include <random>
 #include <cwchar>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../src/filmfi_filter.h"
@@ -171,8 +172,25 @@ public:
     }
 };
 
+// typeseek --lose: the sink refuses samples that carry a type of another height than this one
+// (S_FALSE, as a renderer that is being flushed); 0: off.
+std::atomic<long> g_lose_not{0};
+std::atomic<int> g_lost{0};
+
 class CheckSink : public CBaseRenderer {
 public:
+    HRESULT Receive(IMediaSample* s) override {
+        AM_MEDIA_TYPE* type = nullptr;
+        if (g_lose_not && s->GetMediaType(&type) == S_OK && type) {
+            const int h = filmfi::ParseFormat(CMediaType(*type)).height;
+            DeleteMediaType(type);
+            if (h != g_lose_not) {
+                ++g_lost;
+                return S_FALSE;
+            }
+        }
+        return CBaseRenderer::Receive(s);
+    }
     CheckSink(HRESULT* hr, int max_frames)
         : CBaseRenderer(GUID_NULL, NAME("check sink"), nullptr, hr), max_frames_(max_frames) {
         done_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
@@ -190,6 +208,15 @@ public:
     }
 
     HRESULT CheckMediaType(const CMediaType* mt) override {
+        // typeseek --reject: refuses a new frame size, but only with the output frame rate (what the
+        // filter sends), not with the source's (its input pin asks first and would end the stream).
+        if (reject_size && info_.height && *mt->FormatType() == FORMAT_VideoInfo2) {
+            auto* v = reinterpret_cast<const VIDEOINFOHEADER2*>(mt->Format());
+            if (v->bmiHeader.biHeight != info_.height && v->AvgTimePerFrame < 300'000) {
+                ++rejected;
+                return VFW_E_TYPE_NOT_ACCEPTED;
+            }
+        }
         return filmfi::ParseFormat(*mt).valid ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
     }
 
@@ -314,6 +341,8 @@ public:
     }
 
     HANDLE done() const { return done_; }
+    bool reject_size = false;
+    std::atomic<int> rejected{0};
 
     std::vector<FrameRecord> frames;
     std::atomic<uint64_t> total{0};  // all frames received, also beyond the record limit
@@ -346,6 +375,9 @@ struct Options {
     std::wstring filmfi_mode;          // FILMFI_MODE, empty: the filter's default (rate test: high)
     double seek_every = 0;             // soak: random seek every n seconds (wall time), 0 = none
     long fail_after = 0;               // FILMFI_TEST_FAIL_AFTER: simulated GPU error after n frames
+    double change = 0;                 // typeseek: time of the frame size change in the file
+    bool lose = false;                 // typeseek: the renderer refuses the first sample of the new size
+    bool reject = false;               // typeseek: the renderer refuses the new size
     double apply_at = 0;               // soak: at n s switch the stored network resolution and apply it (as the property page)
 };
 
@@ -624,17 +656,19 @@ int RateTest(const Options& o) {
         if (f.stop - f.start < period - 1 || f.stop - f.start > period + 1) fail(L"wrong duration", i);
         if ((f.flags & 2) != (i == 0 ? 2 : 0)) fail(L"discontinuity flag", i);
         // expected content: nearer source frame
-        while (n + 1 < ref.frames.size() && ref.frames[n + 1].start <= f.start) ++n;
+        // Within 1 ms of a source frame, before or after, the output shows that frame: source
+        // times are rounded to milliseconds.
+        while (n + 1 < ref.frames.size() && ref.frames[n + 1].start <= f.start + 10'000) ++n;
         if (n + 1 >= ref.frames.size()) break;
         const double phase = static_cast<double>(f.start - ref.frames[n].start) / (ref.frames[n + 1].start - ref.frames[n].start);
         // Output frames on a source frame show it exactly. All others are interpolated, or show one
         // of the two source frames (cut, mode), with that frame's side data; interpolated frames
         // carry the side data of one of the two.
         const FrameRecord &a = ref.frames[n], &b = ref.frames[n + 1];
-        if (phase < 1e-3) {
+        if (f.start - a.start <= 10'000) {
             if (f.crc != a.crc) fail(L"shows the wrong source frame", i);
-        } else if (phase < 0.01 || phase > 0.99) {
-            // Within 1 % of a source frame (timestamps rounded to ms): that frame or an intermediate one.
+        } else if (phase < 0.05 || phase > 0.95) {
+            // Close to a source frame: that frame or an intermediate one.
         } else {
             ++between;
             if (f.crc != a.crc && f.crc != b.crc) ++interpolated;
@@ -714,6 +748,210 @@ int SeekTest(const Options& o) {
         DWORD t0 = GetTickCount();
         ctl->Stop();
         wprintf(L"  final stop in %lu ms\n", GetTickCount() - t0);
+    }
+    sink->Release();
+    wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
+    return errors ? 1 : 0;
+}
+
+// Frame copy between formats, as when the renderer keeps its old format.
+int CopyTest() {
+    int errors = 0;
+    const auto format = [](int w, int h, int stride_px, int bytes) {
+        filmfi::FrameFormat f;
+        f.width = stride_px;
+        f.height = h;
+        f.bytes_per_px = bytes;
+        f.stride = stride_px * bytes;
+        f.valid = w > 0;
+        return f;
+    };
+    const auto get = [](const std::vector<BYTE>& b, const filmfi::FrameFormat& f, int x, int row) {
+        const BYTE* p = b.data() + static_cast<size_t>(row) * f.stride;  // chroma rows follow the luma rows
+        return f.bytes_per_px == 2 ? static_cast<int>(reinterpret_cast<const uint16_t*>(p)[x]) : static_cast<int>(p[x]);
+    };
+    for (int in_b : {1, 2}) for (int out_b : {1, 2}) for (int out_h : {8, 12, 16}) for (int out_w : {16, 24}) {
+        const filmfi::FrameFormat in = format(16, 12, 16, in_b), out = format(out_w, out_h, out_w, out_b);
+        std::vector<BYTE> src(filmfi::FrameSize(in)), dst(filmfi::FrameSize(out) + 64, 0xAA);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<BYTE>(i * 37 + 11);
+        filmfi::CopyFrame(src.data(), in, dst.data(), out);
+        bool ok = true;
+        for (size_t i = dst.size() - 64; i < dst.size(); ++i) ok &= dst[i] == 0xAA;  // nothing behind the frame
+        const bool filled = in.height != out.height || in_b != out_b;
+        for (int plane = 0; plane < 2; ++plane) {
+            const int rows = plane ? out.height / 2 : out.height, in_rows = plane ? in.height / 2 : in.height;
+            for (int y = 0; y < rows; ++y) for (int x = 0; x < out.width; ++x) {
+                const int v = get(dst, out, x, (plane ? out.height : 0) + y);
+                if (y < in_rows && x < in.width) {
+                    const int s = get(src, in, x, (plane ? in.height : 0) + y);
+                    ok &= v == (in_b == out_b ? s : in_b == 1 ? s << 8 : s >> 8);
+                } else if (filled) {
+                    ok &= v == (plane ? 128 : 16) << (out_b == 2 ? 8 : 0);
+                }
+            }
+        }
+        if (!ok) { wprintf(L"  %d -> %d bytes, 16x12 -> %dx%d: wrong\n", in_b, out_b, out_w, out_h); ++errors; }
+    }
+    wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
+    return errors ? 1 : 0;
+}
+
+// Output rate changes during playback (FILMFI_TARGET_FPS changed while running).
+int SwitchTest(const Options& o) {
+    SetEnvironmentVariableW(L"FILMFI_WAIT_ENGINES", L"1");
+    const wchar_t* rates[] = {L"60000/1001", L"24", L"60", L"50", L"60000/1001", L"24"};
+    SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", rates[0]);
+    HRESULT hr = S_OK;
+    auto* sink = new CheckSink(&hr, 400);
+    sink->AddRef();
+    int errors = 0;
+    {
+        Graph g;
+        BuildChain(o, g, sink, true);
+        ComPtr<IMediaFilter> mf;
+        ComPtr<IMediaControl> ctl;
+        ComPtr<IMediaEvent> ev;
+        CHECK(g.graph->QueryInterface(IID_IMediaFilter, reinterpret_cast<void**>(&mf)));
+        CHECK(mf->SetSyncSource(nullptr));
+        CHECK(g.graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&ctl)));
+        CHECK(g.graph->QueryInterface(IID_IMediaEvent, reinterpret_cast<void**>(&ev)));
+        CHECK(ctl->Run());
+        // Changes the rate after every 50 outputs; the sink records all of them without a pause.
+        for (size_t r = 1; r < std::size(rates); ++r) {
+            const DWORD t0 = GetTickCount();
+            while (sink->total < 50 * r && GetTickCount() - t0 < 30000) Sleep(1);
+            SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", rates[r]);
+        }
+        if (!WaitForSink(ev, sink, 30000)) { wprintf(L"  TIMEOUT\n"); ++errors; }
+        ctl->Stop();
+        const auto f = sink->Snapshot();
+        // Every spacing is that of the current rate, in the order of `rates`. The first one after a
+        // change still has the old spacing; only from a faster rate to pass-through (24 fps, source
+        // times) it is shorter. A lost or additional output frame does not fit anywhere.
+        size_t r = 0;
+        const auto fits = [&](size_t k, int64_t d) {
+            const filmfi::Rational q = filmfi::ParseRate(rates[k]);
+            if (q.value() < 25) return d >= 405'000 && d <= 430'000;  // source times in ms
+            return std::llabs(d - 10'000'000LL * q.den / q.num) <= 1;
+        };
+        for (size_t i = 1; i < f.size(); ++i) {
+            const int64_t d = f[i].start - f[i - 1].start;
+            if (d > 405'000 && f[i].crc == f[i - 1].crc) {
+                wprintf(L"  output %zu: source frame shown twice\n", i);
+                ++errors;
+            }
+            if (fits(r, d)) continue;
+            if (r + 1 < std::size(rates)) {
+                const filmfi::Rational q = filmfi::ParseRate(rates[r]);
+                const bool to_pass = filmfi::ParseRate(rates[r + 1]).value() < 25;
+                const bool shorter = to_pass && d > 0 && d <= 10'000'000LL * q.den / q.num + 11'000;
+                if (shorter ? i + 1 < f.size() && fits(r + 1, f[i + 1].start - f[i].start) : fits(r + 1, d)) {
+                    ++r;
+                    wprintf(L"  %.4f s: now %s fps (spacing %.2f ms)\n", f[i].start / 1e7, rates[r], d / 1e4);
+                    continue;
+                }
+            }
+            wprintf(L"  output %zu: %.4f ms after the previous one at %s fps\n", i, d / 1e4, rates[r]);
+            ++errors;
+        }
+        wprintf(L"  %zu output frames, %zu of %zu rate changes\n", f.size(), r, std::size(rates) - 1);
+        if (r + 1 != std::size(rates)) ++errors;
+    }
+    sink->Release();
+    wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
+    return errors ? 1 : 0;
+}
+
+// Seeks from just before a frame size change to just after it and back, after a varying number of
+// frames, so that the flush discards the frame with the new type at different places. Every time
+// the output must go on, in the size of the new position (--reject: in the first size).
+int TypeSeekTest(const Options& o) {
+    // The source frames of the whole clip, for the picture content.
+    std::unordered_set<uint32_t> source;
+    {
+        Options all = o;
+        all.start = 0;
+        all.frames = 100000;
+        for (const FrameRecord& f : RunToSink(all, false).frames) source.insert(f.crc);
+    }
+    SetEnvironmentVariableW(L"FILMFI_WAIT_ENGINES", L"1");
+    SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
+    HRESULT hr = S_OK;
+    auto* sink = new CheckSink(&hr, 5);
+    sink->AddRef();
+    int errors = 0;
+    {
+        Graph g;
+        BuildChain(o, g, sink, true);
+        ComPtr<IMediaFilter> mf;
+        ComPtr<IMediaControl> ctl;
+        ComPtr<IMediaEvent> ev;
+        ComPtr<IMediaSeeking> seek;
+        CHECK(g.graph->QueryInterface(IID_IMediaFilter, reinterpret_cast<void**>(&mf)));
+        CHECK(mf->SetSyncSource(nullptr));
+        CHECK(g.graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&ctl)));
+        CHECK(g.graph->QueryInterface(IID_IMediaEvent, reinterpret_cast<void**>(&ev)));
+        CHECK(g.graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void**>(&seek)));
+        CHECK(ctl->Run());
+        if (!WaitForSink(ev, sink, 60000)) { wprintf(L"  TIMEOUT at the start\n"); ++errors; }
+        const long first = sink->info_.height;
+        long second = 0;
+        sink->reject_size = o.reject;
+        // At 24 -> 60 fps one in five output frames shows a source frame exactly, in its full size.
+        auto content = [&](int round, const wchar_t* where) {
+            const auto f = sink->Snapshot();
+            int same = 0;
+            for (size_t i = f.size() - std::min<size_t>(f.size(), 15); i < f.size(); ++i) same += static_cast<int>(source.count(f[i].crc));
+            if (same) return;
+            wprintf(L"  round %d: no source frame among the pictures %s the change\n", round, where);
+            ++errors;
+        };
+        auto go = [&](double t, int frames) {
+            REFERENCE_TIME pos = static_cast<REFERENCE_TIME>(t * 1e7);
+            CHECK(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning));
+            sink->SetLimit(static_cast<int>(sink->Snapshot().size()) + frames);
+            if (WaitForSink(ev, sink, 20000)) return true;
+            wprintf(L"  no output after the seek to %.2f s\n", t);
+            ++errors;
+            return false;
+        };
+        const int rounds = o.lose ? 8 : 24;
+        for (int i = 0; i < rounds && errors < 5; ++i) {
+            if (o.lose) {
+                // plays into the change until the renderer has refused the sample with the new type
+                const int lost = g_lost;
+                g_lose_not = first;
+                REFERENCE_TIME pos = static_cast<REFERENCE_TIME>((o.change - 0.4) * 1e7);
+                CHECK(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning));
+                for (int w = 0; w < 1000 && g_lost == lost; ++w) Sleep(10);
+                g_lose_not = 0;
+                if (g_lost == lost) { wprintf(L"  no sample with the new type\n"); ++errors; }
+            } else if (!go(o.change - 0.4, 12 + i)) {     // stops around the change (24 frames), before or after
+                continue;
+            }
+            if (i % 3 == 2) {                             // stop and run instead of a flush alone
+                CHECK(ctl->Stop());
+                CHECK(ctl->Run());
+            }
+            if (!go(o.change + 1.0, 15)) continue;
+            const long h = sink->info_.height;
+            if (!second) second = h;
+            if (h != second || (h == first) != o.reject) {
+                wprintf(L"  round %d: height %ld after the change (before it %ld)\n", i, h, first);
+                ++errors;
+            }
+            if (!o.reject) content(i, L"after");
+            if (!go(0.5, 15)) continue;
+            content(i, L"before");
+            if (sink->info_.height != first) {
+                wprintf(L"  round %d: height %ld before the change instead of %ld\n", i, sink->info_.height, first);
+                ++errors;
+            }
+        }
+        ctl->Stop();
+        wprintf(L"  %d rounds, height %ld before and %ld after the change, %d types refused\n", rounds, first, second,
+                sink->rejected.load());
+        if (o.reject && !sink->rejected) { wprintf(L"  no type was refused\n"); ++errors; }
     }
     sink->Release();
     wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
@@ -941,6 +1179,7 @@ LONG WINAPI CrashReport(EXCEPTION_POINTERS* ep) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring(argv[1]) == L"copytest") return CopyTest();
     SetUnhandledExceptionFilter(CrashReport);
     if (argc < 3) {
         fwprintf(stderr,
@@ -948,6 +1187,9 @@ int wmain(int argc, wchar_t** argv) {
                  L"       filmfi_graphtest rate <file> [--start s] [--frames n] [--fps 60000/1001] [--mode high]\n"
                  L"       filmfi_graphtest speed <file> [--start s] [--frames n] [--fps 60000/1001]\n"
                  L"       filmfi_graphtest seek <file> [--start s] [--fps 60000/1001]\n"
+                 L"       filmfi_graphtest switch <file> [--start s]\n"
+                 L"       filmfi_graphtest typeseek <file> --change s [--reject|--lose]\n"
+                 L"       filmfi_graphtest copytest\n"
                  L"       filmfi_graphtest soak <file> [--start s] [--seconds n|0] [--seek-every s] [--fail-after n] [--without]\n"
                  L"       filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fps display|rate]\n");
         return 2;
@@ -990,6 +1232,9 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--seconds" && i + 1 < argc) o.seconds = _wtof(argv[++i]);
         else if (a == L"--lav" && i + 1 < argc) o.lav_dir = argv[++i];
         else if (a == L"--without") o.without = true;
+        else if (a == L"--reject") o.reject = true;
+        else if (a == L"--lose") o.lose = true;
+        else if (a == L"--change" && i + 1 < argc) o.change = _wtof(argv[++i]);
         else if (a == L"--fps" && i + 1 < argc) { o.fps = argv[++i]; fps_given = true; }
         else if (a == L"--mode" && i + 1 < argc) o.filmfi_mode = argv[++i];
         else if (a == L"--seek-every" && i + 1 < argc) o.seek_every = _wtof(argv[++i]);
@@ -1009,6 +1254,8 @@ int wmain(int argc, wchar_t** argv) {
              : o.mode == L"rate" ? RateTest(o)
              : o.mode == L"speed" ? SpeedTest(o)
              : o.mode == L"seek" ? SeekTest(o)
+             : o.mode == L"switch" ? SwitchTest(o)
+             : o.mode == L"typeseek" ? TypeSeekTest(o)
              : o.mode == L"soak" ? SoakTest(o)
                                  : Compare(o);
     CoUninitialize();

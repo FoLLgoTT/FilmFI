@@ -130,9 +130,9 @@ int main(int argc, char** argv) {
         if (JsonValue(meta, "version") != "ifrnet-l")
             throw CoreError("reference data for IFRNet-L expected (export_core_ref.py)");
         const std::string prefix = "ifrnetl";
-        cfg.enc_onnx = (onnx_dir / (prefix + "_enc" + tag)).string();
-        cfg.flow_onnx = (onnx_dir / (prefix + "_flow" + tag)).string();
-        cfg.engine_dir = engines.string();
+        cfg.enc_onnx = PathToUtf8(onnx_dir / (prefix + "_enc" + tag));
+        cfg.flow_onnx = PathToUtf8(onnx_dir / (prefix + "_flow" + tag));
+        cfg.engine_dir = PathToUtf8(engines);
         cfg.build.fp16 = !fp32;
 
         FilmCore core;

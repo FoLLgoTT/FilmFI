@@ -4,7 +4,8 @@
 // on the grid tau_k = T0 + k / rate, anchored at the first frame after a reset (start of
 // playback, seek). Every output frame between two source frames n and n+1 gets the phase
 // (tau - t_n) / (t_{n+1} - t_n) in [0, 1): 0 shows frame n, later phases are intermediate
-// frames between n and n+1 (in phase 2 shown as the nearer source frame).
+// frames between n and n+1. Source times are often rounded to milliseconds (MKV): an output time
+// within about 1 ms of a source frame, before or after, counts as that frame's time (phase 0).
 #pragma once
 
 #include <cstdint>
@@ -26,8 +27,8 @@ public:
     // pass_through: one output per source frame with the source timestamps.
     void Configure(Rational out_rate, bool pass_through);
     void Reset();
-    // New rate from the last source frame on (display mode switched during playback): the grid
-    // restarts at that frame's time, outputs before it stay as they were.
+    // New rate from the last source frame on (display mode switched during playback): the new grid
+    // starts at the next output time of the old one, outputs before it stay as they were.
     void Reanchor(Rational out_rate, bool pass_through);
     Rational rate() const { return rate_; }
 
@@ -47,6 +48,8 @@ public:
 
 private:
     int64_t Grid(int64_t k) const;
+    // Output times this close to a source frame show that frame (100 ns units).
+    int64_t Snap() const;
 
     Rational rate_{60, 1};
     bool pass_through_ = false;

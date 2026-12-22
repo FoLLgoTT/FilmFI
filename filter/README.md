@@ -48,7 +48,8 @@ otherwise it passes the source frames through unchanged.
 
 Output frames lie on an exact integer grid of the output rate, anchored at the first frame after a
 start or seek (no drift over hours). The ratio does not have to be whole: 23.976 → 59.94 fps gives
-the phases 0, 0.4, 0.8, 0.2, 0.6.
+the phases 0, 0.4, 0.8, 0.2, 0.6. Source times rounded to milliseconds (MKV) are allowed for: an output
+time within about 1 ms of a source frame shows that frame.
 
 | Source | Typical material | 47.952 / 48 Hz | 50 Hz | 59.94 / 60 Hz |
 |---|---|---|---|---|
@@ -100,6 +101,9 @@ filmfi_graphtest compare <file>   # pass-through must be identical to the graph 
 filmfi_graphtest rate <file> [--start s] [--frames n] [--fps 60000/1001] [--mode 5]
 filmfi_graphtest speed <file>     # source frames per second with and without FilmFI
 filmfi_graphtest seek <file>      # seeks and stop/run cycles: no hang, output restarts
+filmfi_graphtest switch <file>    # output rate changes during playback: every spacing as expected
+filmfi_graphtest typeseek <file> --change s [--reject|--lose]  # seeks around a frame size change at s
+filmfi_graphtest copytest         # frame copy between formats (no file, no GPU)
 filmfi_graphtest soak <file> [--seconds n|0] [--seek-every s] [--fail-after n] [--apply-at s]
 filmfi_graphtest madvr <file> [--seconds n] [--fps display|rate]   # plays into madVR in a window
 ```
@@ -117,6 +121,7 @@ Diagnostic variables:
 | `FILMFI_WAIT_ENGINES` | the output thread waits for the engines instead of repeating frames |
 | `FILMFI_LOG_BUILD` | logs TensorRT's build phases |
 | `FILMFI_TEST_FAIL_AFTER` | simulates a GPU error after n source frames |
+| `FILMFI_TEST_FAIL_LOAD` | makes the first n attempts to load the engines fail |
 | `GRAPHTEST_DUMP` | `filmfi_graphtest` writes output frames 20–24 as raw files to this folder |
 
 ## Design
@@ -202,9 +207,15 @@ it.
 ### Robustness
 
 - A GPU error during playback switches interpolation off (source frames are repeated); the core
-  is rebuilt at the next start or seek, at most twice per format.
+  is rebuilt at the next start or seek, at most twice per format. If the engines cannot be loaded
+  (e.g. too little free video memory), it tries again after 10 s, also during playback. 1000 frames
+  without an error restore the retries.
 - A new frame size mid-stream is accepted if the renderer accepts it; the held frames are output
-  first and the core is rebuilt.
+  first and the core is rebuilt. Every frame carries the decoder's last media type, so a change is
+  not lost with a frame that a seek or stop discards. If the renderer refuses the new format
+  when the decoder attaches it, playback ends with an error, as without the filter. If it accepts it
+  first and refuses it with the output frame, the source frames are copied into the old format,
+  without interpolation.
 - A timestamp jump back by more than 1 s re-anchors the output grid once three frames confirm it;
   a gap longer than 10 s re-anchors at once.
 - The filter registers with `MERIT_DO_NOT_USE`, so it is never inserted automatically.

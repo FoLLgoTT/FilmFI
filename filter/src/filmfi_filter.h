@@ -51,6 +51,9 @@ struct FrameFormat {
 
 FrameFormat ParseFormat(const CMediaType& mt);
 bool IsSupportedSubtype(const GUID& subtype);
+// Copies a frame plane by plane; strides may differ. If the renderer kept another height or bit
+// depth, the frame is cut or surrounded by black, and NV12 <-> P010/P016 is converted.
+void CopyFrame(const BYTE* src, const FrameFormat& in, BYTE* dst, const FrameFormat& out);
 LONG FrameSize(const FrameFormat& f);  // bytes for all planes at the given stride
 
 // Optional diagnostics, appended to the log file (Settings::LogPath; none if empty). The file is
@@ -65,7 +68,9 @@ struct SourceFrame {
     int64_t stop = 0;
     uint64_t seq = 0;
     FrameFormat fmt;
-    std::shared_ptr<CMediaType> new_type;  // set if the decoder changed the media type with this frame
+    // The type the decoder last attached to a sample (null: none since the connection). Every frame
+    // carries it, so a change is not lost with a frame that a flush or stop discards.
+    std::shared_ptr<CMediaType> type;
 
     SourceFrame() = default;
     SourceFrame(const SourceFrame&) = delete;
@@ -125,9 +130,15 @@ public:
     HRESULT GetMediaType(int position, CMediaType* mt) override;
     HRESULT DecideBufferSize(IMemAllocator* allocator, ALLOCATOR_PROPERTIES* props) override;
     HRESULT SetMediaType(PIN_DIRECTION dir, const CMediaType* mt) override;
+    HRESULT CompleteConnect(PIN_DIRECTION dir, IPin* pin) override;
+    HRESULT BreakConnect(PIN_DIRECTION dir) override;
 
     // CTransformFilter: streaming
     HRESULT Receive(IMediaSample* sample) override;
+    // Around the input pin's Receive: keep the type of a sample refused during a flush or stop
+    // (the decoder attaches a type only once).
+    void BeforeReceive() { type_read_ = false; }
+    void AfterReceive(IMediaSample* sample, HRESULT hr);
     HRESULT Transform(IMediaSample*, IMediaSample*) override { return E_UNEXPECTED; }  // not used
     HRESULT EndOfStream() override;
     HRESULT BeginFlush() override;
@@ -147,8 +158,20 @@ private:
     Rational ChooseOutputRate(bool* pass_through, const CMediaType* in = nullptr, const Rational* refresh = nullptr);
     // Reads the settings (registry + environment) and opens/closes the log accordingly.
     void ReloadSettings();
-    // from_renderer: false if the monitor is only a guess (foreground window, primary monitor).
-    HMONITOR RendererMonitor(bool* from_renderer = nullptr);
+    // Where the renderer shows the video. FindRenderTarget asks the renderer (COM), so only the
+    // player's threads call it; the filter's own threads use the copy from the last start or
+    // flush and plain Win32 calls. Asking from there could hang Stop, which waits for these
+    // threads, if the renderer passed the call on to the stopping thread's window.
+    struct RenderTarget {
+        HWND window = nullptr;  // the player's window that owns the video window
+        RECT rect{};            // else: position of the renderer's own window (empty: unknown)
+    };
+    RenderTarget FindRenderTarget();
+    void UpdateRenderTarget();  // FindRenderTarget into target_
+    // Refresh rate of the monitor of target_ (no COM).
+    Rational TargetRefresh(bool* from_target = nullptr);
+    // from_target: false if the monitor is only a guess (foreground window, primary monitor).
+    static HMONITOR MonitorOf(const RenderTarget& target, bool* from_target = nullptr);
 
     bool Enqueue(QueueItem&& item);  // false if flushing or stopping
     void ClearQueue();
@@ -167,14 +190,22 @@ private:
     void EmitPending(bool final);
     // One output frame of a held pair: a source frame from the GPU copy, or (interp_t >= 0) the
     // intermediate frame of `pair` at interp_t; `src` supplies side data and flags.
-    void DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair = -1, double interp_t = -1.0);
+    // False if nothing was sent (the picture is gone, or stopping).
+    bool DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair = -1, double interp_t = -1.0);
     // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer.
     IMediaSample* NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start, REFERENCE_TIME stop,
                             BYTE** dst);
     void SendOutput(IMediaSample* out);
+    // The renderer's buffers can hold the core's frames of this format.
+    bool OutputFits(int width, int height, int bytes_per_px) const;
+    // Adds a frame to the GPU core and makes it the last held frame; pair index as Interpolator::Push.
+    int64_t PushToCore(const SourceFrame& frame);
     bool Aborted() const { return flush_gen_.load() != worker_gen_.load() || delivery_hr_.load() != S_OK; }
 
     FrameFormat in_fmt_;   // current input format (streaming thread)
+    std::shared_ptr<CMediaType> in_type_;    // last type attached by the decoder (streaming thread)
+    std::shared_ptr<CMediaType> late_type_;  // type of a refused sample, applied with the next one
+    bool type_read_ = false;                 // Receive has read the current sample's type
     FrameFormat out_fmt_;  // current output format (output thread while streaming)
     uint64_t next_seq_ = 0;
     REFERENCE_TIME last_stop_ = 0;  // for frames without timestamps
@@ -185,6 +216,7 @@ private:
     std::deque<QueueItem> queue_;
     bool stopping_ = false;
     bool flushing_ = false;
+    bool worker_done_ = false;             // the output thread has left its loop
     std::atomic<uint64_t> flush_gen_{0};   // incremented by BeginFlush
     std::atomic<uint64_t> worker_gen_{0};  // flush generation the output thread has reset for
     std::atomic<HRESULT> delivery_hr_{S_OK};
@@ -193,8 +225,10 @@ private:
     // Output thread state
     Scheduler sched_;
     std::optional<SourceFrame> prev_;
-    std::shared_ptr<CMediaType> pending_type_;
+    std::shared_ptr<CMediaType> pending_type_;  // not yet sent to the renderer; survives flush and stop
     uint64_t pending_type_seq_ = 0;
+    bool type_attached_ = false;  // the output sample just made carries pending_type_
+    std::shared_ptr<CMediaType> seen_type_;     // SourceFrame::type of the last processed frame
     double segment_rate_ = 1.0;
     // Display rate check during playback (review 21 Dec 2026): a thread asks Windows once a
     // second (QueryDisplayConfig can take milliseconds, so not on the output thread) and only if
@@ -208,6 +242,7 @@ private:
     std::atomic<uint64_t> polled_refresh_{0};  // num << 32 | den, 0: none
     std::thread rate_thread_;
     std::mutex rate_mu_;
+    RenderTarget target_;  // under rate_mu_
     std::condition_variable rate_cv_;
     bool rate_stop_ = false;
     void RateLoop();
