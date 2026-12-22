@@ -9,7 +9,8 @@
 // the previous frame it forms a pair, which is analysed at once (flow network, statistics, cut rule) and
 // passed to the ShotPolicy. With a fast-motion resolution (StreamFormat::fast_res) the core holds
 // a second, smaller network set, and the ResolutionSwitch picks the set for each pair from the
-// motion of the pair before. The decision for a pair is known once `kLookahead` further pairs have
+// motion of the pair before; a pair in which very fast motion begins is analysed a second time with
+// the small set. The decision for a pair is known once `kLookahead` further pairs have
 // been pushed (0: right after its analysis; at the end of the stream, Finish()). The filter holds the output frames of a pair
 // until then and renders them with Render() (intermediate frame) or RenderSource() (a source frame
 // from the GPU copy), then releases the pair with Done().

@@ -489,8 +489,16 @@ int64_t Interpolator::Push(uint64_t seq, const uint8_t* frame, int width, int he
             p.slot = ps;
             p.st = core_->Stats(ps);
             p.cut = cuts_.Push(p.st);
+            if (core_->has_fast()) {
+                // Very fast motion begins with this pair: analyse it again with the fast set. The cut
+                // decision stays (the cut rule sees every pair once).
+                if (switch_.Retry(p.st, p.cut)) {
+                    core_->Analyze(last_frame_, slot, ps, 1);
+                    p.st = core_->Stats(ps);
+                }
+                switch_.Push(p.st, p.cut);
+            }
             p.level = core_->PairLevel(ps);
-            if (core_->has_fast()) switch_.Push(p.st, p.cut);
             ++pair_count_;
             if (p.level) ++fast_count_;
             if (camera_ && !p.cut) core_->CameraFit(ps);

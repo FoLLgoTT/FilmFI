@@ -39,6 +39,8 @@ def main():
                     help="switch to --fast-res above this motion_p95 (fraction of the image width)")
     ap.add_argument("--fast-down", type=float, default=0.018, help="switch back below this motion_p95 ...")
     ap.add_argument("--fast-hold", type=int, default=3, help="... for this many pairs in a row")
+    ap.add_argument("--fast-late", action="store_true",
+                    help="switch to --fast-res only from the next pair on (the filter until 22 Dec 2026)")
     ap.add_argument("--fuse", action="store_true",
                     help="with --fast-res: fast pairs run both sets, per region the flow that explains the pair better")
     ap.add_argument("--temporal", action="store_true",
@@ -76,7 +78,8 @@ def main():
         fast = RealtimeVFI(reader.w, reader.h, a.version, a.fast_res, not a.no_reuse,
                            camera=a.camera, static=a.static, fallback=a.fallback,
                            temporal=a.temporal)
-        rt = AdaptiveVFI(rt, fast, a.fast_up, a.fast_down, a.fast_hold, fuse=a.fuse)
+        rt = AdaptiveVFI(rt, fast, a.fast_up, a.fast_down, a.fast_hold, fuse=a.fuse,
+                         instant=not a.fast_late)
     policy = ShotPolicy(a.mode, custom=a.custom, unsure=a.unsure, unsure_motion=a.unsure_motion, unsure_ratio=a.unsure_ratio,
                         unsure_strength=a.unsure_strength)
     codec = "libx265" if reader.color.is_pq else "libx264"
@@ -161,7 +164,8 @@ def main():
         u = rt.fuse_log
         print(f"fused pairs: {len(u)}, share from the base set: mean {sum(u) / len(u):.2f}")
     if getattr(rt, "log", None):
-        print(f"adaptive resolution: {sum(rt.log)} of {len(rt.log)} pairs at {a.fast_res}")
+        print(f"adaptive resolution: {sum(rt.log)} of {len(rt.log)} pairs at {a.fast_res}, "
+              f"{rt.instant_count} switched at once")
     if rt.camera_log:
         u = [c["used"] for c in rt.camera_log]
         print(f"camera fit: {len(u)} pairs, share of the image using it: mean {sum(u) / len(u):.2f}, min {min(u):.2f}")

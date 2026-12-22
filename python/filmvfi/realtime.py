@@ -277,13 +277,14 @@ class RealtimeVFI:
         return full, x, f, _hist(luma(x[:, :, : self.nh, : self.nw].float()))
 
     @torch.inference_mode()
-    def analyze(self, a, b) -> Pair:
+    def analyze(self, a, b, cut: bool | None = None) -> Pair:
+        """cut: decision already made for this pair (second analysis at another size); None: decide."""
         fm = self.net.flow_mask(a[:3], b[:3], 0.5).float()
         x0 = a[1][:, :, : self.nh, : self.nw].float()
         x1 = b[1][:, :, : self.nh, : self.nw].float()
         fmc = fm[:, :, : self.nh, : self.nw]
         st = pair_stats(x0, x1, fmc, a[3], b[3])
-        st.cut = self.cuts.push(st)
+        st.cut = self.cuts.push(st) if cut is None else cut
         if st.cut:
             self.tstate["v"] = None
         elif self.temporal and self.tstate["v"] is not None:
@@ -327,7 +328,8 @@ class AdaptiveVFI:
     Decision for the next pair, from the motion_p95 of the pair just analysed (fraction of the
     image width; the same unit at both resolutions):
       - at the base resolution: switch to the fast one when motion_p95 > up. The base network
-        underestimates very fast motion, so `up` sits low.
+        underestimates very fast motion, so `up` sits low. With `instant` (default, 22 Dec 2026)
+        this pair is analysed again at the fast resolution instead of only the next ones.
       - at the fast resolution: switch back when motion_p95 < down for `hold` pairs in a row.
       - a cut: back to the base resolution (the new shot's motion is unknown).
     Both only count motion as very fast when most of the picture moves (motion_p50 >= share *
@@ -337,10 +339,12 @@ class AdaptiveVFI:
     """
 
     def __init__(self, base: RealtimeVFI, fast: RealtimeVFI, up: float = 0.025, down: float = 0.018,
-                 hold: int = 3, fuse: bool = False, share: float = 0.2):
+                 hold: int = 3, fuse: bool = False, share: float = 0.2, instant: bool = True):
         self.base, self.fast, self.up, self.down, self.hold = base, fast, up, down, hold
         self.share = share
         self.fuse = fuse   # fast pairs: run both sets, per region the flow that explains the pair better
+        self.instant = instant   # a pair that triggers the switch is analysed again at the fast size
+        self.instant_count = 0
         self.fuse_log: list = []
         fast.cuts = base.cuts                    # one cut history for the sequence
         fast.tstate = base.tstate                # one motion history
@@ -360,6 +364,12 @@ class AdaptiveVFI:
         fast = self.use_fast
         rt = self.fast if fast else self.base
         p = rt.analyze(a[1 if fast else 0], b[1 if fast else 0])
+        if self.instant and not fast and not p.stats.cut and p.stats.motion_p95 > self.up \
+                and p.stats.motion_p50 >= self.share * p.stats.motion_p95:
+            fast, rt = True, self.fast
+            p = rt.analyze(a[1], b[1], cut=False)
+            self.use_fast, self.calm = True, 0
+            self.instant_count += 1
         p.rt = rt
         if fast and self.fuse and not p.stats.cut:
             p = self._fused(a[0], b[0], p)
