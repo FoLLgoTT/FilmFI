@@ -35,13 +35,13 @@ int main(int argc, char** argv) {
         for (Row& r : rows)
             in >> r.st.raw_err >> r.st.warp_err >> r.st.warp_ratio >> r.st.hist_corr >> r.st.motion_p50 >>
                 r.st.motion_p95 >> r.cut >> r.level >> r.strength >> r.reason;
-        // "custom:<strength>": custom mode; "+unsure": fallback on unsure fast motion
+        // "custom:<strength>": custom mode; "+fast": even blend
         Mode mode = Mode::Off;
         double custom = 0.6;
         std::string base = mode_name;
-        bool unsure = false;
-        if (const size_t plus = base.find("+unsure"); plus != std::string::npos) {
-            unsure = true;
+        bool fast = false;
+        if (const size_t plus = base.find("+fast"); plus != std::string::npos) {
+            fast = true;
             base = base.substr(0, plus);
         }
         if (base.rfind("custom:", 0) == 0) {
@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
             base = "custom";
         }
         ParseMode(std::wstring(base.begin(), base.end()), &mode);
-        ShotPolicy pol(mode, custom, lookahead, unsure);
+        ShotPolicy pol(mode, custom, lookahead, fast);
         CutDetector cuts;
         int mismatches = 0, cut_mismatches = 0;
         int64_t next = 0;
@@ -58,7 +58,8 @@ int main(int argc, char** argv) {
                 const Decision& d = pol.At(next);
                 const Row& r = rows[static_cast<size_t>(next)];
                 const std::string reason = d.reason;
-                const bool same = std::fabs(d.level - r.level) < 1e-9 && std::fabs(d.strength - r.strength) < 1e-9 &&
+                const bool blend = r.reason == "fast" || r.reason == "off";
+                const bool same = d.blend == blend && std::fabs(d.level - r.level) < 1e-9 && std::fabs(d.strength - r.strength) < 1e-9 &&
                                   reason == r.reason;
                 if (!same && mismatches++ < 5)
                     std::printf("  pair %lld: C++ level %.4f strength %.4f %s, Python %.4f %.4f %s\n",
@@ -134,6 +135,39 @@ int main(int argc, char** argv) {
         ++runs;
         std::printf("resolution switch at once: %zu steps, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad,
                     bad ? "FAIL" : "ok");
+    }
+    {
+        // Cadence of the blend: 24 -> 60 is A A 75%B | B 25%C; whole ratios repeat the film frames.
+        struct Case { double source, output; std::vector<double> phases, want; };
+        const Case cases[] = {{24, 60, {0.0, 0.4, 0.8, 0.2, 0.6}, {0, 0, 0.75, 0, 0.25}},
+                              {25, 60, {0.0, 5 / 12.0, 10 / 12.0, 0.25, 8 / 12.0}, {0, 0, 0.85, 0, 0.45}},
+                              {24, 120, {0.0, 0.2, 0.4, 0.6, 0.8}, {0, 0, 0, 0, 0}},
+                              {24, 48, {0.0, 0.5}, {0, 0}}};
+        struct Ratio { double source, output; bool whole; };
+        const Ratio ratios[] = {{23.976, 47.952, true}, {24, 47.952, true}, {23.976, 119.88, true}, {24, 144, true},
+                                {25, 50, true}, {29.97, 59.94, true}, {23.976, 59.94, false}, {23.976, 50, false},
+                                {25, 59.94, false}, {25, 119.88, false}, {25, 48, false}, {50, 59.94, false}, {0, 60, false}};
+        int bad = 0;
+        for (const Case& c : cases)
+            for (size_t i = 0; i < c.phases.size(); ++i)
+                bad += std::fabs(BlendWeight(c.phases[i], c.source / c.output, WholeRatio(c.source, c.output)) - c.want[i]) > 1e-9;
+        for (const Ratio& r : ratios) bad += WholeRatio(r.source, r.output) != r.whole;
+        // The meter: times rounded to milliseconds, a gap, a seek; output rate, whole or not.
+        struct Meter { double fps, output; bool whole; };
+        for (const Meter& m : {Meter{23.976, 59.94, false}, Meter{23.976, 47.952, true}, Meter{23.976, 119.88, true},
+                               Meter{25, 50, true}, Meter{23.976, 50, false}, Meter{29.97, 59.94, true}, Meter{50, 59.94, false}}) {
+            FrameRateMeter meter;
+            for (int i = 0; i < 100; ++i) {
+                if (i == 60) meter.Seek();
+                const double t = i / m.fps + (i >= 40 ? 0.5 : 0.0) + (i >= 60 ? 100.0 : 0.0);
+                meter.Push(static_cast<int64_t>(std::floor(t * 1000 + 0.5)) * 10'000);
+                if (i >= 24) bad += WholeRatio(meter.fps(), m.output) != m.whole;
+                else bad += meter.fps() != 0;
+            }
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("blend weights: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
     }
     std::printf("%s (%d runs)\n", failed || !runs ? "FAIL" : "PASS", runs);
     return failed || !runs ? 1 : 0;

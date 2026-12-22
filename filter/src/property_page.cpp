@@ -17,28 +17,16 @@ namespace filmfi {
 namespace {
 
 constexpr UINT_PTR kTimer = 1;
-const wchar_t* const kModeNames[kModeCount] = {L"Off - repeat source frames", L"1 - strength 0.40",
-                                              L"2 - strength 0.55", L"3 - strength 0.70", L"4 - strength 0.85",
-                                              L"5 - strength 1.00 (fully smooth)", L"Custom - strength as set below"};
-// Custom strength 0.25 .. 1.00 in steps of 0.05.
-constexpr int kStrengths = 16;
-const wchar_t* const kStrengthNames[kStrengths] = {L"0.25", L"0.30", L"0.35", L"0.40", L"0.45", L"0.50",
-                                                   L"0.55", L"0.60", L"0.65", L"0.70", L"0.75", L"0.80",
-                                                   L"0.85", L"0.90", L"0.95", L"1.00"};
-double StrengthOf(int i) { return 0.25 + 0.05 * i; }
-int StrengthIndex(double v) {
-    const int i = static_cast<int>(std::lround((v - 0.25) / 0.05));
-    return i < 0 ? 0 : i >= kStrengths ? kStrengths - 1 : i;
+// The strength slider: position 0 = Off, then steps of 5 % up to 20 = Maximum.
+constexpr int kSliderMax = 20;
+int SliderPos(Mode mode, double custom) {
+    return mode == Mode::Off ? 0 : std::clamp(static_cast<int>(std::lround(ModeStrength(mode, custom) * kSliderMax)), 1, kSliderMax);
 }
-int Sel(HWND dlg, int id);
-const wchar_t* ModeLabel(int m) {
-    static const wchar_t* const names[kModeCount] = {L"off", L"1", L"2", L"3", L"4", L"5", L"custom"};
-    return names[m >= 0 && m < kModeCount ? m : 0];
+std::wstring StrengthLabel(int pos) {
+    return pos <= 0 ? L"Off" : pos >= kSliderMax ? L"Maximum" : std::to_wstring(pos * 100 / kSliderMax) + L"%";
 }
-// The custom strength only takes part in the Custom mode.
-void EnableModeFields(HWND dlg) {
-    EnableWindow(GetDlgItem(dlg, IDC_CUSTOM), Sel(dlg, IDC_MODE) == static_cast<int>(Mode::Custom));
-}
+int StrengthSel(HWND dlg) { return static_cast<int>(SendDlgItemMessageW(dlg, IDC_STRENGTH, TBM_GETPOS, 0, 0)); }
+void ShowStrength(HWND dlg) { SetDlgItemTextW(dlg, IDC_STRENGTH_TEXT, StrengthLabel(StrengthSel(dlg)).c_str()); }
 const wchar_t* const kResNames[] = {L"0.5 (sharpest, needs a very fast GPU)", L"0.375 (sharper, needs a fast GPU)",
                                     L"0.25 (default)", L"0.1875 (less GPU load)"};
 const wchar_t* const kMaxFpsNames[kMaxFpsCount] = {L"60 fps (default)", L"120 fps (fast GPU)", L"144 fps (very fast GPU)"};
@@ -55,7 +43,7 @@ void Fill(HWND dlg, int id, const wchar_t* const* items, int n, int sel) {
 
 std::wstring EnvOverrides() {
     std::wstring s;
-    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_UNSURE"}) {
+    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_FAST_BLEND"}) {
         wchar_t buf[MAX_PATH];
         if (GetEnvironmentVariableW(name, buf, MAX_PATH)) {
             s += s.empty() ? L"Environment variables override these settings: " : L", ";
@@ -88,8 +76,8 @@ FilmFIPropertyPage::FilmFIPropertyPage(LPUNKNOWN outer, HRESULT* hr)
 }
 
 HRESULT FilmFIPropertyPage::OnConnect(IUnknown* unknown) {
-    // The dialog's progress bar (engine builds) needs the common control class.
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
+    // The dialog's slider and progress bar (engine builds) need their common control classes.
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS | ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
     if (status_) status_->Release();
     status_ = nullptr;
@@ -107,8 +95,10 @@ HRESULT FilmFIPropertyPage::OnDisconnect() {
 HRESULT FilmFIPropertyPage::OnActivate() {
     const Settings s = Settings::LoadStored();
     loading_ = true;
-    Fill(m_Dlg, IDC_MODE, kModeNames, kModeCount, static_cast<int>(s.mode));
-    Fill(m_Dlg, IDC_CUSTOM, kStrengthNames, kStrengths, StrengthIndex(s.custom));
+    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETRANGE, FALSE, MAKELPARAM(0, kSliderMax));
+    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPAGESIZE, 0, 2);
+    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, SliderPos(s.mode, s.custom));
+    ShowStrength(m_Dlg);
     int res_sel = 2;
     for (int i = 0; i < kNetworkResolutionCount; ++i)
         if (std::fabs(s.network_res - kNetworkResolutions[i]) < 1e-6) res_sel = i;
@@ -121,8 +111,7 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     CheckDlgButton(m_Dlg, IDC_LOG_PAIRS, s.log_pairs ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_ADAPTIVE_RES, s.adaptive_res ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_CAMERA, s.camera ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(m_Dlg, IDC_UNSURE, s.unsure ? BST_CHECKED : BST_UNCHECKED);
-    EnableModeFields(m_Dlg);
+    CheckDlgButton(m_Dlg, IDC_FAST_BLEND, s.fast_blend ? BST_CHECKED : BST_UNCHECKED);
     SetDlgItemTextW(m_Dlg, IDC_OVERRIDES, EnvOverrides().c_str());
     loading_ = false;
     UpdateStatus();
@@ -137,8 +126,11 @@ HRESULT FilmFIPropertyPage::OnDeactivate() {
 
 HRESULT FilmFIPropertyPage::OnApplyChanges() {
     Settings s = Settings::LoadStored();
-    const int mode = Sel(m_Dlg, IDC_MODE);
-    if (mode >= 0) s.mode = static_cast<Mode>(mode);
+    // Only if it was moved: a stored value between the steps stays.
+    if (const int pos = StrengthSel(m_Dlg); pos != SliderPos(s.mode, s.custom)) {
+        s.mode = pos > 0 ? Mode::Custom : Mode::Off;
+        if (pos > 0) s.custom = static_cast<double>(pos) / kSliderMax;
+    }
     const int res = Sel(m_Dlg, IDC_NETWORK_RES);
     if (res >= 0) s.network_res = kNetworkResolutions[res];
     const int fps = Sel(m_Dlg, IDC_MAX_FPS);
@@ -147,9 +139,7 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     s.log_pairs = IsDlgButtonChecked(m_Dlg, IDC_LOG_PAIRS) == BST_CHECKED;
     s.adaptive_res = IsDlgButtonChecked(m_Dlg, IDC_ADAPTIVE_RES) == BST_CHECKED;
     s.camera = IsDlgButtonChecked(m_Dlg, IDC_CAMERA) == BST_CHECKED;
-    s.unsure = IsDlgButtonChecked(m_Dlg, IDC_UNSURE) == BST_CHECKED;
-    const int cs = Sel(m_Dlg, IDC_CUSTOM);
-    if (cs >= 0) s.custom = StrengthOf(cs);
+    s.fast_blend = IsDlgButtonChecked(m_Dlg, IDC_FAST_BLEND) == BST_CHECKED;
     if (!s.Save()) MessageBoxW(m_Dlg, L"The settings could not be saved.", L"FilmFI", MB_ICONWARNING);
     else if (status_) status_->ApplySettings();  // takes effect at once (short re-sync of the picture)
     m_bDirty = FALSE;
@@ -166,8 +156,7 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
     switch (msg) {
         case WM_COMMAND: {
             const int id = LOWORD(wparam), code = HIWORD(wparam);
-            if (code == CBN_SELCHANGE && id == IDC_MODE) EnableModeFields(hwnd);
-            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_CAMERA || id == IDC_UNSURE))) {
+            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_CAMERA || id == IDC_FAST_BLEND))) {
                 SetDirty();
                 return TRUE;
             }
@@ -195,6 +184,13 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
             }
             break;
         }
+        case WM_HSCROLL:
+            if (lparam && reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, IDC_STRENGTH)) {
+                ShowStrength(hwnd);
+                SetDirty();
+                return TRUE;
+            }
+            break;
         case WM_TIMER:
             if (wparam == kTimer) {
                 UpdateStatus();
@@ -221,9 +217,9 @@ void FilmFIPropertyPage::UpdateStatus() {
                             L"playback is not at normal speed.\n", st.display_hz, st.source_fps);
         }
         text += buf;
-        swprintf_s(buf, L"Frame %dx%d. Interpolation: %s, mode %s, network IFRNet-L %.4g = %dx%d.\n", st.width, st.height,
+        swprintf_s(buf, L"Frame %dx%d. Interpolation: %s, strength %s, network IFRNet-L %.4g = %dx%d.\n", st.width, st.height,
                    st.engine == 1 && st.build_progress >= 0 ? L"building the engines for this size" : EngineName(st.engine),
-                   ModeLabel(st.mode),
+                   StrengthLabel(st.mode == 0 ? 0 : SliderPos(Mode::Custom, st.strength)).c_str(),
                    st.network_res, st.net_width, st.net_height);
         text += buf;
         if (st.fast_res > 0) {
@@ -236,9 +232,9 @@ void FilmFIPropertyPage::UpdateStatus() {
                        st.build_progress * 100.0);
             text += buf;
         }
-        swprintf_s(buf, L"Output frames: %llu; interpolated %llu; between source frames but shown as a source "
-                        L"frame (cuts, failed pairs) %llu.\n",
-                   st.delivered, st.interpolated, st.held_back);
+        swprintf_s(buf, L"Output frames: %llu; interpolated %llu, blended %llu; between source frames but shown "
+                        L"as a source frame (cuts, failed pairs) %llu.\n",
+                   st.delivered, st.interpolated, st.blended, st.held_back);
         text += buf;
         swprintf_s(buf, L"Mean GPU step times: upload + analysis %.1f ms per source frame, intermediate frame "
                         L"%.1f ms, source frame %.1f ms.\n",

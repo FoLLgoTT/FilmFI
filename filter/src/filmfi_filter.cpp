@@ -349,6 +349,7 @@ STDMETHODIMP FilmFIFilter::ApplySettings() {
 void FilmFIFilter::PublishStatus() {
     std::lock_guard<std::mutex> lock(status_mu_);
     status_.mode = static_cast<int>(settings_.mode);
+    status_.strength = ModeStrength(settings_.mode, settings_.custom);
     status_.network_res = FrameNetworkRes(in_fmt_.width, settings_.network_res);
     status_.fast_res = interp_.fast_res();
     status_.pairs = interp_.pair_count();
@@ -357,6 +358,7 @@ void FilmFIFilter::PublishStatus() {
     status_.height = in_fmt_.height;
     status_.delivered = delivered_;
     status_.interpolated = interpolated_;
+    status_.blended = blended_;
     status_.held_back = held_back_;
     status_.ms_push = t_push_.avg();
     status_.ms_render = t_render_.avg();
@@ -744,9 +746,11 @@ HRESULT FilmFIFilter::StartStreaming() {
     worker_type_ = std::make_shared<CMediaType>(m_pInput->CurrentMediaType());  // worker not running yet
     if (!pass) ConfigureInterpolator(*worker_type_, in_fmt_);
     prev_.reset();
+    source_rate_.Seek();
     last_stop_ = 0;
     delivered_ = 0;
     interpolated_ = 0;
+    blended_ = 0;
     held_back_ = 0;
     t_push_ = t_render_ = t_copy_ = t_source_ = t_receive_ = StepTime{};
     delivery_hr_ = S_OK;
@@ -798,10 +802,10 @@ HRESULT FilmFIFilter::StopStreaming() {
         status_.streaming = 0;
     }
     if (delivered_) {
-        Log("stopped after %llu output frames, %llu interpolated, %llu between source frames shown as a source "
-            "frame (mode, cuts)",
+        Log("stopped after %llu output frames, %llu interpolated, %llu blended, %llu between source frames shown as a "
+            "source frame (mode, cuts)",
             static_cast<unsigned long long>(delivered_), static_cast<unsigned long long>(interpolated_),
-            static_cast<unsigned long long>(held_back_));
+            static_cast<unsigned long long>(blended_), static_cast<unsigned long long>(held_back_));
         Log("mean times: upload+analysis %.2f ms (%llu), interpolated frame %.2f ms (%llu), source frame from GPU "
             "%.2f ms (%llu), copy %.2f ms (%llu), renderer %.2f ms (%llu)",
             t_push_.avg(), static_cast<unsigned long long>(t_push_.n), t_render_.avg(),
@@ -839,6 +843,7 @@ void FilmFIFilter::WorkerLoop() {
             case QueueItem::Kind::Frame:
                 ProcessFrame(std::move(item.frame));
                 CheckDisplayRate();
+                CheckSourceRate();
                 // The engines could not be loaded, e.g. for lack of video memory: try again.
                 if (!sched_.pass_through() && worker_type_ && !Aborted() && interp_.LoadRetryDue())
                     ConfigureInterpolator(*worker_type_, worker_fmt_);
@@ -858,6 +863,7 @@ void FilmFIFilter::WorkerLoop() {
 }
 
 void FilmFIFilter::ResetStream() {
+    source_rate_.Seek();
     pending_.clear();
     last_held_.reset();
     prev_.reset();
@@ -866,6 +872,7 @@ void FilmFIFilter::ResetStream() {
 }
 
 void FilmFIFilter::ConfigureInterpolator(const CMediaType& mt, const FrameFormat& f) {
+    fit_released_ = false;
     StreamFormat sf;
     sf.width = f.width;
     sf.height = f.height;
@@ -878,9 +885,12 @@ void FilmFIFilter::ConfigureInterpolator(const CMediaType& mt, const FrameFormat
         interp_.Release();
         return;
     }
-    if (settings_.mode == Mode::Off) {
-        Log("interpolation off: mode off");
+    // Mode off blends the film frames evenly; the core finds the cuts, which must not be blended (the
+    // network tells them from fast motion). At a whole ratio repeating is even already: no core needed.
+    if (settings_.mode == Mode::Off && FilmFramesFit()) {
+        Log("interpolation off: mode off, the film frames are repeated evenly");
         interp_.Release();  // also when switched to off during playback
+        fit_released_ = true;
         return;
     }
     sf.matrix = DetectMatrix(mt, f);
@@ -913,6 +923,7 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
             interp_.Reset();
         }
         Log("format change: %dx%d", frame.fmt.width, frame.fmt.height);
+        source_rate_.Reset();
         seen_type_ = frame.type;
         pending_type_ = frame.type;
         pending_type_seq_ = frame.seq;
@@ -924,6 +935,7 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
     // look-ahead slots; review 21 Dec 2026).
     if (Aborted()) return;
     worker_fmt_ = frame.fmt;
+    source_rate_.Push(frame.start);
     if (!pushed) in_order = sched_.Push(frame.start, slots_);
     if (!in_order) return;  // timestamp not after the previous frame: drop
 
@@ -954,16 +966,20 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
             return;  // the decoder's sample is released with `frame`
         }
     }
-    // Direct path (pass-through, core not ready or failed): output frames show the nearest frame.
+    // Direct path (pass-through, core not ready or failed): output frames show the nearest frame
+    // (at a whole ratio the earlier one).
     // Coming from the look-ahead path, the previous frame is only on the GPU (last_held_).
     if (!pending_.empty()) {
         EmitPending(true);
         pending_.clear();
     }
     const bool pass = sched_.pass_through();
+    // At a whole ratio always the earlier frame: with the nearest one, source times rounded to
+    // milliseconds would tip the middle output frame (24 -> 48) to the later frame now and then.
+    const bool earlier = FilmFramesFit();
     for (const OutputSlot& slot : slots_) {
         if (Aborted()) break;
-        if (slot.phase >= 0.5) {
+        if (slot.phase >= 0.5 && !earlier) {
             Deliver(slot, frame);
         } else if (prev_) {
             Deliver(slot, *prev_);
@@ -1051,9 +1067,27 @@ void FilmFIFilter::CheckDisplayRate() {
     if (!pass) ConfigureInterpolator(*worker_type_, worker_fmt_);
 }
 
+bool FilmFIFilter::FilmFramesFit() {
+    // The measured rate; the header's one only until enough frames are known.
+    double fps = source_rate_.fps();
+    if (fps <= 0) {
+        std::lock_guard<std::mutex> lock(status_mu_);
+        fps = status_.source_fps;
+    }
+    return WholeRatio(fps, sched_.rate().value());
+}
+
+void FilmFIFilter::CheckSourceRate() {
+    if (!fit_released_ || sched_.pass_through() || !worker_type_ || Aborted() || FilmFramesFit()) return;
+    Log("source rate measured from the frame times: %.3f fps, not as in the header", source_rate_.fps());
+    ConfigureInterpolator(*worker_type_, worker_fmt_);
+}
+
 void FilmFIFilter::EmitPending(bool final) {
     constexpr double kExact = 1e-3;  // phases this close to a source frame show the source frame
     constexpr double kNear = 0.01;   // intermediate frames this close to a source frame show it (as the prototype)
+    constexpr double kNearBlend = 0.02;  // blends this close to a film frame show it
+    const bool whole = FilmFramesFit();
     if (final) interp_.Finish();
     while (!pending_.empty() && !Aborted()) {
         PendingPair& e = pending_.front();
@@ -1068,14 +1102,18 @@ void FilmFIFilter::EmitPending(bool final) {
                 DeliverHeld(slot, slot.phase < 0.5 ? *e.a : *e.b);
             } else {
                 // The intermediate frame moves by t * strength from the earlier frame (Medium:
-                // residual judder); strength 0 (cut, off, veto) shows the earlier frame, unsure
-                // fast motion the nearer one.
+                // residual judder); strength 0 (cut, veto) shows the earlier frame.
+                // Very fast motion and mode off: the film frames, each equally long, the output frame in which
+                // they change blended (BlendWeight; no blend at whole ratios such as 24 -> 120).
                 const double t = slot.phase * d.strength;
                 if (slot.phase <= kExact) {
                     DeliverHeld(slot, *e.a);
-                } else if (d.nearest) {
-                    ++held_back_;
-                    DeliverHeld(slot, slot.phase < 0.5 ? *e.a : *e.b);
+                } else if (d.blend) {
+                    const double w = BlendWeight(slot.phase, static_cast<double>(slot.stop - slot.start) /
+                                                                 static_cast<double>(e.b->start - e.a->start), whole);
+                    if (w < kNearBlend) DeliverHeld(slot, *e.a);
+                    else if (w > 1.0 - kNearBlend) DeliverHeld(slot, *e.b);
+                    else DeliverHeld(slot, w < 0.5 ? *e.a : *e.b, e.pair, w, true);
                 } else if (t < kNear) {
                     if (d.strength < 1e-9) ++held_back_;
                     DeliverHeld(slot, *e.a);
@@ -1236,7 +1274,8 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     SendOutput(out);
 }
 
-bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair, double interp_t) {
+bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair, double interp_t,
+                               bool blend) {
     BYTE* dst_ptr = nullptr;
     IMediaSample* out = NewOutput(slot, src.seq, slot.start, slot.stop, &dst_ptr);
     if (!out) return false;
@@ -1249,7 +1288,16 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int
     const StreamFormat& cf = interp_.format();
     const int bpp = cf.nv12 ? 1 : 2;
     const bool fits = OutputFits(cf.width, cf.height, bpp);
-    if (fits && interp_t >= 0 && interp_.Render(pair, interp_t, dst_ptr, out_fmt_.stride)) {
+    if (fits && blend) {
+        const Curve curve = transfer_ == Transfer::PQ ? Curve::PQ : transfer_ == Transfer::HLG ? Curve::HLG : Curve::Gamma;
+        ok = interp_.RenderBlend(pair, interp_t, curve, dst_ptr, out_fmt_.stride);
+        if (ok) {
+            ++blended_;
+            t_render_.Add(NowMs() - t0);
+        }
+    }
+    if (ok) {
+    } else if (fits && !blend && interp_t >= 0 && interp_.Render(pair, interp_t, dst_ptr, out_fmt_.stride)) {
         ++interpolated_;
         t_render_.Add(NowMs() - t0);
         ok = true;

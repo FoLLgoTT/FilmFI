@@ -15,6 +15,7 @@ struct FilmFIStatus {
     int converting = 0;      // 1 if the output rate is converted, 0 pass-through
     int engine = 0;          // 0 idle, 1 loading/building, 2 ready, 3 failed
     int mode = 0;            // Mode (0 off, 1-5 levels, 6 custom) in use
+    double strength = 0;     // of this mode, 0..1
     double network_res = 0;
     double source_fps = 0, output_fps = 0, display_hz = 0;
     int width = 0, height = 0, net_width = 0, net_height = 0;
@@ -24,6 +25,7 @@ struct FilmFIStatus {
     double build_progress = -1;                         // engine build running: 0..1, else -1
     double fast_res = 0;                                // network resolution for very fast motion, 0: off
     unsigned long long pairs = 0, fast_pairs = 0;       // analysed pairs, of these at fast_res
+    unsigned long long blended = 0;                     // output frames blended from two film frames
 };
 
 DECLARE_INTERFACE_(IFilmFIStatus, IUnknown) {

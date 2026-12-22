@@ -1,7 +1,8 @@
 // User settings of the filter, stored in the registry under HKCU\Software\FilmFI.
 // Environment variables override the stored values (tests, diagnostics):
-//   FILMFI_MODE (off/1-5/custom), FILMFI_CUSTOM (strength 0.25-1), FILMFI_NETWORK_RES, FILMFI_MAX_FPS, FILMFI_LOG (log file path),
-//   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1), FILMFI_UNSURE (0/1).
+//   FILMFI_MODE (off/1-5/custom), FILMFI_CUSTOM (strength 0.05-1), FILMFI_NETWORK_RES, FILMFI_MAX_FPS, FILMFI_LOG (log file path),
+//   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1),
+//   FILMFI_FAST_BLEND (0/1).
 // The motion network is always IFRNet-L.
 // The filter reads the settings at every playback start, seek and new segment; the property page
 // writes them.
@@ -25,7 +26,7 @@ struct Settings {
     double max_fps = 60.0;     // cap of the output rate: kMaxFpsChoices (the refresh rate divided by the smallest
                                // integer that keeps it at or below the cap, see CapRate)
     bool camera = true;        // camera-motion fit: steady slow pans at reduced network resolution
-    bool unsure = true;        // fallback on unsure fast motion: the nearer source frame (ShotPolicy)
+    bool fast_blend = true;    // scenes that move very fast: film frames, evenly blended, instead of interpolation
     double custom = 0.6;       // Custom: fixed strength, kCustomMin..kCustomMax
     bool log = false;          // write %LOCALAPPDATA%\FilmFI\filmfi.log
     bool log_pairs = false;    // with log: statistics and decision of every pair

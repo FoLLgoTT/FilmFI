@@ -3,7 +3,7 @@
 Generates sequences of pair statistics that exercise every branch (all cut rules, vetoes, small
 and large motion) and writes them with the expected decisions per mode as plain text:
 
-  <mode> <lookahead> <pairs>                 (mode: off, 1-5, custom:<strength>; "+unsure": fallback on)
+  <mode> <lookahead> <pairs>                 (mode: off, 1-5, custom:<strength>; "+fast": blend on fast motion)
   <raw_err> <warp_err> <warp_ratio> <hist_corr> <motion_p50> <motion_p95> <cut> <level> <strength> <reason>
   ...
 
@@ -47,7 +47,7 @@ def scenes(n: int, rng: random.Random):
                 st.hist_corr = 0.95 + rng.random() * 0.05
             st.warp_err = st.warp_ratio * st.raw_err
             st.motion_p95 = max(0.0, motion * (0.6 + rng.random() * 0.8))
-            st.motion_p50 = st.motion_p95 * rng.random() * 0.5
+            st.motion_p50 = st.motion_p95 * (rng.random() * 0.5 if rng.random() < 0.3 else 0.5 + rng.random() * 0.45)
             out.append(st)
     out = out[:n]
     det = CutDetector()
@@ -64,18 +64,18 @@ def main():
     a = ap.parse_args()
     rng = random.Random(a.seed)
     stats = scenes(a.pairs, rng)
-    runs = [(m, 0.6, False) for m in MODES] + [("custom", c, False) for c in (0.25, 0.75, 1.0)]
-    runs += [("3", 0.6, True), ("5", 0.6, True), ("custom", 0.75, True)]
+    runs = [(m, 0.6, False) for m in MODES] + [("custom", c, False) for c in (0.05, 0.25, 0.75, 1.0)]
+    runs += [("3", 0.6, True), ("5", 0.6, True), ("custom", 0.75, True), ("off", 0.6, True)]
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
-        for mode, custom, unsure in runs:
+        for mode, custom, fast in runs:
             for lookahead in (0, 2):
-                pol = ShotPolicy(mode, lookahead, custom, unsure=unsure)
+                pol = ShotPolicy(mode, lookahead, custom, fast=fast)
                 for st in stats:
                     pol.push(st)
                     pol.ready(False)
                 pol.ready(True)
-                name = (f"custom:{custom}" if mode == "custom" else mode) + ("+unsure" if unsure else "")
+                name = (f"custom:{custom}" if mode == "custom" else mode) + ("+fast" if fast else "")
                 f.write(f"{name} {lookahead} {len(stats)}\n")
                 for st, d in zip(stats, pol.decisions):
                     f.write(f"{st.raw_err!r} {st.warp_err!r} {st.warp_ratio!r} {st.hist_corr!r} {st.motion_p50!r} "

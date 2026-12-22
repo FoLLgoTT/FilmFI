@@ -114,6 +114,9 @@ public:
     // Intermediate frame at time t (0 < t < 1) of a pair into the output buffer. The pair's frame
     // slots must still hold its frames.
     void Synthesize(int pair, double t);
+    // The pair's two source frames blended without motion, w = share of the later one, into the
+    // output buffer (see LaunchBlendYuv).
+    void Blend(int pair, double w, Curve curve);
     // Copies the output buffer, or a source frame, to the host and waits for the render stream.
     void Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch);
     void DownloadFrame(int slot, void* y, size_t y_pitch, void* uv, size_t uv_pitch);

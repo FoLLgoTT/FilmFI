@@ -288,7 +288,8 @@ void Interpolator::Shutdown() {
 void Interpolator::Fail(const char* what, const char* msg) {
     Log("interpolation off: %s: %s", what, msg);
     load_failed_ = std::strcmp(what, "engine") == 0;
-    if ((load_failed_ && !cancel_) || std::strcmp(what, "push") == 0 || std::strcmp(what, "render") == 0) {
+    if ((load_failed_ && !cancel_) || std::strcmp(what, "push") == 0 || std::strcmp(what, "render") == 0 ||
+        std::strcmp(what, "blend") == 0) {
         can_retry_ = true;
         ++failures_;
         failed_at_ = GetTickCount64();
@@ -307,9 +308,9 @@ std::string Interpolator::last_error() const {
 }
 
 std::string Interpolator::PolicyNote() const {
-    char buf[64] = "";
+    char buf[64] = " (film frames, evenly blended)";
     if (mode_ != Mode::Off)
-        sprintf_s(buf, " (strength %.2f%s)", ModeStrength(mode_, custom_), unsure_ ? ", fallback on unsure fast motion" : "");
+        sprintf_s(buf, " (strength %.2f%s)", ModeStrength(mode_, custom_), fast_blend_ ? ", blend on very fast motion" : "");
     return buf;
 }
 
@@ -341,11 +342,11 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
         if (f.matrix != fmt_.matrix) Log("interpolation: matrix %s", MatrixName(f.matrix));
         fmt_.matrix = f.matrix;
         matrix_ = static_cast<int>(f.matrix);
-        if ((s.mode != mode_ || s.custom != custom_ || s.unsure != unsure_) && pairs_.empty()) {
+        if ((s.mode != mode_ || s.custom != custom_ || s.fast_blend != fast_blend_) && pairs_.empty()) {
             mode_ = s.mode;
             custom_ = s.custom;
-            unsure_ = s.unsure;
-            policy_ = ShotPolicy(mode_, custom_, kLookahead, unsure_);
+            fast_blend_ = s.fast_blend;
+            policy_ = ShotPolicy(mode_, custom_, kLookahead, fast_blend_);
             Log("interpolation: mode %s%s", ModeName(mode_), PolicyNote().c_str());
         }
         return state_.load() != State::Failed;
@@ -381,8 +382,8 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     cfg.build.progress = [this](double f) { build_progress_ = f; };
     mode_ = s.mode;
     custom_ = s.custom;
-    unsure_ = s.unsure;
-    policy_ = ShotPolicy(mode_, custom_, kLookahead, unsure_);
+    fast_blend_ = s.fast_blend;
+    policy_ = ShotPolicy(mode_, custom_, kLookahead, fast_blend_);
     Log("interpolation: %dx%d %s %s, mode %s%s, network %s %.3f = %dx%d (%s), models %s", f.width, f.height,
         f.nv12 ? "NV12" : "P010", MatrixName(f.matrix), ModeName(mode_), PolicyNote().c_str(),
         prefix.c_str(), res, nw, nh, size.c_str(),
@@ -558,6 +559,24 @@ bool Interpolator::Render(int64_t pair, double t, uint8_t* dst, int stride) {
         return true;
     } catch (const std::exception& e) {
         Fail("render", e.what());
+        return false;
+    }
+}
+
+bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, uint8_t* dst, int stride) {
+    const PairInfo* p = FindPair(pair);
+    if (!Ready() || !p) return false;
+    try {
+        // Tests: FILMFI_TEST_FAIL_BLEND=n makes the first n blends fail.
+        static int blends = 0;
+        wchar_t buf[32];
+        if (GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_BLEND", buf, 32) && ++blends <= _wtol(buf))
+            throw CoreError("test failure (FILMFI_TEST_FAIL_BLEND)");
+        core_->Blend(p->slot, w, curve);
+        core_->Download(dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
+        return true;
+    } catch (const std::exception& e) {
+        Fail("blend", e.what());
         return false;
     }
 }

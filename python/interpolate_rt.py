@@ -30,7 +30,7 @@ def main():
     ap.add_argument("output")
     ap.add_argument("--fps", default="60000/1001", help="output frame rate (default 59.94)")
     ap.add_argument("--mode", choices=list(MODES) + ["custom"], default="3")
-    ap.add_argument("--custom", type=float, default=0.6, help="custom mode: strength (0.25-1)")
+    ap.add_argument("--custom", type=float, default=0.6, help="custom mode: strength (0.05-1)")
     ap.add_argument("--version", default="ifrnet-l", help="ifrnet-l")
     ap.add_argument("--res", type=float, default=0.25, help="network resolution relative to the image")
     ap.add_argument("--fast-res", type=float,
@@ -58,13 +58,6 @@ def main():
                     help="show the source frames for a pair whose blend disagrees on more than this share (e.g. 0.15)")
     ap.add_argument("--fallback", choices=["side", "src", "blur"],
                     help="where the blend disagrees use the nearer frame only (side: warped, src: as it is)")
-    ap.add_argument("--unsure", action="store_true",
-                    help="fallback on unsure fast motion: the nearer source frame (as the filter's setting)")
-    ap.add_argument("--unsure-motion", type=float, default=0.03,
-                    help="with --unsure: pairs with motion_p50 at least this (fraction of the width) ...")
-    ap.add_argument("--unsure-ratio", type=float, default=0.5, help="... and warp_ratio at least this ...")
-    ap.add_argument("--unsure-strength", type=float, default=0.0,
-                    help="... use this strength (0: show the nearer source frame)")
     a = ap.parse_args()
 
     reader = VideoReader(a.input, a.start, a.duration)
@@ -80,8 +73,7 @@ def main():
                            temporal=a.temporal)
         rt = AdaptiveVFI(rt, fast, a.fast_up, a.fast_down, a.fast_hold, fuse=a.fuse,
                          instant=not a.fast_late)
-    policy = ShotPolicy(a.mode, custom=a.custom, unsure=a.unsure, unsure_motion=a.unsure_motion, unsure_ratio=a.unsure_ratio,
-                        unsure_strength=a.unsure_strength)
+    policy = ShotPolicy(a.mode, custom=a.custom)
     codec = "libx265" if reader.color.is_pq else "libx264"
     writer = VideoWriter(a.output, reader.w, reader.h, out_fps, reader.high_bit, codec, a.crf, a.preset,
                          a.input, a.start, a.duration, color=reader.color)
@@ -118,7 +110,7 @@ def main():
                 t = float(p - i)
                 if t < 1e-6:
                     writer.write(raws[i]); action, t_eff = "source", 0.0
-                elif pfb or (d.reason == "unsure" and d.strength == 0.0):
+                elif pfb:
                     writer.write(raws[i] if t < 0.5 else raws[i + 1]); action, t_eff = "pair-fallback", 0.0
                 else:
                     t_eff = t * d.strength

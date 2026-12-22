@@ -21,8 +21,8 @@ On the PC, frame interpolation in the player so far meant full smoothness or non
 interpolation whose strength could be set freely. FilmFI closes that gap:
 
 - **Adjustable smoothness.** The strength sets how far the intermediate frames move towards full
-  smoothness: five levels from 0.40 to 1.00, or any value from 0.25 to 1.00 in steps of 0.05. At
-  low strengths some of the film's motion character is kept and the judder is gone. At full
+  smoothness: any value from 5% to 100% in steps of 5%. At
+  low strengths more of the film's motion character and judder is kept. At full
   strength motion is completely fluid. The strength is fixed for the whole film,
   so nothing switches between scenes.
 - **As few artefacts as possible.** The motion network is IFRNet-L, which handles real footage
@@ -63,7 +63,7 @@ For every pair of source frames FilmFI:
 2. runs IFRNet-L through TensorRT once, at the middle of the pair, giving a motion field and a
    blend mask; the frames at other times reuse it;
 3. computes pair statistics (motion, match error, picture change) that drive the cut detection,
-   the fallback for unmatched motion and the choice of network resolution;
+   the blend of film frames on very fast motion and the choice of network resolution;
 4. for every output frame in the pair, warps both source frames to the frame's time, scaled by
    the strength, and blends them, at full resolution, in the source's colour format.
 
@@ -86,12 +86,12 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 
 | Setting | Choices |
 |---|---|
-| Mode | Off, 1–5 (strength 0.40 / 0.55 / 0.70 / 0.85 / 1.00, default 3), Custom (0.25–1.00) |
+| Strength | Off (film frames, evenly blended), 5% to 95% in steps of 5% (default 60%), Maximum |
 | Network resolution | 0.5, 0.375, 0.25 (default), 0.1875, relative to the UHD width. Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
 | Maximum output rate | 60 (default), 120 or 144 fps |
-| Lower network resolution on very fast motion | on (default) / off |
-| Steady camera pans | on (default) / off |
-| Source frame where very fast motion is not matched | on (default) / off |
+| Stable pans | on (default) / off |
+| Fewer smears | on (default) / off |
+| No artifacts in fast scenes | on (default) / off |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
 
 "Apply" takes effect at once. The page also shows the live status: source and output rate,

@@ -1,6 +1,8 @@
 #include "policy.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cwctype>
 #include <vector>
 
@@ -26,7 +28,7 @@ bool ParseMode(const std::wstring& s, Mode* m, bool* legacy_medium) {
     if (l == L"off") *m = Mode::Off;
     else if (l.size() == 1 && l[0] >= L'1' && l[0] <= L'5') *m = static_cast<Mode>(l[0] - L'0');
     else if (l == L"custom") *m = Mode::Custom;
-    else if (l == L"low") *m = Mode::Level1;
+    else if (l == L"low") *m = Mode::Level2;
     else if (l == L"high") *m = Mode::Level5;
     else if (l == L"medium") {
         *m = Mode::Custom;
@@ -41,13 +43,53 @@ double ModeStrength(Mode m, double custom) {
     return 0.0;
 }
 
-ShotPolicy::ShotPolicy(Mode mode, double custom, int lookahead, bool unsure)
-    : active_(mode != Mode::Off), strength_(ModeStrength(mode, custom)), unsure_(unsure), lookahead_(lookahead) {}
+bool WholeRatio(double source_fps, double output_fps) {
+    if (!(source_fps > 0) || !(output_fps > 0)) return false;
+    const double ratio = output_fps / source_fps, n = std::round(ratio);
+    return n >= 1 && std::fabs(ratio - n) < 0.005 * n;
+}
+
+void FrameRateMeter::Reset() {
+    spacings_.clear();
+    have_last_ = false;
+    fps_ = 0;
+}
+
+void FrameRateMeter::Push(int64_t start) {
+    const int64_t d = start - last_;
+    const bool follows = have_last_ && d > 0;
+    last_ = start;
+    have_last_ = true;
+    if (!follows) return;
+    spacings_.push_back(d);
+    if (spacings_.size() > kWindow) spacings_.pop_front();
+    if (spacings_.size() < kWindow) return;
+    std::vector<int64_t> v(spacings_.begin(), spacings_.end());
+    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+    const int64_t median = v[v.size() / 2];
+    int64_t sum = 0, n = 0;
+    for (int64_t s : v)
+        if (std::abs(s - median) <= median / 8) {
+            sum += s;
+            ++n;
+        }
+    fps_ = 1e7 * static_cast<double>(n) / static_cast<double>(sum);
+}
+
+double BlendWeight(double phase, double step, bool whole) {
+    return step > 0 && !whole ? std::min(1.0, std::max(0.0, (phase + 1.25 * step - 1.0) / step)) : 0.0;
+}
+
+ShotPolicy::ShotPolicy(Mode mode, double custom, int lookahead, bool fast)
+    : active_(mode != Mode::Off), strength_(ModeStrength(mode, custom)), fast_(fast), lookahead_(lookahead) {}
 
 void ShotPolicy::Reset() {
     pending_.clear();
     decisions_.clear();
     base_ = decided_ = 0;
+    first_ = true;
+    fast_on_ = false;
+    high_ = calm_ = 0;
 }
 
 void ShotPolicy::Push(const PairStats& st, bool cut) { pending_.push_back({st, cut}); }
@@ -69,17 +111,43 @@ void ShotPolicy::Trim(int64_t i) {
     }
 }
 
-Decision ShotPolicy::Decide(const Entry& e) const {
+bool ShotPolicy::FastState(const Entry& e) {
+    if (e.cut) {
+        first_ = true;
+        fast_on_ = false;
+        high_ = calm_ = 0;
+        return false;
+    }
+    if (fast_on_) {
+        calm_ = e.st.motion_p50 < kFastOff ? calm_ + 1 : 0;
+        if (calm_ >= kFastHold) {
+            fast_on_ = false;
+            high_ = 0;
+        }
+    } else {
+        high_ = e.st.motion_p50 >= kFastMid ? high_ + 1 : 0;
+        if (high_ >= 2 || (first_ && e.st.motion_p50 >= kFastOn)) {
+            fast_on_ = true;
+            calm_ = 0;
+        }
+    }
+    first_ = false;
+    return fast_on_;
+}
+
+Decision ShotPolicy::Decide(const Entry& e) {
+    const bool fast = FastState(e);
     Decision d;
-    if (!active_) {
-        d.reason = "off";
-    } else if (e.cut) {
+    if (e.cut) {
         d.reason = "cut";
+    } else if (!active_) {
+        d.reason = "off";
+        d.blend = true;
     } else if (e.st.warp_ratio > kVetoRatio && e.st.motion_p95 >= kMinMotion) {
         d.reason = "veto";
-    } else if (unsure_ && e.st.motion_p50 >= kUnsureMotion && e.st.warp_ratio >= kUnsureRatio) {
-        d.reason = "unsure";
-        d.nearest = true;
+    } else if (fast_ && fast) {
+        d.reason = "fast";
+        d.blend = true;
     } else {
         d.level = 1.0;
         d.strength = strength_;

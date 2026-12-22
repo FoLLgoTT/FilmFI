@@ -119,6 +119,8 @@ public:
     bool Decided(int64_t pair, Decision* d);
     // Intermediate frame at time t (0 < t < 1) of a pair, same layout as Push.
     bool Render(int64_t pair, double t, uint8_t* dst, int stride);
+    // The pair's two source frames blended without motion, w = share of the later one.
+    bool RenderBlend(int64_t pair, double w, Curve curve, uint8_t* dst, int stride);
     // A pushed source frame from the GPU copy.
     bool RenderSource(uint64_t seq, uint8_t* dst, int stride);
     // The filter has output every frame of pairs <= pair.
@@ -146,7 +148,7 @@ private:
     Matrix core_matrix_ = Matrix::BT709;
     Mode mode_ = Mode::Level3;
     double custom_ = 0.6;             // Settings::custom
-    bool unsure_ = true;              // Settings::unsure
+    bool fast_blend_ = true;          // Settings::fast_blend
     ShotPolicy policy_;
     CutDetector cuts_;
     ResolutionSwitch switch_;         // network set of the next pair
