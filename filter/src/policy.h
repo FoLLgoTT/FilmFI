@@ -72,10 +72,15 @@ private:
 // From the motion_p95 of the pair just analysed (fraction of the image width, the same unit at
 // both resolutions): at the base resolution switch to the fast one above `up` (low, because the
 // base network underestimates very fast motion); back below `down` for `hold` pairs in a row; a cut
-// returns to the base resolution. Measured at 0.5 (IFRNet-L): gratings, slow pans and the Hobbit
+// returns to the base resolution. The pair that exceeds `up` is itself analysed again at the fast
+// resolution (Retry), so the first pair of a fast motion, often right after a cut, does not smear.
+// Measured at 0.5 (IFRNet-L): gratings, slow pans and the Hobbit
 // tower stay below 0.016, fast scenes have a median of 0.026-0.042.
 class ResolutionSwitch {
 public:
+    // Statistics of a pair analysed at the base resolution: true = switch now and analyse this pair
+    // again with the fast set (then Push() its new statistics).
+    bool Retry(const PairStats& st, bool cut);
     // Statistics of the pair just analysed; returns whether the next pair uses the fast set.
     bool Push(const PairStats& st, bool cut);
     bool fast() const { return fast_; }
@@ -91,6 +96,8 @@ public:
     double share = 0.2;
 
 private:
+    // motion_p95, 0 if most of the picture stands still (see `share`)
+    double Motion(const PairStats& st) const { return st.motion_p50 >= share * st.motion_p95 ? st.motion_p95 : 0.0; }
     bool fast_ = false;
     int calm_ = 0;
 };

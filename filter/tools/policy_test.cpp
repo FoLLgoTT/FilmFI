@@ -105,6 +105,36 @@ int main(int argc, char** argv) {
         std::printf("resolution switch: %zu steps, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad,
                     bad ? "FAIL" : "ok");
     }
+    {
+        // As the filter uses it: Retry() on the base statistics, then Push() of the statistics in
+        // force (`again`: motion_p95 of the second analysis). Expected: retried, fast afterwards.
+        struct Step { double m; double ratio; bool cut; double again; bool retry; bool fast; };
+        const Step steps[] = {{0.010, 0.8, false, 0, false, false}, {0.040, 0.8, false, 0.050, true, true},
+                              {0.050, 0.8, false, 0, false, true},  {0.050, 0.8, true, 0, false, false},
+                              {0.050, 0.8, true, 0, false, false},  {0.080, 0.07, false, 0, false, false},
+                              {0.026, 0.8, false, 0.024, true, true},  // the second analysis finds less: stays
+                              {0.017, 0.8, false, 0, false, true},  {0.017, 0.8, false, 0, false, true},
+                              {0.017, 0.8, false, 0, false, false}, {0.030, 0.8, false, 0.017, true, true},
+                              {0.017, 0.8, false, 0, false, true},  {0.017, 0.8, false, 0, false, false}};
+        ResolutionSwitch sw;
+        int bad = 0;
+        for (const Step& s : steps) {
+            PairStats st;
+            st.motion_p95 = s.m;
+            st.motion_p50 = s.m * s.ratio;
+            const bool retry = sw.Retry(st, s.cut);
+            if (retry) {
+                st.motion_p95 = s.again;
+                st.motion_p50 = s.again * s.ratio;
+            }
+            sw.Push(st, s.cut);
+            bad += retry != s.retry || sw.fast() != s.fast;
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("resolution switch at once: %zu steps, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad,
+                    bad ? "FAIL" : "ok");
+    }
     std::printf("%s (%d runs)\n", failed || !runs ? "FAIL" : "PASS", runs);
     return failed || !runs ? 1 : 0;
 }

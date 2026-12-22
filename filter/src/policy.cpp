@@ -95,8 +95,15 @@ static double Median(const std::deque<double>& d) {
     return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
+bool ResolutionSwitch::Retry(const PairStats& st, bool cut) {
+    if (fast_ || cut || !(Motion(st) > up)) return false;
+    fast_ = true;
+    calm_ = 0;
+    return true;
+}
+
 bool ResolutionSwitch::Push(const PairStats& st, bool cut) {
-    const double m = st.motion_p50 >= share * st.motion_p95 ? st.motion_p95 : 0.0;
+    const double m = Motion(st);
     if (cut) {
         fast_ = false;
         calm_ = 0;

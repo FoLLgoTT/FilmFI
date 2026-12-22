@@ -186,11 +186,13 @@ histogram correlation, median and 95th percentile of the motion.
 IFRNet searches motion over a limited range in network pixels. At a high network resolution very
 fast motion spans many network pixels and is partly missed, which leaves smears and wavy contours.
 The core therefore holds two network sets: the set resolution and 0.125 (FHD: 0.25). Every frame is
-encoded at both; the flow network runs once per pair at the size `ResolutionSwitch` chooses
+encoded at both; the flow network runs per pair at the size `ResolutionSwitch` chooses
 (`src/policy.h`, port of `AdaptiveVFI` in `python/filmvfi/realtime.py`): to 0.125 when the motion's
-95th percentile of the pair before exceeds 2.5 % of the width and the median motion is at least
+95th percentile exceeds 2.5 % of the width and the median motion is at least
 0.2 × that percentile (most of the picture moves); back after 3 pairs in a row below 1.8 %, and
-after a cut. Thin objects standing still in front of racing terrain keep the set resolution,
+after a cut. The pair that triggers the switch is analysed a second time at 0.125 (one more run of the
+small flow network), so the first pair of a fast motion, often the first after a cut, is already
+clean. Thin objects standing still in front of racing terrain keep the set resolution,
 because the small network breaks them up.
 
 ### Camera-motion fit
