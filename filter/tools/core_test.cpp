@@ -84,6 +84,68 @@ double Ms(Clock::time_point a, Clock::time_point b) { return std::chrono::durati
 
 }  // namespace
 
+// (1 - w) * a + w * b in linear light, 10-bit code values (LaunchBlendYuv). Only every 32nd row of 2 x 2
+// blocks; all other samples are 0xffff.
+static std::vector<uint16_t> BlendRef(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b, int W, int H, double w,
+                                      YuvCoeffs c, Curve curve) {
+    auto lin = [&](double v) {
+        const double x = std::min(std::fabs(v), 1.5);
+        double l;
+        if (curve == Curve::PQ) {
+            const double p = std::pow(x, 32.0 / 2523);
+            l = std::pow(std::max(p - 3424.0 / 4096, 0.0) / (2413.0 / 128 - 2392.0 / 128 * p), 16384.0 / 2610);
+        } else if (curve == Curve::HLG) {
+            l = x <= 0.5 ? x * x / 3 : (std::exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12;
+            l = std::pow(l, 1.2);
+        } else {
+            l = std::pow(x, 2.2);
+        }
+        return v < 0 ? -l : l;
+    };
+    auto enc = [&](double v) {
+        double l = std::fabs(v), x;
+        if (curve == Curve::PQ) {
+            const double p = std::pow(l, 2610.0 / 16384);
+            x = std::pow((3424.0 / 4096 + 2413.0 / 128 * p) / (1 + 2392.0 / 128 * p), 2523.0 / 32);
+        } else if (curve == Curve::HLG) {
+            l = std::pow(l, 1 / 1.2);
+            x = l <= 1.0 / 12 ? std::sqrt(3 * l) : 0.17883277 * std::log(12 * l - 0.28466892) + 0.55991073;
+        } else {
+            x = std::pow(l, 1 / 2.2);
+        }
+        return v < 0 ? -x : x;
+    };
+    const size_t luma = static_cast<size_t>(W) * H;
+    std::vector<uint16_t> out(a.size(), 0xffff);
+    auto store = [](double v) { return static_cast<uint16_t>(std::clamp(std::floor(v + 0.5), 0.0, 1023.0)); };
+    const double kr = 1 - 0.5 * c.a, kb = 1 - 0.5 * c.d;
+    for (int y = 0; y < H / 2; y += 32)
+        for (int x = 0; x < W / 2; ++x) {
+            const size_t iu = luma + static_cast<size_t>(y) * W + 2 * x;
+            double scb = 0, scr = 0;
+            for (int i = 0; i < 4; ++i) {
+                const size_t iy = static_cast<size_t>(2 * y + i / 2) * W + 2 * x + i % 2;
+                double m[3] = {};
+                for (int k = 0; k < 2; ++k) {
+                    const auto& f = k ? b : a;
+                    const double l = ((f[iy] >> 6) - 64.0) / 876, cb = ((f[iu] >> 6) - 512.0) / 896, cr = ((f[iu + 1] >> 6) - 512.0) / 896;
+                    const double wk = k ? w : 1 - w;
+                    m[0] += wk * lin(l + c.a * cr);
+                    m[1] += wk * lin(l - c.b * cb - c.c * cr);
+                    m[2] += wk * lin(l + c.d * cb);
+                }
+                for (double& v : m) v = enc(v);
+                const double l = kr * m[0] + (1 - kr - kb) * m[1] + kb * m[2];
+                out[iy] = store(l * 876 + 64);
+                scb += (m[2] - l) / c.d / 4;
+                scr += (m[0] - l) / c.a / 4;
+            }
+            out[iu] = store(scb * 896 + 512);
+            out[iu + 1] = store(scr * 896 + 512);
+        }
+    return out;
+}
+
 int main(int argc, char** argv) {
     fs::path ref = FILMFI_SOURCE_ROOT "/build/refdata";  // export_core_ref.py writes there
     fs::path onnx_dir = FILMFI_SOURCE_ROOT "/models/onnx";
@@ -220,6 +282,28 @@ int main(int argc, char** argv) {
                 std::printf("  warp     t=%.2f  Y %6.1f dB  UV %6.1f dB  max diff %d  differing %.4f%%  %s\n", t,
                             c.psnr_y, c.psnr_uv, c.max_diff, 100 * c.differing, pass ? "ok" : "FAIL");
             }
+
+            // 2a. blend without motion, against a double-precision version on the CPU
+            for (const Curve curve : {Curve::PQ, Curve::Gamma, Curve::HLG})
+                for (const double w : {0.25, 0.75}) {
+                    core.Blend(0, w, curve);
+                    core.Download(out.data(), pitch, out.data() + luma, pitch);
+                    int diff = 0;
+                    const auto ref_blend = BlendRef(a, b, W, H, w, MatrixCoeffs(cfg.matrix), curve);
+                    for (size_t i = 0; i < frame; ++i)
+                        if (ref_blend[i] != 0xffff)
+                            diff = std::max(diff, std::abs(static_cast<int>(out[i] >> 6) - static_cast<int>(ref_blend[i])));
+                    const bool pass = diff <= 1;
+                    ok &= pass;
+                    std::printf("  blend    w=%.2f curve %d  max diff %d  %s\n", w, static_cast<int>(curve), diff,
+                                pass ? "ok" : "FAIL");
+                }
+            core.SetPairFlow(0, 0, fm_ref.data());
+            core.Blend(0, 0.75, Curve::PQ);
+            core.Download(out.data(), pitch, out.data() + luma, pitch);
+            ok &= out == a;
+            std::printf("  blend    of a frame with itself %s\n", out == a ? "identical ok" : "differs FAIL");
+            core.SetPairFlow(0, 1, fm_ref.data());
 
             // 2b. camera-motion fit on the reference flows
             if (fs::exists(dir / "fm_cam.f32")) {

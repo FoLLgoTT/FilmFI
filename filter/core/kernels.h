@@ -55,6 +55,15 @@ void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& 
 void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g,
                    const YuvFrame& out, cudaStream_t s);
 
+// Transfer function of the samples, for blending in linear light.
+enum class Curve { Gamma, PQ, HLG };
+
+// Both source frames blended without motion: (1 - w) * a + w * b in linear light, as the eye averages
+// two pictures shown one after the other (blended code values would be too dark at edges). Each 2 x 2
+// block uses its one chroma sample; blocks that are equal in both frames are copied unchanged.
+void LaunchBlendYuv(const YuvFrame& a, const YuvFrame& b, float w, YuvCoeffs c, Curve curve, const NetGeometry& g,
+                    const YuvFrame& out, cudaStream_t s);
+
 // Raw statistics of a pair at network resolution (see filmvfi/realtime.py, RealtimeVFI.analyze):
 // sums over the inner area (2 % border left out) of |a - b| and |warped a - warped b| over the
 // three channels, 32-bin luma histograms of both frames over the whole crop, and a histogram of

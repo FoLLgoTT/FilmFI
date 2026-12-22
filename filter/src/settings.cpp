@@ -86,7 +86,7 @@ Settings Settings::LoadStored() {
     if (ReadDword(key, L"LogPairs", &d)) s.log_pairs = d != 0;
     if (ReadDword(key, L"AdaptiveResolution", &d)) s.adaptive_res = d != 0;
     if (ReadDword(key, L"CameraFit", &d)) s.camera = d != 0;
-    if (ReadDword(key, L"UnsureFallback", &d)) s.unsure = d != 0;
+    if (ReadDword(key, L"FastBlend", &d)) s.fast_blend = d != 0;
     if (ReadString(key, L"CustomStrength", &v)) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
     if (medium) s.custom = 0.6;   // Medium (until 21 Dec 2026) is Custom 0.6
     RegCloseKey(key);
@@ -106,7 +106,7 @@ Settings Settings::Load() {
     if (!Env(L"FILMFI_LOG_PAIRS").empty()) s.log_pairs = true;
     if (std::wstring v = Env(L"FILMFI_ADAPTIVE_RES"); !v.empty()) s.adaptive_res = v != L"0";
     if (std::wstring v = Env(L"FILMFI_CAMERA"); !v.empty()) s.camera = v != L"0";
-    if (std::wstring v = Env(L"FILMFI_UNSURE"); !v.empty()) s.unsure = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_FAST_BLEND"); !v.empty()) s.fast_blend = v != L"0";
     if (medium) s.custom = 0.6;
     if (std::wstring v = Env(L"FILMFI_CUSTOM"); !v.empty()) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
     return s;
@@ -132,7 +132,7 @@ bool Settings::Save() const {
     ok &= put_d(L"LogPairs", log_pairs ? 1 : 0);
     ok &= put_d(L"AdaptiveResolution", adaptive_res ? 1 : 0);
     ok &= put_d(L"CameraFit", camera ? 1 : 0);
-    ok &= put_d(L"UnsureFallback", unsure ? 1 : 0);
+    ok &= put_d(L"FastBlend", fast_blend ? 1 : 0);
     ok &= put_s(L"CustomStrength", Format(custom));
     // values of earlier versions (per-shot modes, choice of motion network, static check, split mode)
     for (const wchar_t* old : {L"FullStrengthSlow", L"CustomFast", L"CustomSlow", L"CustomAllShots", L"Model", L"StillObjects", L"MotionNetwork",

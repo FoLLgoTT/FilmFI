@@ -2,16 +2,17 @@
 // No DirectShow or CUDA dependency.
 //
 // Every mode places the intermediate frame at phase t of a pair at t * strength, with one fixed
-// strength for the whole film: levels 1-5 = 0.4, 0.55, 0.7, 0.85, 1.0, Custom its own value (0.25..1). The
+// strength for the whole film: levels 1-5 = 0.2, 0.4, 0.6, 0.8, 1.0, Custom its own value (0.05..1). The
 // residual judder is the same in every shot, so nothing switches visibly. Only two cases show the
 // source frame instead: a cut (CutDetector, from the GPU core's pair statistics) and a single pair
 // where the flow explains almost nothing (warp ratio > kVetoRatio with motion of at least
-// kMinMotion). With `unsure` (setting "Fallback on unsure fast motion") a pair where most of the
-// picture moves very fast (motion_p50 >= kUnsureMotion) and the flow explains it badly (warp_ratio >=
-// kUnsureRatio) shows the nearer source frame instead of a smeared intermediate frame
-// (Sternwanderer 1:22:12, Top Gun 1:36:05); fast scenes the network matches (Adar 16:14, Top Gun
-// 1:36:01: ratio 0.14-0.49) are not affected. A decision needs only its own pair; `lookahead`
-// only delays when it is released.
+// kMinMotion). With `fast` (setting "No artifacts in fast scenes") scenes where most of the picture
+// moves very fast (motion_p50 >= kFastOn) are not interpolated at all: from the first pair of a shot,
+// or within a shot the second pair in a row >= kFastMid, until kFastHold pairs in a row are below
+// kFastOff, or a cut. They show the film frames evenly (BlendWeight): every film frame stands equally
+// long, and the output frame in which it changes is a blend of both. A decision needs only its own
+// pair and the ones before; `lookahead` only delays when it is released.
+// Mode Off never interpolates: every pair but cuts shows the film frames evenly in the same way.
 #pragma once
 
 #include <cstdint>
@@ -24,17 +25,47 @@ namespace filmfi {
 
 enum class Mode { Off, Level1, Level2, Level3, Level4, Level5, Custom };
 constexpr int kModeCount = 7;
-constexpr double kLevelStrengths[5] = {0.4, 0.55, 0.7, 0.85, 1.0};
+constexpr double kLevelStrengths[5] = {0.2, 0.4, 0.6, 0.8, 1.0};
 const char* ModeName(Mode m);
-// "off", "1".."5", "custom"; also the names before 21 Dec 2026: "low" -> 1, "high" -> 5, "medium" ->
+// "off", "1".."5", "custom"; also the names before 21 Dec 2026: "low" (0.4) -> 2, "high" -> 5, "medium" ->
 // Custom (*legacy_medium = true: the caller sets the custom strength to 0.6).
 bool ParseMode(const std::wstring& s, Mode* m, bool* legacy_medium = nullptr);
 
-constexpr double kCustomMin = 0.25, kCustomMax = 1.0;
+constexpr double kCustomMin = 0.05, kCustomMax = 1.0;
 constexpr double kVetoRatio = 0.9;   // single pair: flow explains almost nothing -> show the source frame
 constexpr double kMinMotion = 0.005; // below 0.5 % of the width per frame the warp ratio is not meaningful
-constexpr double kUnsureMotion = 0.03;  // unsure: median motion of at least 3 % of the width per frame ...
-constexpr double kUnsureRatio = 0.5;    // ... and at least half of the difference left after warping
+// Fast: median motion as a fraction of the width per frame. Within a shot the threshold is higher: at
+// 0.03 well matched scenes changed to the blend and back within half a second.
+constexpr double kFastOn = 0.03, kFastMid = 0.05, kFastOff = 0.02;
+constexpr int kFastHold = 3;
+// Share of the later film frame in an output frame at `phase` (0..1) of a pair; step = output frame
+// duration / film frame duration. It is the part of the output frame's time after the film frame
+// changes, on a grid shifted by a quarter output frame: 24 -> 60 gives A A 75%B B 25%C, so every
+// change is blended alike (madVR's Smooth Motion blends the same way with a drifting grid).
+// whole (see WholeRatio): 0, as repeating the film frames is even already and a blend would only add
+// double contours.
+double BlendWeight(double phase, double step, bool whole);
+// True if every film frame lasts a whole number of output frames (24 -> 48 or 120, 29.97 -> 59.94, also
+// 24.000 -> 47.952). From the mean rates: single frame times are often rounded to milliseconds,
+// which would make 24 -> 50 (2.08) look whole for some pairs.
+bool WholeRatio(double source_fps, double output_fps);
+// Source rate from the frame times: the header's rate can be wrong (film with soft telecine: 29.97 in the
+// header, frames 1/23.976 s apart). Mean spacing of the last kWindow frames, so that times rounded to
+// milliseconds average out; spacings far from the median (gaps) are left out.
+class FrameRateMeter {
+public:
+    void Push(int64_t start);         // start time of the next frame, 100 ns
+    void Seek() { have_last_ = false; }  // the next frame does not follow the last one
+    void Reset();
+    double fps() const { return fps_; }  // 0 until kWindow spacings are known
+
+private:
+    static constexpr size_t kWindow = 24;
+    std::deque<int64_t> spacings_;
+    int64_t last_ = 0;
+    bool have_last_ = false;
+    double fps_ = 0;
+};
 // Strength of a mode (Custom: `custom`, clamped to kCustomMin..kCustomMax); 0 for Off.
 double ModeStrength(Mode m, double custom);
 
@@ -105,13 +136,13 @@ private:
 struct Decision {
     double level = 0;     // 0 = show the source frame, 1 = interpolate (times strength)
     double strength = 0;  // effective factor applied to t
-    const char* reason = "";  // off, cut, veto, unsure, on
-    bool nearest = false;     // unsure: show the nearer source frame (else strength 0 shows the earlier one)
+    const char* reason = "";  // off, cut, veto, fast, on
+    bool blend = false;       // fast, off: film frames by BlendWeight (else strength 0 shows the earlier one)
 };
 
 class ShotPolicy {
 public:
-    ShotPolicy(Mode mode = Mode::Level3, double custom = 0.6, int lookahead = 0, bool unsure = false);
+    ShotPolicy(Mode mode = Mode::Level3, double custom = 0.6, int lookahead = 0, bool fast = false);
     void Reset();
 
     int lookahead() const { return lookahead_; }
@@ -129,11 +160,14 @@ private:
         PairStats st;
         bool cut;
     };
-    Decision Decide(const Entry& e) const;
+    Decision Decide(const Entry& e);
+    bool FastState(const Entry& e);  // state of the fast rule after this pair
 
     bool active_ = false;  // not Off
     double strength_ = 0;
-    bool unsure_ = false;
+    bool fast_ = false;
+    bool first_ = true, fast_on_ = false;  // first pair of a shot; fast rule active
+    int high_ = 0, calm_ = 0;
     int lookahead_;
     std::deque<Entry> pending_;  // pushed, not yet decided
     std::deque<Decision> decisions_;

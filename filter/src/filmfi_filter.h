@@ -188,10 +188,13 @@ private:
     void Deliver(const OutputSlot& slot, const SourceFrame& src);
     // Look-ahead path: outputs the held pairs whose decision is known (all of them if final).
     void EmitPending(bool final);
+    bool FilmFramesFit();  // every film frame lasts a whole number of output frames
+    void CheckSourceRate();  // mode off: loads the core if the measured rate turns out not to fit
     // One output frame of a held pair: a source frame from the GPU copy, or (interp_t >= 0) the
     // intermediate frame of `pair` at interp_t; `src` supplies side data and flags.
     // False if nothing was sent (the picture is gone, or stopping).
-    bool DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair = -1, double interp_t = -1.0);
+    bool DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair = -1, double interp_t = -1.0,
+                     bool blend = false);  // blend: interp_t is the share of the pair's later frame, no motion
     // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer.
     IMediaSample* NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start, REFERENCE_TIME stop,
                             BYTE** dst);
@@ -252,8 +255,11 @@ private:
     std::atomic<REFERENCE_TIME> seg_start_{0};       // start of the current segment (media time)
     std::atomic<REFERENCE_TIME> last_out_start_{0};  // stream time of the last output frame
     std::vector<OutputSlot> slots_;
+    FrameRateMeter source_rate_;     // output thread (else only while it is idle)
+    bool fit_released_ = false;      // mode off: no core because the film frames fit
     uint64_t delivered_ = 0;
     uint64_t interpolated_ = 0;
+    uint64_t blended_ = 0;     // output frames blended from two film frames (very fast motion)
     uint64_t held_back_ = 0;   // output frames between source frames shown as a source frame (mode, cuts)
     Interpolator interp_;
     BuildOverlay overlay_;           // engine build progress drawn into the frames

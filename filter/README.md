@@ -7,13 +7,12 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 
 | Setting | Registry value | Environment override | Meaning |
 |---|---|---|---|
-| Mode | `Mode` | `FILMFI_MODE` (`off`, `1`–`5`, `custom`) | fixed strength for the whole film: 0.40 / 0.55 / 0.70 (default) / 0.85 / 1.00; off repeats source frames |
-| Custom strength | `CustomStrength` | `FILMFI_CUSTOM` | 0.25–1.00 |
+| Strength (slider: Off, 5% to 95%, Maximum) | `Mode`: `off` or `custom` with `CustomStrength` 0.05–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default 60%; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
 | Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | network width = setting × 3840 pixels, at most the source width (0.25: 960 for UHD and FHD) |
 | Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
-| Lower network resolution on very fast motion | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | see "Motion-adaptive network resolution" |
-| Steady camera pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
-| Source frame where very fast motion is not matched | `UnsureFallback` | `FILMFI_UNSURE` (`0`/`1`) | see "Decisions per pair" |
+| Stable pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
+| Fewer smears | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | see "Motion-adaptive network resolution" |
+| No artifacts in fast scenes | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | on by default; see "Decisions per pair" |
 | Log file | `Log`, `LogPairs` | `FILMFI_LOG` (path), `FILMFI_LOG_PAIRS` | `%LOCALAPPDATA%\FilmFI\filmfi.log`, restarted above 20 MB (the old one is kept as `.old`) |
 
 The registry values are in `HKCU\Software\FilmFI`. The page names any environment override that
@@ -105,8 +104,11 @@ filmfi_graphtest switch <file>    # output rate changes during playback: every s
 filmfi_graphtest typeseek <file> --change s [--reject|--lose]  # seeks around a frame size change at s
 filmfi_graphtest copytest         # frame copy between formats (no file, no GPU)
 filmfi_graphtest soak <file> [--seconds n|0] [--seek-every s] [--fail-after n] [--apply-at s]
-filmfi_graphtest madvr <file> [--seconds n] [--fps display|rate]   # plays into madVR in a window
+filmfi_graphtest madvr <file> [--seconds n] [--fps display|rate] [--fullscreen]  # plays into madVR, prints drawn and dropped frames
 ```
+
+With `FILMFI_FAST_BLEND=1`, `rate` prints which frame each output frame shows (`==*|=*` is the
+even blend at 24 → 60); without it, `rate` turns the blend off.
 
 `rate` checks spacing, duration and side data; output frames on a source frame must show it
 exactly, and in mode 5 at least 90 % of the frames between source frames must be interpolated.
@@ -122,6 +124,7 @@ Diagnostic variables:
 | `FILMFI_LOG_BUILD` | logs TensorRT's build phases |
 | `FILMFI_TEST_FAIL_AFTER` | simulates a GPU error after n source frames |
 | `FILMFI_TEST_FAIL_LOAD` | makes the first n attempts to load the engines fail |
+| `FILMFI_TEST_FAIL_BLEND` | makes the first n even blends fail |
 | `GRAPHTEST_DUMP` | `filmfi_graphtest` writes output frames 20–24 as raw files to this folder |
 
 ## Design
@@ -174,10 +177,25 @@ histogram correlation, median and 95th percentile of the motion.
   median of the previous 6 pairs; or warp ratio > 0.6 with a warped difference > 0.03 that is
   more than 5× its median of the previous 6 pairs. Cuts show source frames and are never blended.
 - **`ShotPolicy`** decides each pair on its own: cut → source frame; warp ratio > 0.9 with motion
-  of at least 0.5 % of the width (flashes, fire) → source frame; with the fallback on, median
-  motion of at least 3 % of the width and warp ratio ≥ 0.5 → the nearer source frame (whip pans
-  with heavy motion blur, where the network finds only part of the motion); otherwise the mode's
-  strength.
+  of at least 0.5 % of the width (flashes, fire) → source frame; very fast
+  motion → even blend (below); otherwise the mode's strength.
+- **Even blend on very fast motion** (`FastBlend`): on when the median motion reaches 3 % of the
+  width in the first pair of a shot (or after a seek), or 5 % in two pairs in a row within a
+  shot; off after 3 pairs in a row below 2 %, and at a cut. Within a shot the threshold is higher
+  because at 3 % scenes the network matches well changed to the blend and back within half a second.
+- The even blend shows the film frames themselves. The output frame in which the film frame changes
+  is a blend of both, weighted by time, on a grid shifted by a quarter output frame
+  (`BlendWeight`): 23.976 → 59.94 fps gives A A (25 % A + 75 % B) B (75 % B + 25 % C), so every film
+  frame stands for 2.5 output frames instead of the 3:2 alternation of repeated frames. The blend is
+  computed in linear light (`LaunchBlendYuv`; PQ, HLG or gamma 2.2), because blended code values
+  come out too dark. Where every film frame lasts a whole number of output frames (`WholeRatio`:
+  24 → 48, 72, 120 or 144, 25 → 50, 29.97 → 59.94 fps), repeating them is even already and nothing
+  is blended. The source rate for this is measured from the frame times (`FrameRateMeter`), because
+  the header can be wrong (soft telecine: 29.97 fps for film at 23.976); the header's rate only
+  counts for the first 24 frames.
+- **Mode off** never interpolates and shows every pair but cuts with the even blend. The network
+  still runs, because it tells cuts from fast motion; only at a whole ratio, where nothing is
+  blended, the GPU core is not loaded.
 - `src/policy.cpp` is a line-by-line port of `python/filmvfi/policy.py`; `filmfi_policy_test`
   checks that both decide every generated pair the same way.
 

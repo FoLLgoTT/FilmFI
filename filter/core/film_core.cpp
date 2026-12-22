@@ -315,6 +315,19 @@ void FilmCore::Synthesize(int pair, double t) {
     LaunchWarpYuv(slots_.at(p.a).frame(), slots_.at(p.b).frame(), fm, geo, out, render_);
 }
 
+void FilmCore::Blend(int pair, double w, Curve curve) {
+    const Pair& p = pairs_.at(pair);
+    if (p.a < 0) throw CoreError("FilmCore: Blend without Analyze");
+    FILMFI_CUDA(cudaStreamWaitEvent(render_, pair_ready_[pair], 0));
+    YuvFrame out;
+    out.y = out_y_.get();
+    out.y_pitch = out_y_.pitch();
+    out.uv = out_uv_.get();
+    out.uv_pitch = out_uv_.pitch();
+    LaunchBlendYuv(slots_.at(p.a).frame(), slots_.at(p.b).frame(), static_cast<float>(w), coeffs_, curve,
+                   levels_[p.level].geo, out, render_);
+}
+
 void FilmCore::Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch) {
     FILMFI_CUDA(cudaMemcpy2DAsync(y, y_pitch, out_y_.get(), out_y_.pitch(), out_y_.width_bytes(), out_y_.rows(),
                                   cudaMemcpyDeviceToHost, render_));

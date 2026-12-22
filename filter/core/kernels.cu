@@ -436,6 +436,92 @@ void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const 
     FILMFI_CUDA(cudaGetLastError());
 }
 
+// ---------------------------------------------------------------- blend without motion
+namespace kdetail {
+
+// R'G'B' to linear light and back; odd around 0, so that values below black survive the round trip.
+__device__ __forceinline__ float ToLinear(float v, Curve curve) {
+    const float x = fminf(fabsf(v), 1.5f);
+    float l;
+    if (curve == Curve::PQ) {
+        const float p = powf(x, 32.0f / 2523.0f);
+        l = powf(fmaxf(p - 0.8359375f, 0.0f) / (18.8515625f - 18.6875f * p), 16384.0f / 2610.0f);
+    } else if (curve == Curve::HLG) {
+        l = x <= 0.5f ? x * x / 3.0f : (expf((x - 0.55991073f) / 0.17883277f) + 0.28466892f) / 12.0f;
+        l = powf(l, 1.2f);  // system gamma, per channel
+    } else {
+        l = powf(x, 2.2f);
+    }
+    return v < 0.0f ? -l : l;
+}
+__device__ __forceinline__ float FromLinear(float v, Curve curve) {
+    float l = fabsf(v), x;
+    if (curve == Curve::PQ) {
+        const float p = powf(l, 2610.0f / 16384.0f);
+        x = powf((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 2523.0f / 32.0f);
+    } else if (curve == Curve::HLG) {
+        l = powf(l, 1.0f / 1.2f);
+        x = l <= 1.0f / 12.0f ? sqrtf(3.0f * l) : 0.17883277f * logf(12.0f * l - 0.28466892f) + 0.55991073f;
+    } else {
+        x = powf(l, 1.0f / 2.2f);
+    }
+    return v < 0.0f ? -x : x;
+}
+
+// One thread per chroma sample: its 2 x 2 luma samples and the chroma pair.
+__global__ void BlendKernel(YuvFrame a, YuvFrame b, float w, YuvCoeffs c, Curve curve, NetGeometry g, YuvFrame out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.width / 2 || y >= g.height / 2) return;
+    const YuvFrame* f[2] = {&a, &b};
+    float yy[2][4], uv[2][2];  // code values of the format
+    for (int k = 0; k < 2; ++k) {
+        for (int i = 0; i < 4; ++i) yy[k][i] = Load(Row(f[k]->y, f[k]->y_pitch, 2 * y + i / 2), 2 * x + i % 2, g.nv12);
+        for (int i = 0; i < 2; ++i) uv[k][i] = Load(Row(f[k]->uv, f[k]->uv_pitch, y), 2 * x + i, g.nv12);
+    }
+    float oy[4], ouv[2];
+    bool same = uv[0][0] == uv[1][0] && uv[0][1] == uv[1][1];
+    for (int i = 0; i < 4; ++i) same &= yy[0][i] == yy[1][i];
+    if (same) {
+        for (int i = 0; i < 4; ++i) oy[i] = yy[0][i];
+        ouv[0] = uv[0][0];
+        ouv[1] = uv[0][1];
+    } else {
+        const float q = g.nv12 ? 1.0f : 4.0f;  // limited range: 16-235 and 16-240, 4 times that with 10 bits
+        const float kr = 1.0f - 0.5f * c.a, kb = 1.0f - 0.5f * c.d;
+        float mcb = 0.0f, mcr = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            float rgb[2][3];
+            for (int k = 0; k < 2; ++k) {
+                const float l = (yy[k][i] - 16.0f * q) / (219.0f * q);
+                const float cb = (uv[k][0] - 128.0f * q) / (224.0f * q), cr = (uv[k][1] - 128.0f * q) / (224.0f * q);
+                rgb[k][0] = l + c.a * cr;
+                rgb[k][1] = l - c.b * cb - c.c * cr;
+                rgb[k][2] = l + c.d * cb;
+            }
+            float m[3];
+            for (int j = 0; j < 3; ++j)
+                m[j] = FromLinear((1.0f - w) * ToLinear(rgb[0][j], curve) + w * ToLinear(rgb[1][j], curve), curve);
+            const float l = kr * m[0] + (1.0f - kr - kb) * m[1] + kb * m[2];
+            oy[i] = l * 219.0f * q + 16.0f * q;
+            mcb += 0.25f * (m[2] - l) / c.d;
+            mcr += 0.25f * (m[0] - l) / c.a;
+        }
+        ouv[0] = mcb * 224.0f * q + 128.0f * q;
+        ouv[1] = mcr * 224.0f * q + 128.0f * q;
+    }
+    for (int i = 0; i < 4; ++i) Store(Row(out.y, out.y_pitch, 2 * y + i / 2), 2 * x + i % 2, oy[i], g.nv12);
+    for (int i = 0; i < 2; ++i) Store(Row(out.uv, out.uv_pitch, y), 2 * x + i, ouv[i], g.nv12);
+}
+
+}  // namespace kdetail
+
+void LaunchBlendYuv(const YuvFrame& a, const YuvFrame& b, float w, YuvCoeffs c, Curve curve, const NetGeometry& g,
+                    const YuvFrame& out, cudaStream_t s) {
+    using namespace kdetail;
+    BlendKernel<<<Grid(g.width / 2, g.height / 2), dim3(kBlockX, kBlockY), 0, s>>>(a, b, w, c, curve, g, out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
 // ---------------------------------------------------------------- camera-motion fit
 // Mirrors filmvfi/realtime.py, camera_fit. Positions and motions in network pixels. The fit and the
 // Gauss-Newton refinement run on a sampled grid of the inner area; the normal equations are summed
