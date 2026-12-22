@@ -70,7 +70,18 @@ STDMETHODIMP SideDataAllocator::SetProperties(ALLOCATOR_PROPERTIES* request, ALL
         CAutoLock lock(this);
         if (m_bCommitted) return VFW_E_ALREADY_COMMITTED;
         const long outstanding = m_lAllocated - m_lFree.GetCount();
-        if (outstanding > 0 && (p.cbBuffer != m_lSize || p.cBuffers != m_lCount || p.cbPrefix != m_lPrefix)) {
+        const bool same = p.cbBuffer == m_lSize && p.cBuffers == m_lCount && p.cbPrefix == m_lPrefix;
+        if (outstanding > 0 && same) {
+            // Nothing to change, and the base class would refuse (VFW_E_BUFFERS_OUTSTANDING). LAV asks
+            // for the size it already has when a frame size returns; after a refusal it drops every
+            // further frame, up to the end of the stream.
+            actual->cbBuffer = m_lSize;
+            actual->cBuffers = m_lCount;
+            actual->cbAlign = m_lAlignment;
+            actual->cbPrefix = m_lPrefix;
+            return S_OK;
+        }
+        if (outstanding > 0) {
             ReallyFree();  // the free ones now
             for (auto& e : mem_) retired_.insert(e.first);
             m_lAllocated = 0;

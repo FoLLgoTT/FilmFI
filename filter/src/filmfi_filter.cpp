@@ -48,6 +48,14 @@ public:
         return S_OK;
     }
 
+    STDMETHODIMP Receive(IMediaSample* sample) override {
+        auto* filter = static_cast<FilmFIFilter*>(m_pTransformFilter);
+        filter->BeforeReceive();
+        const HRESULT hr = CTransformInputPin::Receive(sample);
+        filter->AfterReceive(sample, hr);
+        return hr;
+    }
+
     // Offered to the decoder. The allocator must honour the requested properties exactly
     // (including alignment), otherwise LAV falls back to its own allocator, whose samples
     // cannot carry side data.
@@ -119,9 +127,36 @@ LONG FrameSize(const FrameFormat& f) {
     return static_cast<LONG>(static_cast<LONGLONG>(f.stride) * f.height * 3 / 2);
 }
 
-// Copies one frame plane by plane; strides may differ between input and output.
-static void CopyFrame(const BYTE* src, const FrameFormat& in, BYTE* dst, const FrameFormat& out) {
+static void FillBlack(BYTE* dst, const FrameFormat& f) {
+    const size_t luma = static_cast<size_t>(f.stride) * f.height;
+    if (f.bytes_per_px == 2) {
+        auto* p = reinterpret_cast<uint16_t*>(dst);
+        std::fill(p, p + luma / 2, static_cast<uint16_t>(0x1000));
+        std::fill(p + luma / 2, p + luma / 2 + luma / 4, static_cast<uint16_t>(0x8000));
+    } else {
+        memset(dst, 16, luma);
+        memset(dst + luma, 128, luma / 2);
+    }
+}
+
+void CopyFrame(const BYTE* src, const FrameFormat& in, BYTE* dst, const FrameFormat& out) {
+    if (in.height != out.height || in.bytes_per_px != out.bytes_per_px) FillBlack(dst, out);
     const int h = std::min(in.height, out.height);
+    if (in.bytes_per_px != out.bytes_per_px && !in.planar_420_vu && !out.planar_420_vu) {
+        // The renderer refused a change of the bit depth: NV12 <-> P010/P016 (upper 8 bits).
+        const int n = std::min(in.width, out.width);
+        const bool widen = out.bytes_per_px == 2;
+        auto plane = [&](const BYTE* s, BYTE* d, int rows) {
+            for (int y = 0; y < rows; ++y, s += in.stride, d += out.stride)
+                for (int x = 0; x < n; ++x) {
+                    if (widen) reinterpret_cast<uint16_t*>(d)[x] = static_cast<uint16_t>(s[x] << 8);
+                    else d[x] = static_cast<BYTE>(reinterpret_cast<const uint16_t*>(s)[x] >> 8);
+                }
+        };
+        plane(src, dst, h);
+        plane(src + static_cast<size_t>(in.stride) * in.height, dst + static_cast<size_t>(out.stride) * out.height, h / 2);
+        return;
+    }
     const int row = std::min(in.stride, out.stride);
     // Luma
     for (int y = 0; y < h; ++y) memcpy(dst + static_cast<size_t>(y) * out.stride, src + static_cast<size_t>(y) * in.stride, row);
@@ -215,7 +250,7 @@ SourceFrame& SourceFrame::operator=(SourceFrame&& o) noexcept {
         stop = o.stop;
         seq = o.seq;
         fmt = o.fmt;
-        new_type = std::move(o.new_type);
+        type = std::move(o.type);
     }
     return *this;
 }
@@ -424,6 +459,25 @@ HRESULT FilmFIFilter::SetMediaType(PIN_DIRECTION dir, const CMediaType* mt) {
     return S_OK;
 }
 
+HRESULT FilmFIFilter::CompleteConnect(PIN_DIRECTION dir, IPin* pin) {
+    if (dir == PINDIR_OUTPUT) {
+        // Negotiated from the input's current type: nothing left to send.
+        pending_type_.reset();
+        seen_type_ = in_type_;
+    }
+    return CTransformFilter::CompleteConnect(dir, pin);
+}
+
+HRESULT FilmFIFilter::BreakConnect(PIN_DIRECTION dir) {
+    if (dir == PINDIR_INPUT) {
+        in_type_.reset();
+        late_type_.reset();
+        pending_type_.reset();
+        seen_type_.reset();
+    }
+    return CTransformFilter::BreakConnect(dir);
+}
+
 HRESULT FilmFIFilter::DecideBufferSize(IMemAllocator* allocator, ALLOCATOR_PROPERTIES* props) {
     if (!m_pInput->IsConnected()) return E_UNEXPECTED;
     LONG size = std::max<LONG>(FrameSize(out_fmt_), static_cast<LONG>(m_pOutput->CurrentMediaType().GetSampleSize()));
@@ -440,9 +494,9 @@ HRESULT FilmFIFilter::DecideBufferSize(IMemAllocator* allocator, ALLOCATOR_PROPE
 // ---------------------------------------------------------------------------------------------
 // Output rate
 
-HMONITOR FilmFIFilter::RendererMonitor(bool* from_renderer) {
+FilmFIFilter::RenderTarget FilmFIFilter::FindRenderTarget() {
     // The renderer's window: owned by the player (child window) or its own top-level window.
-    HMONITOR monitor = nullptr;
+    RenderTarget target;
     IPin* pin = m_pOutput ? m_pOutput->GetConnected() : nullptr;
     PIN_INFO info{};
     if (pin && SUCCEEDED(pin->QueryPinInfo(&info)) && info.pFilter) {
@@ -451,19 +505,40 @@ HMONITOR FilmFIFilter::RendererMonitor(bool* from_renderer) {
             OAHWND owner = 0;
             long l = 0, t = 0, w = 0, h = 0;
             if (SUCCEEDED(vw->get_Owner(&owner)) && owner) {
-                monitor = MonitorFromWindow(reinterpret_cast<HWND>(owner), MONITOR_DEFAULTTONULL);
+                target.window = reinterpret_cast<HWND>(owner);
             } else if (SUCCEEDED(vw->GetWindowPosition(&l, &t, &w, &h)) && w > 0 && h > 0) {
-                RECT r{l, t, l + w, t + h};
-                monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+                target.rect = RECT{l, t, l + w, t + h};
             }
             vw->Release();
         }
         info.pFilter->Release();
     }
-    if (from_renderer) *from_renderer = monitor != nullptr;
+    return target;
+}
+
+void FilmFIFilter::UpdateRenderTarget() {
+    const RenderTarget target = FindRenderTarget();
+    std::lock_guard<std::mutex> lock(rate_mu_);
+    target_ = target;
+}
+
+HMONITOR FilmFIFilter::MonitorOf(const RenderTarget& target, bool* from_target) {
+    HMONITOR monitor = nullptr;
+    if (target.window) monitor = MonitorFromWindow(target.window, MONITOR_DEFAULTTONULL);
+    else if (!IsRectEmpty(&target.rect)) monitor = MonitorFromRect(&target.rect, MONITOR_DEFAULTTONULL);
+    if (from_target) *from_target = monitor != nullptr;
     if (!monitor) monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL);
     if (!monitor) monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     return monitor;
+}
+
+Rational FilmFIFilter::TargetRefresh(bool* from_target) {
+    RenderTarget target;
+    {
+        std::lock_guard<std::mutex> lock(rate_mu_);
+        target = target_;
+    }
+    return QueryRefreshRate(MonitorOf(target, from_target));
 }
 
 void FilmFIFilter::ReloadSettings() {
@@ -475,7 +550,7 @@ Rational FilmFIFilter::ChooseOutputRate(bool* pass_through, const CMediaType* in
     Rational refresh;
     wchar_t forced[64];
     const bool is_forced = GetEnvironmentVariableW(L"FILMFI_TARGET_FPS", forced, 64) > 0;
-    refresh = is_forced ? ParseRate(forced) : known ? *known : QueryRefreshRate(RendererMonitor());
+    refresh = is_forced ? ParseRate(forced) : known ? *known : QueryRefreshRate(MonitorOf(FindRenderTarget()));
     const Rational out = CapRate(refresh, settings_.max_fps);
     last_refresh_ = refresh.reduced();
     refresh_forced_ = is_forced;
@@ -523,26 +598,43 @@ void FilmFIFilter::ClearQueue() {
     // released outside the lock: releasing a sample may call into the decoder's allocator
 }
 
+void FilmFIFilter::AfterReceive(IMediaSample* sample, HRESULT hr) {
+    // S_FALSE: flushing; VFW_E_WRONG_STATE: stopped. Other errors refuse the type itself.
+    if (type_read_ || (hr != S_FALSE && hr != VFW_E_WRONG_STATE)) return;
+    AM_MEDIA_TYPE* type = nullptr;
+    if (sample->GetMediaType(&type) == S_OK && type) {
+        late_type_ = std::make_shared<CMediaType>(*type);
+        DeleteMediaType(type);
+    }
+}
+
 HRESULT FilmFIFilter::Receive(IMediaSample* sample) {
     AM_SAMPLE2_PROPERTIES* const props = m_pInput->SampleProps();
     if (props->dwStreamId != AM_STREAM_MEDIA) return Out(m_pOutput)->downstream_input()->Receive(sample);
-    if (HRESULT hr = delivery_hr_.load(); hr != S_OK) return hr;
 
     QueueItem item;
     SourceFrame& f = item.frame;
     // The decoder attached a new media type (LAV does this on the first frame to add colour
-    // information). BaseClasses only check it, so apply it here and forward it with the frame.
+    // information). BaseClasses only check it, so apply it here and forward it with the frames.
+    // First of all, also for a frame that is then discarded: the decoder attaches it only once.
     AM_MEDIA_TYPE* type = nullptr;
+    std::shared_ptr<CMediaType> mt = std::move(late_type_);
+    late_type_.reset();
+    type_read_ = true;
     if (sample->GetMediaType(&type) == S_OK && type) {
-        auto mt = std::make_shared<CMediaType>(*type);
+        mt = std::make_shared<CMediaType>(*type);
         DeleteMediaType(type);
+    }
+    if (mt) {
         HRESULT hr = m_pInput->SetMediaType(mt.get());
         if (FAILED(hr)) {
             Log("input type change rejected: 0x%08lx", static_cast<unsigned long>(hr));
             return hr;
         }
-        f.new_type = std::move(mt);
+        in_type_ = std::move(mt);
     }
+    if (HRESULT hr = delivery_hr_.load(); hr != S_OK) return hr;
+    f.type = in_type_;
     f.fmt = in_fmt_;
     if (!f.fmt.valid || sample->GetActualDataLength() < FrameSize(f.fmt)) {
         Log("input sample rejected: %ld bytes, format %dx%d needs %ld", sample->GetActualDataLength(), f.fmt.width,
@@ -617,12 +709,14 @@ HRESULT FilmFIFilter::EndFlush() {
     {
         // Wait until the output thread has dropped everything from before the flush.
         std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [&] { return worker_gen_.load() == flush_gen_.load() || !worker_.joinable(); });
+        cv_.wait(lock, [&] { return worker_gen_.load() == flush_gen_.load() || worker_done_ || !worker_.joinable(); });
     }
     // The output thread is idle now (queue empty, Receive rejects frames until flushing ends).
     ReloadSettings();  // changes from the property page apply from here on
     bool pass = true;
-    Rational rate = ChooseOutputRate(&pass);  // the display may have changed since the start
+    UpdateRenderTarget();
+    const Rational refresh = TargetRefresh();
+    Rational rate = ChooseOutputRate(&pass, nullptr, &refresh);  // the display may have changed since the start
     sched_.Configure(rate, pass);
     sched_.Reset();
     worker_type_ = std::make_shared<CMediaType>(m_pInput->CurrentMediaType());  // worker idle here
@@ -642,13 +736,14 @@ HRESULT FilmFIFilter::StartStreaming() {
     Log("start: mode %s, network setting %.4g, max %.0f fps", ModeName(settings_.mode), settings_.network_res,
         settings_.max_fps);
     bool pass = true;
-    Rational rate = ChooseOutputRate(&pass);
+    UpdateRenderTarget();
+    const Rational refresh = TargetRefresh();
+    Rational rate = ChooseOutputRate(&pass, nullptr, &refresh);
     sched_.Configure(rate, pass);
     sched_.Reset();
     worker_type_ = std::make_shared<CMediaType>(m_pInput->CurrentMediaType());  // worker not running yet
     if (!pass) ConfigureInterpolator(*worker_type_, in_fmt_);
     prev_.reset();
-    pending_type_.reset();
     last_stop_ = 0;
     delivered_ = 0;
     interpolated_ = 0;
@@ -659,6 +754,7 @@ HRESULT FilmFIFilter::StartStreaming() {
         std::lock_guard<std::mutex> lock(mu_);
         stopping_ = false;
         flushing_ = false;
+        worker_done_ = false;
         worker_gen_ = flush_gen_.load();
     }
     {
@@ -696,7 +792,6 @@ HRESULT FilmFIFilter::StopStreaming() {
     if (worker_.joinable()) worker_.join();
     ClearQueue();
     prev_.reset();
-    pending_type_.reset();
     PublishStatus();
     {
         std::lock_guard<std::mutex> lock(status_mu_);
@@ -744,6 +839,9 @@ void FilmFIFilter::WorkerLoop() {
             case QueueItem::Kind::Frame:
                 ProcessFrame(std::move(item.frame));
                 CheckDisplayRate();
+                // The engines could not be loaded, e.g. for lack of video memory: try again.
+                if (!sched_.pass_through() && worker_type_ && !Aborted() && interp_.LoadRetryDue())
+                    ConfigureInterpolator(*worker_type_, worker_fmt_);
                 PublishStatus();
                 break;
             case QueueItem::Kind::EndOfStream: ProcessEndOfStream(); break;
@@ -751,6 +849,12 @@ void FilmFIFilter::WorkerLoop() {
         }
     }
     ResetStream();
+    {
+        // An EndFlush on another thread may still wait for this one.
+        std::lock_guard<std::mutex> lock(mu_);
+        worker_done_ = true;
+        cv_.notify_all();
+    }
 }
 
 void FilmFIFilter::ResetStream() {
@@ -787,27 +891,41 @@ void FilmFIFilter::ConfigureInterpolator(const CMediaType& mt, const FrameFormat
 }
 
 void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
-    if (frame.new_type) {
+    slots_.clear();
+    bool pushed = false, in_order = true;
+    if (frame.type && frame.type != seen_type_) {
         // Format change mid-stream: output the held frames with the old core and format first;
         // a new size rebuilds the core (the direct path shows source frames meanwhile).
         if (!pending_.empty() || last_held_) {
             EmitPending(true);
             pending_.clear();
+            // The last frame of the old format stays until the new one is due.
+            if (last_held_ && !Aborted()) {
+                in_order = sched_.Push(frame.start, slots_);
+                pushed = true;
+                for (const OutputSlot& slot : slots_) {
+                    if (Aborted()) break;
+                    DeliverHeld(slot, *last_held_);
+                }
+                slots_.clear();
+            }
             last_held_.reset();
+            interp_.Reset();
         }
         Log("format change: %dx%d", frame.fmt.width, frame.fmt.height);
-        pending_type_ = frame.new_type;
+        seen_type_ = frame.type;
+        pending_type_ = frame.type;
         pending_type_seq_ = frame.seq;
-        worker_type_ = frame.new_type;
-        if (!sched_.pass_through()) ConfigureInterpolator(*frame.new_type, frame.fmt);
+        worker_type_ = frame.type;
+        if (!sched_.pass_through()) ConfigureInterpolator(*frame.type, frame.fmt);
     }
     // Delivery failed (the renderer refused a frame, the graph is stopping) or a flush started:
     // nothing is output any more, so the frame does not go to the core either (it would fill the
     // look-ahead slots; review 21 Dec 2026).
     if (Aborted()) return;
     worker_fmt_ = frame.fmt;
-    slots_.clear();
-    if (!sched_.Push(frame.start, slots_)) return;  // timestamp not after the previous frame: drop
+    if (!pushed) in_order = sched_.Push(frame.start, slots_);
+    if (!in_order) return;  // timestamp not after the previous frame: drop
 
     if (!sched_.pass_through()) {
         // Tests: FILMFI_WAIT_ENGINES=1 waits for the engines instead of repeating frames meanwhile.
@@ -816,44 +934,68 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
     }
 
     // Look-ahead path: the frame goes to the GPU core, its output frames wait for the decision.
-    if (!sched_.pass_through() && interp_.Ready()) {
-        BYTE* data = nullptr;
-        const double t0 = NowMs();
-        const int64_t pair = SUCCEEDED(frame.sample->GetPointer(&data))
-                                 ? interp_.Push(frame.seq, data, frame.fmt.width, frame.fmt.height, frame.fmt.stride)
-                                 : -2;
+    // Not if the renderer refused the frames' format: the direct path adapts the frames.
+    if (!sched_.pass_through() && interp_.Ready() &&
+        (pending_type_ || OutputFits(frame.fmt.width, frame.fmt.height, frame.fmt.bytes_per_px))) {
+        // Coming from the direct path: the previous frame starts the sequence, so the output
+        // frames between it and this one are complete.
+        if (prev_ && !last_held_ && prev_->type == frame.type) PushToCore(*prev_);
+        std::shared_ptr<HeldFrame> before = last_held_;
+        const int64_t pair = PushToCore(frame);
         if (pair >= -1) {
-            t_push_.Add(NowMs() - t0);
-            auto held = std::make_shared<HeldFrame>();
-            held->start = frame.start;
-            held->stop = frame.stop;
-            held->seq = frame.seq;
-            held->preroll = frame.sample->IsPreroll() == S_OK;
-            held->side = TakeSideData(frame.sample);
             PendingPair e;
-            e.a = pair >= 0 ? last_held_ : nullptr;
-            e.b = held;
+            e.a = pair >= 0 ? std::move(before) : nullptr;
+            e.b = last_held_;
             e.slots = slots_;
             e.pair = pair;
             pending_.push_back(std::move(e));
-            last_held_ = std::move(held);
             prev_.reset();
             EmitPending(false);
             return;  // the decoder's sample is released with `frame`
         }
     }
     // Direct path (pass-through, core not ready or failed): output frames show the nearest frame.
-    if (!pending_.empty() || last_held_) {
+    // Coming from the look-ahead path, the previous frame is only on the GPU (last_held_).
+    if (!pending_.empty()) {
         EmitPending(true);
         pending_.clear();
-        last_held_.reset();
     }
+    const bool pass = sched_.pass_through();
     for (const OutputSlot& slot : slots_) {
         if (Aborted()) break;
-        const SourceFrame& nearest = (slot.phase < 0.5 || !prev_) ? (prev_ ? *prev_ : frame) : frame;
-        Deliver(slot, nearest);
+        if (slot.phase >= 0.5) {
+            Deliver(slot, frame);
+        } else if (prev_) {
+            Deliver(slot, *prev_);
+        } else if (!(last_held_ && DeliverHeld(slot, *last_held_)) && !pass) {
+            Deliver(slot, frame);  // in pass-through it would come twice: it has its own slot
+        }
     }
+    last_held_.reset();
+    interp_.Reset();  // the frames from here on are not in its history
     prev_ = std::move(frame);
+}
+
+int64_t FilmFIFilter::PushToCore(const SourceFrame& frame) {
+    BYTE* data = nullptr;
+    const double t0 = NowMs();
+    if (FAILED(frame.sample->GetPointer(&data))) return -2;
+    const int64_t pair = interp_.Push(frame.seq, data, frame.fmt.width, frame.fmt.height, frame.fmt.stride);
+    if (pair < -1) return pair;
+    t_push_.Add(NowMs() - t0);
+    auto held = std::make_shared<HeldFrame>();
+    held->start = frame.start;
+    held->stop = frame.stop;
+    held->seq = frame.seq;
+    held->preroll = frame.sample->IsPreroll() == S_OK;
+    held->side = TakeSideData(frame.sample);
+    last_held_ = std::move(held);
+    return pair;
+}
+
+bool FilmFIFilter::OutputFits(int width, int height, int bytes_per_px) const {
+    return out_fmt_.height == height && out_fmt_.bytes_per_px == bytes_per_px && out_fmt_.width >= width &&
+           out_fmt_.stride >= width * bytes_per_px;
 }
 
 // Rate thread: once a second the refresh rate of the renderer's monitor. Not when the monitor
@@ -863,9 +1005,8 @@ void FilmFIFilter::RateLoop() {
     while (!rate_cv_.wait_for(lock, std::chrono::seconds(1), [&] { return rate_stop_; })) {
         lock.unlock();
         bool from_renderer = false;
-        const HMONITOR m = RendererMonitor(&from_renderer);
-        const Rational r = from_renderer ? QueryRefreshRate(m).reduced() : Rational{};
-        if (r.valid()) polled_refresh_ = (static_cast<uint64_t>(r.num) << 32) | r.den;
+        const Rational r = TargetRefresh(&from_renderer).reduced();
+        if (from_renderer && r.valid()) polled_refresh_ = (static_cast<uint64_t>(r.num) << 32) | r.den;
         lock.lock();
     }
 }
@@ -882,12 +1023,17 @@ void FilmFIFilter::StopRateThread() {
 // After each source frame: has the display changed its refresh rate (a player or the renderer
 // switched the mode after the start)? Before 21 Dec 2026 the rate was only read at start, seek and
 // Apply, and a later switch stuttered until the next seek. Only a different output rate changes
-// anything (120 -> 60 Hz stays 60 fps with max 60); then the grid restarts at the frame just
-// processed, so no output frame is lost and the held pairs stay (second review, 21 Dec 2026).
+// anything (120 -> 60 Hz stays 60 fps with max 60); then the new grid starts at the next output
+// time of the old one, so no output frame is lost and the held pairs stay (second review, 21 Dec 2026).
 void FilmFIFilter::CheckDisplayRate() {
     const uint64_t polled = polled_refresh_.exchange(0);
-    if (!polled || refresh_forced_ || !worker_type_ || Aborted()) return;
-    const Rational r{static_cast<uint32_t>(polled >> 32), static_cast<uint32_t>(polled & 0xffffffffu)};
+    if (!worker_type_ || Aborted()) return;
+    Rational r{static_cast<uint32_t>(polled >> 32), static_cast<uint32_t>(polled & 0xffffffffu)};
+    if (refresh_forced_) {  // tests change the variable during playback
+        wchar_t forced[64];
+        r = GetEnvironmentVariableW(L"FILMFI_TARGET_FPS", forced, 64) > 0 ? ParseRate(forced).reduced() : Rational{0, 1};
+    }
+    if (!r.valid()) return;
     if (r.num == last_refresh_.num && r.den == last_refresh_.den) return;
     const Rational old_refresh = last_refresh_;
     const Rational old_rate = sched_.rate().reduced();
@@ -975,7 +1121,8 @@ void FilmFIFilter::ProcessNewSegment(const QueueItem& item) {
     ReloadSettings();
     bool pass = true;
     worker_type_ = item.seg_type;
-    Rational rate = ChooseOutputRate(&pass, item.seg_type.get());
+    const Rational refresh = TargetRefresh();
+    Rational rate = ChooseOutputRate(&pass, item.seg_type.get(), &refresh);
     sched_.Configure(rate, pass);
     if (!pass) ConfigureInterpolator(*item.seg_type, item.seg_fmt);
     m_pOutput->DeliverNewSegment(item.seg_start, item.seg_stop, item.seg_rate);
@@ -984,6 +1131,7 @@ void FilmFIFilter::ProcessNewSegment(const QueueItem& item) {
 IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start,
                                      REFERENCE_TIME stop, BYTE** dst) {
     (void)slot;
+    type_attached_ = false;
     const bool pass = sched_.pass_through();
     IMediaSample* out = nullptr;
     HRESULT hr = Out(m_pOutput)->allocator()->GetBuffer(&out, &start, &stop, 0);
@@ -1019,12 +1167,15 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
                 hr = alloc->GetBuffer(&out, &start, &stop, 0);
                 if (FAILED(hr) || !out) return nullptr;
             }
-            if (SUCCEEDED(out->SetMediaType(&mt))) m_pOutput->SetMediaType(&mt);
-            else Log("renderer rejected the new media type");
-        } else {
-            Log("renderer rejected the new media type");
+            if (SUCCEEDED(out->SetMediaType(&mt))) {
+                m_pOutput->SetMediaType(&mt);
+                type_attached_ = true;  // stays pending until the renderer has taken the sample
+            }
         }
-        pending_type_.reset();
+        if (!type_attached_) {
+            Log("renderer rejected the new media type");
+            pending_type_.reset();
+        }
     }
     // The renderer may ask for a different stride by attaching a media type to the buffer.
     AM_MEDIA_TYPE* changed = nullptr;
@@ -1050,6 +1201,7 @@ void FilmFIFilter::SendOutput(IMediaSample* out) {
     t_receive_.Add(NowMs() - t1);
     out->Release();
     ++delivered_;
+    if (hr == S_OK && type_attached_) pending_type_.reset();
     if (hr != S_OK) {
         // S_FALSE: the renderer wants no more data until the next flush; errors stop the stream.
         delivery_hr_ = hr;
@@ -1084,10 +1236,10 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     SendOutput(out);
 }
 
-void FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair, double interp_t) {
+bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair, double interp_t) {
     BYTE* dst_ptr = nullptr;
     IMediaSample* out = NewOutput(slot, src.seq, slot.start, slot.stop, &dst_ptr);
-    if (!out) return;
+    if (!out) return false;
     const double t0 = NowMs();
     bool ok = false;
     // The output buffer must hold the core's frame: same height, rows at least as long, same bit
@@ -1096,8 +1248,7 @@ void FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int
     // (review 21 Dec 2026).
     const StreamFormat& cf = interp_.format();
     const int bpp = cf.nv12 ? 1 : 2;
-    const bool fits = out_fmt_.height == cf.height && out_fmt_.bytes_per_px == bpp && out_fmt_.width >= cf.width &&
-                      out_fmt_.stride >= cf.width * bpp;
+    const bool fits = OutputFits(cf.width, cf.height, bpp);
     if (fits && interp_t >= 0 && interp_.Render(pair, interp_t, dst_ptr, out_fmt_.stride)) {
         ++interpolated_;
         t_render_.Add(NowMs() - t0);
@@ -1109,13 +1260,14 @@ void FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int
     if (!ok) {
         // The picture is gone (core failed): no output frame, the renderer keeps the last one.
         out->Release();
-        return;
+        return false;
     }
     ApplySideData(src.side, out);
     out->SetSyncPoint(TRUE);
     out->SetDiscontinuity(slot.discontinuity ? TRUE : FALSE);
     out->SetPreroll(src.preroll ? TRUE : FALSE);
     SendOutput(out);
+    return true;
 }
 
 }  // namespace filmfi

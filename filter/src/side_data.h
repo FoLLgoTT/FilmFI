@@ -52,6 +52,7 @@ public:
 
     // A new buffer size (frame size change mid-stream) is accepted even while samples are still
     // held by the filter (queue, look-ahead): those are retired and freed when they come back.
+    // The current size is accepted at any time.
     STDMETHODIMP SetProperties(ALLOCATOR_PROPERTIES* request, ALLOCATOR_PROPERTIES* actual) override;
     STDMETHODIMP ReleaseBuffer(IMediaSample* sample) override;
 

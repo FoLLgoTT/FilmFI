@@ -44,6 +44,13 @@ fs::path ModuleDir() {
     return n ? fs::path(path).parent_path() : fs::path();
 }
 
+// fs::exists without exceptions: it throws e.g. if a network share has just failed, and no caller
+// on the output thread could catch that.
+bool Exists(const fs::path& p) {
+    std::error_code ec;
+    return fs::exists(p, ec);
+}
+
 fs::path EnvPath(const wchar_t* name) {
     wchar_t buf[MAX_PATH];
     const DWORD n = GetEnvironmentVariableW(name, buf, MAX_PATH);
@@ -53,13 +60,13 @@ fs::path EnvPath(const wchar_t* name) {
 // TensorRT DLLs: next to filmfi.ax (installation), else the SDK used for the build (development).
 fs::path TensorRtDir() {
     if (fs::path p = EnvPath(L"FILMFI_TENSORRT"); !p.empty()) return p;
-    if (fs::path p = ModuleDir(); fs::exists(p / "nvinfer_10.dll")) return p;
+    if (fs::path p = ModuleDir(); Exists(p / "nvinfer_10.dll")) return p;
     return fs::path(FILMFI_TENSORRT_DEV_DIR);
 }
 
 fs::path ModelDir() {
     if (fs::path p = EnvPath(L"FILMFI_MODELS"); !p.empty()) return p;
-    if (fs::path p = ModuleDir() / "models"; fs::exists(p)) return p;
+    if (fs::path p = ModuleDir() / "models"; Exists(p)) return p;
     return fs::path(FILMFI_MODELS_DEV_DIR);
 }
 
@@ -81,7 +88,7 @@ bool LoadTensorRt(std::string* err) {
         result = 1;
         for (const char* name : {"nvinfer_10.dll", "nvonnxparser_10.dll"}) {
             if (!LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
-                error = "cannot load " + (dir / name).string() + " (error " + std::to_string(GetLastError()) + ")";
+                error = "cannot load " + PathToUtf8(dir / name) + " (error " + std::to_string(GetLastError()) + ")";
                 result = 0;
                 break;
             }
@@ -92,13 +99,13 @@ bool LoadTensorRt(std::string* err) {
             if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
                 const std::string sm = "nvinfer_builder_resource_sm" + std::to_string(p.major) + std::to_string(p.minor) + "_10.dll";
                 for (const std::string& name : {sm, std::string("nvinfer_builder_resource_ptx_10.dll")})
-                    if (fs::exists(dir / name)) LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if (Exists(dir / name)) LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
             } else {
                 error = "no CUDA device";
                 result = 0;
             }
         }
-        Log("TensorRT from %s: %s", dir.string().c_str(), result ? "loaded" : error.c_str());
+        Log("TensorRT from %s: %s", PathToUtf8(dir).c_str(), result ? "loaded" : error.c_str());
     }
     if (!result && err) *err = error;
     return result == 1;
@@ -107,7 +114,9 @@ bool LoadTensorRt(std::string* err) {
 }  // namespace
 
 // Encoder and flow model files exist.
-static bool HaveModels(const std::string& enc, const std::string& flow) { return fs::exists(enc) && fs::exists(flow); }
+static bool HaveModels(const std::string& enc, const std::string& flow) {
+    return Exists(PathFromUtf8(enc)) && Exists(PathFromUtf8(flow));
+}
 
 CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size) {
     const double res = FrameNetworkRes(f.width, f.network_res);
@@ -124,9 +133,9 @@ CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size) {
     cfg.nv12 = f.nv12;
     cfg.matrix = f.matrix;
     const std::string prefix = "ifrnetl";   // IFRNet-L, export_onnx.py (models/onnx/ifrnetl_{enc,flow}_<size>.onnx)
-    cfg.enc_onnx = (models / (prefix + "_enc_" + *size + ".onnx")).string();
-    cfg.flow_onnx = (models / (prefix + "_flow_" + *size + ".onnx")).string();
-    cfg.engine_dir = EngineDir().string();
+    cfg.enc_onnx = PathToUtf8(models / (prefix + "_enc_" + *size + ".onnx"));
+    cfg.flow_onnx = PathToUtf8(models / (prefix + "_flow_" + *size + ".onnx"));
+    cfg.engine_dir = PathToUtf8(EngineDir());
     cfg.slots = kFrameSlots;
     cfg.pairs = kPairSlots;
     // Second network set for very fast motion; only below the set resolution, and only with models.
@@ -134,8 +143,8 @@ CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size) {
         const double fres = FrameNetworkRes(f.width, f.fast_res);
         if (fres < res) {
             const std::string fsize = sized(fres);
-            cfg.fast_enc_onnx = (models / (prefix + "_enc_" + fsize + ".onnx")).string();
-            cfg.fast_flow_onnx = (models / (prefix + "_flow_" + fsize + ".onnx")).string();
+            cfg.fast_enc_onnx = PathToUtf8(models / (prefix + "_enc_" + fsize + ".onnx"));
+            cfg.fast_flow_onnx = PathToUtf8(models / (prefix + "_flow_" + fsize + ".onnx"));
             if (HaveModels(cfg.fast_enc_onnx, cfg.fast_flow_onnx)) cfg.fast_res = fres;
         }
     }
@@ -278,9 +287,12 @@ void Interpolator::Shutdown() {
 
 void Interpolator::Fail(const char* what, const char* msg) {
     Log("interpolation off: %s: %s", what, msg);
-    if (std::strcmp(what, "push") == 0 || std::strcmp(what, "render") == 0) {
-        runtime_failed_ = true;
-        ++runtime_failures_;
+    load_failed_ = std::strcmp(what, "engine") == 0;
+    if ((load_failed_ && !cancel_) || std::strcmp(what, "push") == 0 || std::strcmp(what, "render") == 0) {
+        can_retry_ = true;
+        ++failures_;
+        failed_at_ = GetTickCount64();
+        good_pushes_ = 0;
     }
     {
         std::lock_guard<std::mutex> lock(err_mu_);
@@ -301,6 +313,11 @@ std::string Interpolator::PolicyNote() const {
     return buf;
 }
 
+bool Interpolator::LoadRetryDue() const {
+    return state_.load() == State::Failed && can_retry_ && load_failed_ && failures_ <= kMaxRetries &&
+           GetTickCount64() - failed_at_ >= kLoadRetryMs;
+}
+
 bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     log_pairs_ = s.log_pairs;
     camera_ = s.camera;
@@ -309,10 +326,14 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
         fail_after_ = GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_AFTER", buf, 32) ? _wtol(buf) : 0;
         pushes_ = 0;
     }
-    // After an error during playback the core is rebuilt at the next stream start or seek, at most
-    // kMaxRetries times per format (a broken CUDA context fails every time).
-    if (state_.load() == State::Failed && runtime_failed_ && f.SameCore(fmt_) && runtime_failures_ <= kMaxRetries) {
-        Log("interpolation: restarting the core after an error (%d of %d)", runtime_failures_, kMaxRetries);
+    // After an error the core is set up again at the next stream start or seek (after a failed
+    // load also during playback, see LoadRetryDue), at most kMaxRetries times per format (a broken
+    // CUDA context fails every time).
+    // A failed load waits kLoadRetryMs in any case: the causes (video memory) take time to pass, and
+    // one seek alone calls Configure twice.
+    if (state_.load() == State::Failed && can_retry_ && f.SameCore(fmt_) && failures_ <= kMaxRetries &&
+        (!load_failed_ || LoadRetryDue())) {
+        Log("interpolation: restarting the core after an error (%d of %d)", failures_, kMaxRetries);
         Shutdown();
         fmt_ = StreamFormat();  // forces the full set-up below
     }
@@ -330,9 +351,10 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
         return state_.load() != State::Failed;
     }
     Shutdown();
-    if (!f.SameCore(last_core_fmt_)) runtime_failures_ = 0;
+    if (!f.SameCore(last_core_fmt_)) failures_ = 0;
     last_core_fmt_ = f;
-    runtime_failed_ = false;
+    can_retry_ = false;
+    load_failed_ = false;
     {
         std::lock_guard<std::mutex> lock(err_mu_);
         last_error_.clear();
@@ -364,9 +386,9 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     Log("interpolation: %dx%d %s %s, mode %s%s, network %s %.3f = %dx%d (%s), models %s", f.width, f.height,
         f.nv12 ? "NV12" : "P010", MatrixName(f.matrix), ModeName(mode_), PolicyNote().c_str(),
         prefix.c_str(), res, nw, nh, size.c_str(),
-        models.string().c_str());
+        PathToUtf8(models).c_str());
     if (f.fast_res > 0 && cfg.fast_res > 0)
-        Log("interpolation: very fast motion at %.4g (%s)", cfg.fast_res, fs::path(cfg.fast_flow_onnx).stem().string().c_str());
+        Log("interpolation: very fast motion at %.4g (%s)", cfg.fast_res, PathToUtf8(PathFromUtf8(cfg.fast_flow_onnx).stem()).c_str());
     else if (f.fast_res > 0)
         Log("interpolation: very fast motion at the set resolution (no smaller model for this size)");
     if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) {
@@ -378,6 +400,11 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
         try {
             std::string err;
             if (!LoadTensorRt(&err)) throw CoreError(err);
+            // Tests: FILMFI_TEST_FAIL_LOAD=n makes the first n loads fail.
+            static int loads = 0;
+            wchar_t buf[32];
+            if (GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_LOAD", buf, 32) && ++loads <= _wtol(buf))
+                throw CoreError("test failure (FILMFI_TEST_FAIL_LOAD)");
             const auto t0 = GetTickCount64();
             auto core = std::make_unique<FilmCore>();
             core->Init(cfg, [](const std::string& m) { Log("%s", m.c_str()); });
@@ -472,6 +499,7 @@ int64_t Interpolator::Push(uint64_t seq, const uint8_t* frame, int width, int he
         }
         last_frame_ = slot;
         last_seq_ = seq;
+        if (failures_ && ++good_pushes_ >= kGoodPushes) failures_ = 0;  // recovered: all retries again
         return index;
     } catch (const LookaheadFull& e) {
         Log("interpolation: %s, history dropped", e.what());
@@ -497,7 +525,13 @@ bool Interpolator::Decided(int64_t pair, Decision* d) {
     *d = policy_.At(pair);
     if (log_pairs_ && !p->logged) {
         const_cast<PairInfo*>(p)->logged = true;
-        const CameraInfo cam = core_->Camera(p->slot);
+        CameraInfo cam;
+        try {
+            cam = core_->Camera(p->slot);
+        } catch (const std::exception& e) {
+            Fail("render", e.what());
+            return false;
+        }
         Log("pair %lld%s: raw %.4f warp %.4f ratio %.3f hist %.4f motion p50 %.5f p95 %.5f%s camera %.2f -> "
             "strength %.3f %s%s",
             static_cast<long long>(pair), p->level ? " (fast)" : "", p->st.raw_err, p->st.warp_err, p->st.warp_ratio, p->st.hist_corr,

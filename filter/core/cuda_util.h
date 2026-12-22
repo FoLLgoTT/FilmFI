@@ -4,10 +4,20 @@
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 
 namespace filmfi {
+
+// Paths are passed as UTF-8 strings: a conversion to the ANSI code page throws for characters it
+// does not have (e.g. a Cyrillic user name on a German Windows).
+inline std::filesystem::path PathFromUtf8(const std::string& s) {
+    return std::filesystem::u8path(s);
+}
+inline std::string PathToUtf8(const std::filesystem::path& p) {
+    return p.u8string();
+}
 
 struct CoreError : std::runtime_error {
     using std::runtime_error::runtime_error;

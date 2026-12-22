@@ -79,6 +79,9 @@ public:
     // between streams (start, seek), when no pairs are held. Returns false if this format cannot
     // be interpolated.
     bool Configure(const StreamFormat& f, const Settings& s);
+    // Loading the engines failed (e.g. too little free video memory at the start) some seconds
+    // ago and retries are left: Configure with the same format tries again.
+    bool LoadRetryDue() const;
     // Description of the strength for the log.
     std::string PolicyNote() const;
     // State for the property page.
@@ -156,8 +159,14 @@ private:
     int net_w_ = 0, net_h_ = 0;
     long fail_after_ = 0, pushes_ = 0;
     static constexpr int kMaxRetries = 2;
-    bool runtime_failed_ = false;   // failed during playback (push/render), not while loading
-    int runtime_failures_ = 0;      // for the current format
+    static constexpr uint64_t kLoadRetryMs = 10'000;
+    // Written before state_ becomes Failed (by the loader thread for a load), read after.
+    bool can_retry_ = false;        // failed while loading or during playback, not for good
+    bool load_failed_ = false;      // failed while loading
+    uint64_t failed_at_ = 0;        // GetTickCount64
+    int failures_ = 0;              // for the current format
+    static constexpr int kGoodPushes = 1000;  // frames without an error after which failures_ is reset
+    int good_pushes_ = 0;
     StreamFormat last_core_fmt_;
 
     // GPU slots: frames needed by pairs that are not yet output plus the newest frame, and the pairs.

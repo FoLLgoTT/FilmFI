@@ -194,6 +194,12 @@ TrtEngine::~TrtEngine() {
     delete runtime_;
 }
 
+static std::vector<char> ReadFile(const std::string& path) {
+    std::ifstream f(PathFromUtf8(path), std::ios::binary);
+    if (!f) throw CoreError("cannot read " + path);
+    return std::vector<char>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
 void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_path, const BuildOptions& opt,
                       const LogFn& log) {
     Logger& logger = Logger::Get();
@@ -202,7 +208,8 @@ void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_pa
     if (!builder) throw CoreError("TensorRT: createInferBuilder failed");
     TrtPtr<INetworkDefinition> net(builder->createNetworkV2(0));
     TrtPtr<nvonnxparser::IParser> parser(nvonnxparser::createParser(*net, logger));
-    if (!parser->parseFromFile(onnx_path.c_str(), static_cast<int>(ILogger::Severity::kWARNING))) {
+    const std::vector<char> model = ReadFile(onnx_path);  // parseFromFile takes no UTF-8 path
+    if (!parser->parse(model.data(), model.size())) {
         std::string msg = "TensorRT: cannot parse " + onnx_path;
         for (int i = 0; i < parser->getNbErrors(); ++i) msg += std::string("\n  ") + parser->getError(i)->desc();
         throw CoreError(msg);
@@ -221,8 +228,9 @@ void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_pa
     TrtPtr<IHostMemory> data(builder->buildSerializedNetwork(*net, *cfg));
     if (opt.cancel && opt.cancel->load()) throw CoreError("TensorRT: engine build cancelled");
     if (!data) throw CoreError("TensorRT: engine build failed for " + onnx_path);
-    std::filesystem::create_directories(std::filesystem::path(engine_path).parent_path());
-    RemoveStaleTemps(std::filesystem::path(engine_path).parent_path());
+    const std::filesystem::path engine_file = PathFromUtf8(engine_path);
+    std::filesystem::create_directories(engine_file.parent_path());
+    RemoveStaleTemps(engine_file.parent_path());
     // Own temp name per build: two builds of the same engine (the dialog's "build now" while a
     // player builds, two players) wrote the same .tmp before and could interleave (review 21 Dec 2026).
     const std::string tmp = engine_path + "." +
@@ -230,16 +238,21 @@ void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_pa
                                            static_cast<size_t>(std::chrono::steady_clock::now().time_since_epoch().count())) +
                             ".tmp";
     {
-        std::ofstream f(tmp, std::ios::binary);
+        std::ofstream f(PathFromUtf8(tmp), std::ios::binary);
         f.write(static_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
-        if (!f) throw CoreError("cannot write " + tmp);
+        f.close();  // the last block is written here: check only afterwards (disk full)
+        if (!f) {
+            std::error_code ec;
+            std::filesystem::remove(PathFromUtf8(tmp), ec);
+            throw CoreError("cannot write " + tmp);
+        }
     }
     std::error_code ec;
-    std::filesystem::rename(tmp, engine_path, ec);  // a half-written engine is never picked up
+    std::filesystem::rename(PathFromUtf8(tmp), engine_file, ec);  // a half-written engine is never picked up
     if (ec) {
         // The other build finished first and its engine is in use: keep that one.
-        std::filesystem::remove(tmp, ec);
-        if (!std::filesystem::exists(engine_path)) throw CoreError("cannot rename " + tmp + " to " + engine_path);
+        std::filesystem::remove(PathFromUtf8(tmp), ec);
+        if (!std::filesystem::exists(engine_file)) throw CoreError("cannot rename " + tmp + " to " + engine_path);
     }
     if (opt.progress) opt.progress(1.0);
 }
@@ -260,7 +273,8 @@ void TrtEngine::RemoveStaleTemps(const std::filesystem::path& dir) {
 void TrtEngine::LoadOrBuild(const std::string& onnx_path, const std::string& engine_path, const BuildOptions& opt,
                             const LogFn& log) {
     Logger::Get().Set(log);
-    if (!std::filesystem::exists(engine_path)) {
+    const std::filesystem::path engine_file = PathFromUtf8(engine_path);
+    if (!std::filesystem::exists(engine_file)) {
         if (log) log("building engine " + engine_path);
         Build(onnx_path, engine_path, opt, log);
     }
@@ -274,25 +288,21 @@ void TrtEngine::LoadOrBuild(const std::string& onnx_path, const std::string& eng
             // without the progress display (its share of the progress bar is 0, it would stand
             // still). Second review, 21 Dec 2026.
             size_t free_bytes = 0, total_bytes = 0;
-            const auto size = std::filesystem::file_size(engine_path);
+            const auto size = std::filesystem::file_size(engine_file);
             if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes < 2 * size + (size_t(512) << 20))
                 throw CoreError("TensorRT: cannot load " + engine_path + " (" + std::to_string(free_bytes >> 20) +
                                 " MB video memory free)");
             if (log) log("cannot load " + engine_path + ", keeping it as .bad and building it again");
             std::error_code ec;
-            std::filesystem::rename(engine_path, engine_path + ".bad", ec);
-            if (ec) std::filesystem::remove(engine_path, ec);
+            std::filesystem::rename(engine_file, PathFromUtf8(engine_path + ".bad"), ec);
+            if (ec) std::filesystem::remove(engine_file, ec);
             BuildOptions quiet = opt;
             quiet.progress = nullptr;
             Build(onnx_path, engine_path, quiet, log);
         }
-        std::vector<char> data;
-        {
-            std::ifstream f(engine_path, std::ios::binary);
-            data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        }
+        const std::vector<char> data = ReadFile(engine_path);
+        // An empty file (power loss after writing) is damaged like any other.
         if (!data.empty()) engine_ = runtime_->deserializeCudaEngine(data.data(), data.size());
-        if (!engine_ && data.empty()) throw CoreError("cannot read " + engine_path);
     }
     if (!engine_) throw CoreError("TensorRT: cannot load " + engine_path);
     ctx_ = engine_->createExecutionContext();

@@ -2,6 +2,8 @@
 
 #include <intrin.h>
 
+#include <algorithm>
+
 namespace filmfi {
 
 namespace {
@@ -16,6 +18,10 @@ constexpr int64_t kMaxGap = 10 * kUnitsPerSecond;
 // the next good frame fill seconds of output (second review, 21 Dec 2026).
 constexpr int64_t kMaxBackJump = kUnitsPerSecond;
 constexpr int kBackConfirm = 3;
+// Source times rounded to milliseconds are off by up to 0.5 ms, and so is the grid's anchor.
+// Without the tolerance an output due on frame n fell just before it, at phase 0.99 of the pair
+// before, and showed frame n - 1 + strength instead of n (fourth review, 22 Dec 2026).
+constexpr int64_t kSnap = 11'000;
 }  // namespace
 
 void Scheduler::Configure(Rational out_rate, bool pass_through) {
@@ -31,9 +37,12 @@ void Scheduler::Reset() {
 }
 
 void Scheduler::Reanchor(Rational out_rate, bool pass_through) {
+    // Next slot of the old grid (>= prev_t_ - Snap()): starting there keeps a full period to the last output.
+    // From pass-through there is no grid; the last frame itself is not output yet and starts it.
+    const int64_t next = have_prev_ && !pass_through_ ? Grid(k_) : prev_t_;
     Configure(out_rate, pass_through);
     if (!have_prev_) return;
-    t0_ = prev_t_;  // the slot at the last frame's own time is not output yet: phase 0 shows it
+    t0_ = next;
     k_ = 0;
 }
 
@@ -46,6 +55,8 @@ int64_t Scheduler::Grid(int64_t k) const {
     uint64_t rem = 0;
     return t0_ + static_cast<int64_t>(_udiv128(hi, lo, rate_.num, &rem));
 }
+
+int64_t Scheduler::Snap() const { return std::min<int64_t>(kSnap, period() / 4); }
 
 int64_t Scheduler::period() const { return kUnitsPerSecond * rate_.den / rate_.num; }
 
@@ -91,9 +102,9 @@ bool Scheduler::Push(int64_t t, std::vector<OutputSlot>& out) {
         prev_t_ = t;
         return true;
     }
-    for (int64_t tau = Grid(k_); tau < t; tau = Grid(++k_)) {
-        if (tau < prev_t_) continue;  // cannot happen on a regular stream; keeps phases in [0, 1)
-        const double phase = static_cast<double>(tau - prev_t_) / static_cast<double>(t - prev_t_);
+    const int64_t snap = Snap();
+    for (int64_t tau = Grid(k_); tau < t - snap; tau = Grid(++k_)) {
+        const double phase = tau <= prev_t_ + snap ? 0.0 : static_cast<double>(tau - prev_t_) / static_cast<double>(t - prev_t_);
         out.push_back({tau, Grid(k_ + 1), phase, first_out_});
         first_out_ = false;
     }
@@ -108,7 +119,6 @@ void Scheduler::Finish(int64_t end, std::vector<OutputSlot>& out) {
         out.push_back({prev_t_, end, 0.0, first_out_});
     } else {
         for (int64_t tau = Grid(k_); tau < end; tau = Grid(++k_)) {
-            if (tau < prev_t_) continue;
             out.push_back({tau, Grid(k_ + 1), 0.0, first_out_});
             first_out_ = false;
         }

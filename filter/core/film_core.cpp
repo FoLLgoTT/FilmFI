@@ -46,7 +46,7 @@ FilmCore::~FilmCore() {
 
 // FNV-1a 64 of the file, 8 hex digits: a re-exported model gets new engines instead of stale ones.
 static std::string FileStamp(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(PathFromUtf8(path), std::ios::binary);
     if (!in) throw CoreError("FilmCore: cannot read " + path);
     uint64_t h = 1469598103934665603ull;
     std::vector<char> buf(1 << 20);
@@ -65,11 +65,10 @@ static std::string FileStamp(const std::string& path) {
 std::string FilmCore::EnginePath(const std::string& onnx) const {
     int dev = 0;
     FILMFI_CUDA(cudaGetDevice(&dev));
-    const std::string stem = std::filesystem::path(onnx).stem().string();
-    return (std::filesystem::path(cfg_.engine_dir) /
+    const std::string stem = PathToUtf8(PathFromUtf8(onnx).stem());
+    return PathToUtf8(PathFromUtf8(cfg_.engine_dir) /
             (stem + "_" + FileStamp(onnx) + "_" + (cfg_.build.fp16 ? "fp16" : "fp32") + "_o" +
-             std::to_string(cfg_.build.optimization_level) + "_" + TrtEngine::Tag(dev) + ".engine"))
-        .string();
+             std::to_string(cfg_.build.optimization_level) + "_" + TrtEngine::Tag(dev) + ".engine"));
 }
 
 void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
@@ -103,7 +102,7 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
                    {&cfg.fast_enc_onnx, fs, false}, {&cfg.fast_flow_onnx, 3.0 * fs, false}};
     double total = 0;
     for (int i = 0; i < (fast ? 4 : 2); ++i) {
-        jobs[i].build = !std::filesystem::exists(EnginePath(*jobs[i].onnx));
+        jobs[i].build = !std::filesystem::exists(PathFromUtf8(EnginePath(*jobs[i].onnx)));
         if (jobs[i].build) total += jobs[i].weight;
     }
     BuildOptions builds[4];
@@ -188,6 +187,7 @@ void FilmCore::InitLevel(Level& lv, double res, const std::string& enc_onnx, con
 }
 
 void FilmCore::Upload(int slot, const void* y, size_t y_pitch, const void* uv, size_t uv_pitch) {
+    cudaGetLastError();  // an old error of this thread must not count against a core set up again
     Slot& s = slots_.at(slot);
     // The slot's old frame is gone: forget its network input.
     for (Level& lv : levels_)

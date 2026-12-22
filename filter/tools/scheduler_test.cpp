@@ -112,6 +112,61 @@ int main() {
         Rational r = Rational{148500000, 2475000}.reduced();
         EXPECT(r.num == 60 && r.den == 1, "reduced %u/%u", r.num, r.den);
     }
+    // Source times rounded to milliseconds: an output due on a source frame shows it exactly, none
+    // falls just before it (fourth review). Every start frame of a cycle, so that the grid's anchor
+    // is rounded as well.
+    {
+        const struct { Rational src, out; int every; } cases[] = {
+            {{24000, 1001}, {48000, 1001}, 2}, {{24000, 1001}, {60000, 1001}, 5}, {{24, 1}, {60, 1}, 5},
+            {{24000, 1001}, {120000, 1001}, 5}, {{30000, 1001}, {60000, 1001}, 2}};
+        for (const auto& c : cases) {
+            const auto ms = [&](int64_t n) { return (n * 1000 * c.src.den + c.src.num / 2) / c.src.num * 10'000; };
+            for (int first = 0; first < 60; ++first) {
+                Scheduler s;
+                s.Configure(c.out, false);
+                std::vector<OutputSlot> o;
+                for (int n = 0; n < 24 * 60; ++n) s.Push(ms(first + n), o);
+                size_t wrong = 0;
+                for (size_t i = 0; i < o.size(); ++i) {
+                    if ((i % c.every == 0) != (o[i].phase == 0.0) || o[i].phase > 0.97) ++wrong;
+                    if (i && o[i].start != o[i - 1].stop) ++wrong;
+                }
+                EXPECT(wrong == 0, "%u/%u -> %u/%u from frame %d: %zu of %zu slots", c.src.num, c.src.den, c.out.num, c.out.den, first, wrong, o.size());
+            }
+        }
+    }
+    // Rate changes during playback: outputs increase, at least the shorter period apart between
+    // two grids; from and to pass-through no source frame is lost or doubled (third review)
+    {
+        Scheduler s;
+        s.Configure({60000, 1001}, false);
+        std::vector<OutputSlot> o;
+        const int64_t src = 10'000'000LL / 24;
+        int64_t last = -1;
+        for (int n = 0; n < 400; ++n) {
+            o.clear();
+            s.Push(n * src, o);
+            for (auto& x : o) {
+                EXPECT(x.start > last, "rate change, frame %d: %lld after %lld", n, static_cast<long long>(x.start), static_cast<long long>(last));
+                if (last >= 0 && n != 102 && n != 301 && !s.pass_through())  // there the old spacing
+                    EXPECT(x.start - last >= s.period() - 1, "rate change, frame %d: only %lld apart", n, static_cast<long long>(x.start - last));
+                EXPECT(x.start - last <= src + 1 || last < 0, "rate change, frame %d: gap %lld", n, static_cast<long long>(x.start - last));
+                EXPECT(x.phase >= 0 && x.phase < 1, "phase %f", x.phase);
+                last = x.start;
+            }
+            if (s.pass_through()) EXPECT(o.size() == 1 && o[0].start == (n - 1) * src, "pass-through frame %d", n);
+            if (n == 101) {
+                const int64_t before = last, old = s.period();
+                s.Reanchor({50, 1}, false);
+                o.clear();
+                Scheduler t = s;
+                t.Push((n + 1) * src, o);
+                EXPECT(!o.empty() && std::llabs(o[0].start - before - old) <= 1, "old period kept at the change");
+            }
+            if (n == 200) s.Reanchor({24, 1}, true);
+            if (n == 300) s.Reanchor({60, 1}, false);
+        }
+    }
     // Rate helpers
     {
         Rational r = CapRate({120000, 1001}, 60);
