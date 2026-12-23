@@ -42,7 +42,7 @@ double ValidCustom(double v, double fallback) { return v >= kCustomMin && v <= k
 double ValidRes(double r, double fallback) {
     for (double v : kNetworkResolutions)
         if (std::fabs(r - v) < 1e-6) return v;
-    return r >= 0.1 && r <= 1.0 ? r : fallback;  // other values for tests (needs matching models)
+    return r >= 0.1 && r <= 1.0 ? r : fallback;  // other values for tests
 }
 
 std::wstring Format(double v) {

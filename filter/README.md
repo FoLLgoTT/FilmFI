@@ -8,7 +8,7 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | Setting | Registry value | Environment override | Meaning |
 |---|---|---|---|
 | Strength (slider: Off, 5% to 95%, Maximum) | `Mode`: `off` or `custom` with `CustomStrength` 0.05–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default 60%; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
-| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | network width = setting × 3840 pixels, at most the source width (0.25: 960 for UHD and FHD) |
+| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | network width = setting × 3840 pixels, at most the source width (0.25: 960 for UHD and FHD). Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
 | Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
 | Stable pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
 | Fewer smears | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | see "Motion-adaptive network resolution" |
@@ -69,17 +69,20 @@ repeats frames).
 | Models (ONNX) | `FILMFI_MODELS`, `models\` next to `filmfi.ax`, `models\onnx` of the source tree |
 | Engine cache | `FILMFI_ENGINES`, `%LOCALAPPDATA%\FilmFI\engines` |
 
-Models: `python/export_onnx.py` writes `ifrnetl_enc_<W>x<H>.onnx` (encoder; IFRNet's four feature
-levels packed into one tensor) and `ifrnetl_flow_<W>x<H>.onnx` (decoder at t = 0.5, returns flows
-and mask) per network size, padded to multiples of 16. Other source sizes: `--sizes WxH` with the
-source size × resolution rounded up to a multiple of 16.
+Models: `python/export_onnx.py` writes `ifrnetl_enc.onnx` (encoder; IFRNet's four feature levels
+packed into one tensor) and `ifrnetl_flow.onnx` (decoder at t = 0.5, returns flows and mask). Width
+and height are open in both. The filter sets them when it builds the engines (source size ×
+resolution, rounded up to a multiple of 16), so every video size works and the engines have fixed
+sizes (same speed and quality as with one model per size; measured 23 Dec 2026).
 
 Engines are built by TensorRT on the user's machine on the first use of a size (2–4 minutes; fp16,
 the grid-sample coordinate path pinned to fp32). Meanwhile the filter shows the source frames with
 a progress panel, and the property page shows a progress bar. "Build engines now" on the page (or
 `filmfi_graphtest prebuild <setting> [<fast 0|1>]`) builds the usual sizes (UHD and FHD, 16:9 and
-2.40:1) ahead. Engine file names carry the TensorRT version, the GPU and a stamp of the ONNX file,
-so a new driver, GPU or model gets new engines. An engine that cannot be loaded is renamed to
+2.40:1) ahead. Engine file names carry the network size, the TensorRT version, the GPU and a stamp of the ONNX file,
+so a new driver, GPU or model gets new engines. After a build, engines of
+earlier models are deleted from the cache (about 40 MB per size each). To compare two model folders
+(`FILMFI_MODELS`), give each its own `FILMFI_ENGINES`, otherwise they delete each other's engines. An engine that cannot be loaded is renamed to
 `.bad` and built again once (not if the load failed for lack of video memory).
 
 ## Tests

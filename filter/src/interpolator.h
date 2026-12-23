@@ -60,7 +60,7 @@ public:
     Interpolator& operator=(const Interpolator&) = delete;
 
     // Core configuration (models, engine folder, sizes) for a stream format; size: padded network size "WxH".
-    static CoreConfig MakeConfig(const StreamFormat& f, std::string* size);
+    static CoreConfig MakeConfig(const StreamFormat& f, std::string* size, std::string* fast_size = nullptr);
 
     // Building the engines ahead of playback (property page): in a background thread, for the
     // network setting in the usual frame sizes (UHD and FHD, 16:9 and 2.40:1) plus the given one

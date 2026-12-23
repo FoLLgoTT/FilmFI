@@ -214,6 +214,20 @@ void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_pa
         for (int i = 0; i < parser->getNbErrors(); ++i) msg += std::string("\n  ") + parser->getError(i)->desc();
         throw CoreError(msg);
     }
+    // The models leave width and height open (export_onnx.py). They are set here, so the engine has
+    // a fixed size: no dynamic shapes at run time.
+    for (int i = 0; i < net->getNbInputs(); ++i) {
+        ITensor* in = net->getInput(i);
+        const std::string name = in->getName();
+        if (name == "t") continue;
+        const int k = name == "img" ? 1 : 16;  // picture, or features at 1/16 of its size
+        Dims d = in->getDimensions();
+        if (d.nbDims != 4 || d.d[2] != -1 || d.d[3] != -1 || opt.net_w < 16 || opt.net_h < 16 || opt.net_w % 16 || opt.net_h % 16)
+            throw CoreError("TensorRT: unexpected model or network size: " + onnx_path);
+        d.d[2] = opt.net_h / k;
+        d.d[3] = opt.net_w / k;
+        in->setDimensions(d);
+    }
     TrtPtr<IBuilderConfig> cfg(builder->createBuilderConfig());
     cfg->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, opt.workspace_bytes);
     if (opt.fp16) {

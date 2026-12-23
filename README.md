@@ -120,19 +120,19 @@ The result is `Release\filmfi.ax` and the test programs.
 
 ## Network models
 
-The filter loads IFRNet-L as ONNX files, one pair per network size. Make them once with Python:
+The filter loads IFRNet-L from two ONNX files that serve every video size. Make them once with Python:
 
 1. Create a Python environment with PyTorch (CUDA build), `onnx` and `numpy`.
 2. Download the IFRNet-L Vimeo90K checkpoint `IFRNet_L_Vimeo90K.pth` (link in the README of
    [IFRNet](https://github.com/ltkong218/IFRNet)) to `models/ifrnet/`.
-3. Run `python python/export_onnx.py`. It writes `models/onnx/ifrnetl_{enc,flow}_<size>.onnx` for all
-   sizes the filter uses (about 900 MB).
+3. Run `python python/export_onnx.py`. It writes `models/onnx/ifrnetl_enc.onnx` and
+   `ifrnetl_flow.onnx` (79 MB together).
 
 ## Installation
 
 1. Put into one folder:
    - `filmfi.ax`;
-   - a `models` folder with the ONNX files;
+   - a `models` folder with the two ONNX files;
    - from TensorRT's `bin` folder: `nvinfer_10.dll`, `nvonnxparser_10.dll` and the
      `nvinfer_builder_resource_*_10.dll` files.
 2. Add the filter to the player. MPC-HC: Options → External Filters → Add Filter → Browse →

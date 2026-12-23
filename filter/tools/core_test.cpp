@@ -169,6 +169,21 @@ int main(int argc, char** argv) {
         }
     }
 
+    {
+        // Network sizes (padded) at the default setting 0.25.
+        const struct { int w, h, nw, nh; } sizes[] = {
+            {3840, 2160, 960, 544}, {3840, 1600, 960, 400}, {4096, 2160, 1024, 544}, {1920, 1080, 960, 544},
+            {1920, 1088, 960, 544}, {1920, 804, 960, 416}, {1280, 720, 960, 544}, {1440, 1080, 832, 624},
+            {720, 576, 720, 576}, {1080, 1920, 544, 960}, {2160, 3840, 544, 960}, {7680, 4320, 960, 544}, {320, 240, 320, 240}};
+        for (const auto& s : sizes) {
+            const double r = FrameNetworkRes(s.w, s.h, 0.25);
+            const int nw = PaddedNetworkSize(s.w, r), nh = PaddedNetworkSize(s.h, r);
+            if (nw != s.nw || nh != s.nh) {
+                std::printf("FAIL network size for %dx%d: %dx%d instead of %dx%d\n", s.w, s.h, nw, nh, s.nw, s.nh);
+                return 1;
+            }
+        }
+    }
     try {
         const std::string meta = ReadText(ref / "meta.json");
         const int W = std::stoi(JsonValue(meta, "width")), H = std::stoi(JsonValue(meta, "height"));
@@ -180,8 +195,6 @@ int main(int argc, char** argv) {
             res = 1.0 / std::stoi(JsonValue(meta, "k"));
         }
         const std::string matrix = JsonValue(meta, "matrix");
-        // Same names as export_onnx.py: ifrnet_{enc,flow}_<padded network size>.onnx
-        const std::string tag = "_" + JsonValue(meta, "pw") + "x" + JsonValue(meta, "ph") + ".onnx";
 
         CoreConfig cfg;
         cfg.width = W;
@@ -191,9 +204,8 @@ int main(int argc, char** argv) {
         cfg.matrix = matrix == "bt709" ? Matrix::BT709 : Matrix::BT2020;
         if (JsonValue(meta, "version") != "ifrnet-l")
             throw CoreError("reference data for IFRNet-L expected (export_core_ref.py)");
-        const std::string prefix = "ifrnetl";
-        cfg.enc_onnx = PathToUtf8(onnx_dir / (prefix + "_enc" + tag));
-        cfg.flow_onnx = PathToUtf8(onnx_dir / (prefix + "_flow" + tag));
+        cfg.enc_onnx = PathToUtf8(onnx_dir / "ifrnetl_enc.onnx");
+        cfg.flow_onnx = PathToUtf8(onnx_dir / "ifrnetl_flow.onnx");
         cfg.engine_dir = PathToUtf8(engines);
         cfg.build.fp16 = !fp32;
 

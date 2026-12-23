@@ -35,10 +35,9 @@ struct CoreConfig {
     double res = 0.5;             // network resolution relative to the frame (0.5 = half size)
     bool nv12 = false;            // 8-bit NV12 instead of P010
     Matrix matrix = Matrix::BT2020;
-    std::string enc_onnx;         // IFRNet encoder (ONNX, fixed size)
-    std::string flow_onnx;        // IFRNet decoder returning flows + mask (ONNX, fixed size)
+    std::string enc_onnx;         // IFRNet encoder (ONNX, any size)
+    std::string flow_onnx;        // IFRNet decoder returning flows + mask (ONNX, any size)
     double fast_res = 0;          // second network resolution (level 1), smaller than res; 0: none
-    std::string fast_enc_onnx, fast_flow_onnx;
     std::string engine_dir;       // cache for the engines built on this machine
     BuildOptions build;
     int slots = 3;                // source frames held on the GPU
@@ -58,9 +57,9 @@ struct CameraInfo {
 int NetworkSize(int frame_size, double res);
 // The setting is the network width relative to UHD width (3840), for every frame size: the network
 // is setting x 3840 pixels wide, at most the frame width (factor 1). FHD at 0.25 gets 960 (factor
-// 0.5, as before 20 Dec 2026, when FHD always used 0.5), at 0.1875 720 (0.375); UHD and wider use
-// the setting as it is.
-double FrameNetworkRes(int frame_width, double setting);
+// 0.5, as before 20 Dec 2026, when FHD always used 0.5), at 0.1875 720 (0.375); UHD uses the
+// setting as it is. Pictures taller than 16:9 get the network area of 16:9 (same GPU time).
+double FrameNetworkRes(int frame_width, int frame_height, double setting);
 int PaddedNetworkSize(int frame_size, double res, int multiple = 16);
 
 // Statistics of a pair (filmvfi/realtime.py, PairStats), at network resolution.
@@ -151,12 +150,14 @@ private:
         int next_net = 0;
     };
     const NetSlot& Net(int slot, int level) const;
-    void InitLevel(Level& lv, double res, const std::string& enc_onnx, const std::string& flow_onnx,
+    void InitLevel(Level& lv, double res,
                    const BuildOptions& enc_build, const BuildOptions& flow_build, const LogFn& log);
     void PairDone(int a, int b, int pair);
     void FinishRender();
 
-    std::string EnginePath(const std::string& onnx) const;
+    // Engine file of a model at network resolution res.
+    std::string EnginePath(const std::string& onnx, double res) const;
+    void RemoveOldEngines(const LogFn& log) const;
 
     CoreConfig cfg_;
     Level levels_[2];
