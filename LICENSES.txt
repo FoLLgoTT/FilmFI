@@ -10,13 +10,22 @@ DirectShow BaseClasses (third_party/baseclasses)
 IFRNet (python/filmvfi/ifrnet_arch; the motion network, exported to ONNX by python/export_onnx.py)
   Source: github.com/ltkong218/IFRNet (model code; Vimeo90K checkpoints from the link in its README)
   Licence: MIT, Copyright (c) 2022 Lingtong Kong (python/filmvfi/ifrnet_arch/LICENSE)
-  The checkpoint and the ONNX files made from it are not part of this repository.
+  The author has confirmed that the checkpoints are under the same licence (github.com/ltkong218/IFRNet/issues/47).
+  The checkpoint and the ONNX files made from it are not part of this repository; the release ZIP
+  contains the ONNX files.
 
 Side data interface (filter/src/media_side_data.h)
   Written for FilmFI. It declares the binary interface ID, the two methods and the type GUIDs
   with which decoders (LAV Video) and renderers (madVR and others) exchange HDR and Dolby Vision
   metadata on media samples; no code of those projects is included.
 
+NVIDIA TensorRT for RTX (tensorrt_rtx_1_8.dll, tensorrt_onnxparser_rtx_1_8.dll; loaded at run time)
+  Not part of this repository. The release ZIP contains the two DLLs, unchanged, for use by FilmFI
+  only. They are not under the MIT license but under NVIDIA's software license agreement:
+  https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/reference/sla.html
+
+NVIDIA CUDA Toolkit (runtime library, linked statically into filmfi.ax)
+  NVIDIA's CUDA Toolkit end user license agreement: https://docs.nvidia.com/cuda/eula/
+
 Not included, installed by the user:
-  NVIDIA CUDA Toolkit and TensorRT for RTX (NVIDIA licence terms; filmfi.ax loads the TensorRT DLLs at run time)
   LAV Filters, madVR, MPC-HC (players and filters the graph test drives)

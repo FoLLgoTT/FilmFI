@@ -1,5 +1,9 @@
 ﻿cmake_minimum_required(VERSION 3.24)
-project(FilmFI LANGUAGES CXX CUDA)
+project(FilmFI VERSION 0.9 LANGUAGES CXX CUDA)  # the version of filmfi.ax and of the release (tools/release.ps1)
+
+# For the release ZIP: no paths of this computer in filmfi.ax, neither the development fallbacks
+# (SDK and source tree) nor source file and PDB paths.
+option(FILMFI_RELEASE "Build for distribution" OFF)
 
 # x64 only: CUDA and TensorRT exist for x64 only. 32-bit players could later be served by a
 # 64-bit helper process.
@@ -14,6 +18,13 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # no VC
 # Release builds keep debug information (PDB next to the binaries) for crash reports.
 add_compile_options($<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:/Zi>)
 add_link_options($<$<CONFIG:Release>:/DEBUG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+
+if(FILMFI_RELEASE)
+    get_filename_component(TRIM_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/.. ABSOLUTE)
+    file(TO_NATIVE_PATH "${TRIM_ROOT}/" TRIM_ROOT_NATIVE)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/d1trimfile:${TRIM_ROOT_NATIVE}>")
+    add_link_options(/PDBALTPATH:%_PDB%)
+endif()
 
 set(THIRD_PARTY ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 
@@ -56,6 +67,13 @@ function(filmfi_delay_load_tensorrt target)
     target_link_libraries(${target} PRIVATE delayimp)
 endfunction()
 
+# Version for the file properties, the property page and the log. Two or three numbers ("0.9", "0.9.1").
+set(FILMFI_VERSION_PATCH 0)
+if(PROJECT_VERSION_PATCH)
+    set(FILMFI_VERSION_PATCH ${PROJECT_VERSION_PATCH})
+endif()
+configure_file(src/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/version.h)
+
 # Filter code shared by filmfi.ax and the test programs.
 add_library(filmfi_filter STATIC
     src/filmfi_filter.cpp src/filmfi_filter.h
@@ -67,12 +85,14 @@ add_library(filmfi_filter STATIC
     src/interpolator.cpp src/interpolator.h
     src/policy.cpp src/policy.h
     src/settings.cpp src/settings.h)
-target_include_directories(filmfi_filter PUBLIC src)
+target_include_directories(filmfi_filter PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(filmfi_filter PUBLIC baseclasses user32 gdi32 advapi32 filmfi_core)
 # Development fallbacks when filmfi.ax has no TensorRT DLLs / models next to it.
-target_compile_definitions(filmfi_filter PRIVATE
-    FILMFI_TENSORRT_DEV_DIR="${TENSORRT_ROOT}/bin"
-    FILMFI_MODELS_DEV_DIR="${FILMFI_SOURCE_ROOT}/models/onnx")
+if(NOT FILMFI_RELEASE)
+    target_compile_definitions(filmfi_filter PRIVATE
+        FILMFI_TENSORRT_DEV_DIR="${TENSORRT_ROOT}/bin"
+        FILMFI_MODELS_DEV_DIR="${FILMFI_SOURCE_ROOT}/models/onnx")
+endif()
 # BaseClasses headers need the permissive mode; NOMINMAX keeps std::min/std::max usable.
 target_compile_options(filmfi_filter PUBLIC /permissive)
 target_compile_options(filmfi_filter PRIVATE /W4)

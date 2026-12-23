@@ -60,14 +60,18 @@ fs::path EnvPath(const wchar_t* name) {
 fs::path TensorRtDir() {
     if (fs::path p = EnvPath(L"FILMFI_TENSORRT"); !p.empty()) return p;
     if (fs::path p = ModuleDir(); Exists(p / "tensorrt_rtx_1_8.dll")) return p;
+#ifdef FILMFI_TENSORRT_DEV_DIR  // not in release builds
     if (fs::path p = FILMFI_TENSORRT_DEV_DIR; Exists(p / "tensorrt_rtx_1_8.dll")) return p;
+#endif
     return ModuleDir();
 }
 
 fs::path ModelDir() {
     if (fs::path p = EnvPath(L"FILMFI_MODELS"); !p.empty()) return p;
     if (fs::path p = ModuleDir() / "models"; Exists(p)) return p;
+#ifdef FILMFI_MODELS_DEV_DIR
     if (fs::path p = FILMFI_MODELS_DEV_DIR; Exists(p)) return p;
+#endif
     return ModuleDir() / "models";
 }
 

@@ -66,8 +66,8 @@ repeats frames).
 
 | What | Search order |
 |---|---|
-| TensorRT DLLs | `FILMFI_TENSORRT`, next to `filmfi.ax`, `<TENSORRT_ROOT>\bin` of the build |
-| Models (ONNX) | `FILMFI_MODELS`, `models\` next to `filmfi.ax`, `models\onnx` of the source tree |
+| TensorRT DLLs | `FILMFI_TENSORRT`, next to `filmfi.ax`, `<TENSORRT_ROOT>\bin` of the build (not in release builds) |
+| Models (ONNX) | `FILMFI_MODELS`, `models\` next to `filmfi.ax`, `models\onnx` of the source tree (not in release builds) |
 | Engine cache | `FILMFI_ENGINES`, `%LOCALAPPDATA%\FilmFI\engines` |
 
 Models: `python/export_onnx.py` writes `ifrnetl_enc.onnx` (encoder; IFRNet's four feature levels
@@ -267,3 +267,21 @@ it.
 - A timestamp jump back by more than 1 s re-anchors the output grid once three frames confirm it;
   a gap longer than 10 s re-anchors at once.
 - The filter registers with `MERIT_DO_NOT_USE`, so it is never inserted automatically.
+
+## Release
+
+`tools/release.ps1` makes the release ZIP on the development computer. A hosted build is not possible:
+the TensorRT for RTX SDK needs an NVIDIA login, and the tests need an RTX GPU. The script
+
+1. builds with `FILMFI_RELEASE=ON` in a build folder of its own (no local paths in `filmfi.ax`);
+2. runs the scheduler, policy and core tests;
+3. checks the models against `tools/models.sha256` (update it after a new export that is to be released);
+4. packs the ZIP, unpacks it into a new folder and runs the graph test with that copy and an empty
+   engine folder; only then the ZIP appears in `out\` (with `-SkipTests` as `-untested`);
+5. with `-Draft`, creates a draft release on GitHub with the tag `v<version>`. It needs a clean, pushed
+   `main`. Nobody else sees the draft until you publish it on GitHub.
+   ZIP and PDB are kept in `published\v<version>` of the build folder, for crash reports.
+
+The version is set in `project(FilmFI VERSION ...)` in `CMakeLists.txt`. Test data is not in the
+repository (it is made from films): `-TestData` names a folder with the reference sets of
+`export_core_ref.py` in `ref\`, `policy_ref.txt` and the clips `uhd.mkv` and `fhd.mkv`.

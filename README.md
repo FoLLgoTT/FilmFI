@@ -41,8 +41,8 @@ interpolation whose strength could be set freely. FilmFI closes that gap:
 
 ## Status
 
-A working filter, developed and tested with MPC-HC and LAV Filters on an RTX 3060 Ti. There are no
-binary releases yet: you build the filter and export the network models yourself (see below).
+A working filter, developed and tested with MPC-HC and LAV Filters on an RTX 3060 Ti. Releases are ZIP
+files with everything the filter needs; you can also build it and export the network models yourself.
 
 ## Requirements
 
@@ -135,7 +135,8 @@ The filter loads IFRNet-L from two ONNX files that serve every video size. Make 
 
 ## Installation
 
-1. Put into one folder:
+1. Unpack the release ZIP into a folder of its own, for example `C:\Program Files\FilmFI`. If you
+   built the filter yourself, put into one folder:
    - `filmfi.ax`;
    - a `models` folder with the two ONNX files;
    - from the `bin` folder of TensorRT for RTX: `tensorrt_rtx_1_8.dll` and
@@ -163,10 +164,11 @@ property page keeps it.
 | `python/export_onnx.py` | ONNX export of IFRNet-L |
 | `python/export_core_ref.py`, `python/export_policy_ref.py` | reference data for `filmfi_core_test` and `filmfi_policy_test` (written to `build/`) |
 | `python/interpolate_rt.py` | renders a clip with the Python reference, for comparisons |
+| `tools/release.ps1` | builds, tests and packs the release ZIP |
 | [`filter/README.md`](filter/README.md) | technical notes: settings in detail, output rate, runtime files, tests and design |
 
 ## Licence
 
 MIT, see [LICENSE](LICENSE). Third-party components (DirectShow BaseClasses, IFRNet) are listed in
-[LICENSES.txt](LICENSES.txt). CUDA and TensorRT are not included; they are subject to NVIDIA's
-licence terms.
+[LICENSES.txt](LICENSES.txt). CUDA and TensorRT for RTX are not part of this repository; they are
+subject to NVIDIA's licence terms, also the two TensorRT DLLs in the release ZIP.
