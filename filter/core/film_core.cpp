@@ -7,16 +7,23 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <vector>
 
 namespace filmfi {
 
 int NetworkSize(int frame_size, double res) { return static_cast<int>(std::lround(frame_size * res)); }
 
-double FrameNetworkRes(int frame_width, double setting) {
-    constexpr int kUhdWidth = 3840;
-    if (frame_width <= 0 || frame_width >= kUhdWidth) return setting;
-    return (std::min)(1.0, setting * kUhdWidth / frame_width);
+double FrameNetworkRes(int frame_width, int frame_height, double setting) {
+    constexpr double kUhdWidth = 3840, kUhdHeight = 2160;
+    if (frame_width <= 0 || frame_height <= 0) return setting;
+    // UHD and DCI 4K take the setting as it is (whole box averages).
+    double res = frame_width >= kUhdWidth && frame_width <= 4096 ? setting : (std::min)(1.0, setting * kUhdWidth / frame_width);
+    // Taller pictures than 16:9 (4:3, portrait): the same network area as 16:9, hence the same GPU
+    // time. 10 % more is accepted, so that padded heights (1088) and DCI 4K keep their factor.
+    const double area = frame_width * res * frame_height * res, limit = setting * kUhdWidth * setting * kUhdHeight;
+    if (area > 1.1 * limit) res *= std::sqrt(limit / area);
+    return res;
 }
 
 int PaddedNetworkSize(int frame_size, double res, int multiple) {
@@ -62,13 +69,36 @@ static std::string FileStamp(const std::string& path) {
     return std::string(hex, 8);
 }
 
-std::string FilmCore::EnginePath(const std::string& onnx) const {
+std::string FilmCore::EnginePath(const std::string& onnx, double res) const {
     int dev = 0;
     FILMFI_CUDA(cudaGetDevice(&dev));
     const std::string stem = PathToUtf8(PathFromUtf8(onnx).stem());
     return PathToUtf8(PathFromUtf8(cfg_.engine_dir) /
-            (stem + "_" + FileStamp(onnx) + "_" + (cfg_.build.fp16 ? "fp16" : "fp32") + "_o" +
+            (stem + "_" + std::to_string(PaddedNetworkSize(cfg_.width, res)) + "x" +
+             std::to_string(PaddedNetworkSize(cfg_.height, res)) + "_" + FileStamp(onnx) + "_" + (cfg_.build.fp16 ? "fp16" : "fp32") + "_o" +
              std::to_string(cfg_.build.optimization_level) + "_" + TrtEngine::Tag(dev) + ".engine"));
+}
+
+// Engines of other models (the stamp in the name differs) are removed after a build, so that the
+// cache does not keep growing with new models. Two model folders in use need two engine folders.
+void FilmCore::RemoveOldEngines(const LogFn& log) const {
+    int removed = 0;
+    std::error_code ec;
+    for (const std::string* onnx : {&cfg_.enc_onnx, &cfg_.flow_onnx}) {
+        const std::regex name(PathToUtf8(PathFromUtf8(*onnx).stem()) + "_[0-9]+x[0-9]+_([0-9a-f]{8})_.*\\.engine(\\.bad)?");
+        const std::string stamp = FileStamp(*onnx);
+        std::vector<std::filesystem::path> old;
+        for (std::filesystem::directory_iterator it(PathFromUtf8(cfg_.engine_dir), ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string file = PathToUtf8(it->path().filename());
+            std::smatch m;
+            if (std::regex_match(file, m, name) && m[1].str() != stamp) old.push_back(it->path());
+        }
+        for (const auto& p : old) {
+            std::error_code e;
+            if (std::filesystem::remove(p, e)) ++removed;
+        }
+    }
+    if (removed && log) log(std::to_string(removed) + " engines of earlier models removed");
 }
 
 void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
@@ -96,27 +126,36 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
     // Build progress over the engines to build: the encoder takes about a third of the time of the
     // flow network; the second set scales with its network area.
     const bool fast = cfg.fast_res > 0 && cfg.fast_res < cfg.res;
-    struct Job { const std::string* onnx; double weight; bool build; };
+    struct Job { const std::string* onnx; double res; double weight; bool build; };
     const double fs = fast ? (cfg.fast_res / cfg.res) * (cfg.fast_res / cfg.res) : 0.0;
-    Job jobs[4] = {{&cfg.enc_onnx, 1.0, false}, {&cfg.flow_onnx, 3.0, false},
-                   {&cfg.fast_enc_onnx, fs, false}, {&cfg.fast_flow_onnx, 3.0 * fs, false}};
+    Job jobs[4] = {{&cfg.enc_onnx, cfg.res, 1.0, false}, {&cfg.flow_onnx, cfg.res, 3.0, false},
+                   {&cfg.enc_onnx, cfg.fast_res, fs, false}, {&cfg.flow_onnx, cfg.fast_res, 3.0 * fs, false}};
     double total = 0;
     for (int i = 0; i < (fast ? 4 : 2); ++i) {
-        jobs[i].build = !std::filesystem::exists(PathFromUtf8(EnginePath(*jobs[i].onnx)));
+        jobs[i].build = !std::filesystem::exists(PathFromUtf8(EnginePath(*jobs[i].onnx, jobs[i].res)));
         if (jobs[i].build) total += jobs[i].weight;
     }
     BuildOptions builds[4];
     double done = 0;
     for (int i = 0; i < 4; ++i) {
         builds[i] = cfg.build;
+        builds[i].net_w = PaddedNetworkSize(cfg.width, jobs[i].res);
+        builds[i].net_h = PaddedNetworkSize(cfg.height, jobs[i].res);
         const double lo = total > 0 ? done / total : 0.0;
         const double hi = total > 0 && jobs[i].build ? (done + jobs[i].weight) / total : lo;
         if (jobs[i].build) done += jobs[i].weight;
         if (cfg.build.progress)
             builds[i].progress = [p = cfg.build.progress, lo, hi](double f) { p(lo + (hi - lo) * f); };
     }
-    InitLevel(levels_[0], cfg.res, cfg.enc_onnx, cfg.flow_onnx, builds[0], builds[1], log);
-    if (fast) InitLevel(levels_[1], cfg.fast_res, cfg.fast_enc_onnx, cfg.fast_flow_onnx, builds[2], builds[3], log);
+    InitLevel(levels_[0], cfg.res, builds[0], builds[1], log);
+    if (fast) InitLevel(levels_[1], cfg.fast_res, builds[2], builds[3], log);
+    if (total > 0) {
+        try {
+            RemoveOldEngines(log);
+        } catch (const std::exception& e) {  // the engines are loaded: a failed clean-up must not stop them
+            if (log) log(std::string("old engines not removed: ") + e.what());
+        }
+    }
     const NetGeometry& geo = levels_[0].geo;
     const size_t plane = static_cast<size_t>(geo.pw) * geo.ph;   // level 0 is the larger one
 
@@ -151,10 +190,9 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
         if (lv.active) lv.flow.SetTensor("t", t_half_.get());
 }
 
-void FilmCore::InitLevel(Level& lv, double res, const std::string& enc_onnx, const std::string& flow_onnx,
-                         const BuildOptions& enc_build, const BuildOptions& flow_build, const LogFn& log) {
-    lv.enc.LoadOrBuild(enc_onnx, EnginePath(enc_onnx), enc_build, log);
-    lv.flow.LoadOrBuild(flow_onnx, EnginePath(flow_onnx), flow_build, log);
+void FilmCore::InitLevel(Level& lv, double res, const BuildOptions& enc_build, const BuildOptions& flow_build, const LogFn& log) {
+    lv.enc.LoadOrBuild(cfg_.enc_onnx, EnginePath(cfg_.enc_onnx, res), enc_build, log);
+    lv.flow.LoadOrBuild(cfg_.flow_onnx, EnginePath(cfg_.flow_onnx, res), flow_build, log);
     NetGeometry& g = lv.geo;
     g.width = cfg_.width;
     g.height = cfg_.height;

@@ -25,6 +25,7 @@ using LogFn = std::function<void(const std::string&)>;
 struct BuildOptions {
     bool fp16 = true;  // fp16 network, grid_sample coordinates pinned to fp32
     int optimization_level = 3;
+    int net_w = 0, net_h = 0;  // network size (multiples of 16); the ONNX files leave it open
     size_t workspace_bytes = size_t(1) << 30;
     const std::atomic<bool>* cancel = nullptr;  // set to true to abort a running build
     // Called during a build with its progress, 0..1, never decreasing (from TensorRT's phases).
@@ -38,7 +39,7 @@ public:
     TrtEngine(const TrtEngine&) = delete;
     TrtEngine& operator=(const TrtEngine&) = delete;
 
-    // Builds a serialized engine from an ONNX file; throws CoreError on failure.
+    // Builds a serialized engine from an ONNX file for the size in opt; throws CoreError on failure.
     static void RemoveStaleTemps(const std::filesystem::path& dir);
     static void Build(const std::string& onnx_path, const std::string& engine_path, const BuildOptions& opt,
                       const LogFn& log);

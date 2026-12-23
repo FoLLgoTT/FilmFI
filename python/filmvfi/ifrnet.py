@@ -71,35 +71,39 @@ def decode(n, fa, fb, embt):
     return torch.cat([fl0, fl1, torch.sigmoid(o[:, 4:5])], 1)
 
 
-# ONNX wrappers for the filter (export_onnx.py):
-#   enc:  img (1,3,ph,pw) in [0,1] -> out: the four encoder levels, flattened and concatenated, fp16
-#   flow: img0, img1 (unused, not in the graph), t (1,1,1,1), f0, f1 (fp16) -> out (1,5,ph,pw)
+# ONNX wrappers for the filter (export_onnx.py), for any size that is a multiple of 16:
+#   enc:  img (1,3,ph,pw) in [0,1] -> out (1,K,ph/16,pw/16): the four encoder levels one after the
+#         other, fp16. Not a picture with K channels, only a shape the decoder can read the size from.
+#   flow: t (1,1,1,1), f0, f1 (out of enc) -> out (1,5,ph,pw)
 # The features pass between the two engines as fp16: TensorRT computes them in fp16 anyway, and
 # fp32 I/O cost a conversion of every feature set per pair (flow network 7.8 -> 6.9 ms at 960x400).
+LEVELS = ((64, 8), (96, 4), (144, 2), (192, 1))  # channels and size (in 1/16 of the picture) of the encoder levels
+
+
 class EncOnnx(torch.nn.Module):
     def __init__(self, net):
         super().__init__()
         self.net = net
 
     def forward(self, img):
-        return torch.cat([f.reshape(-1) for f in self.net.encoder(img - 0.5)]).half()
+        fs = self.net.encoder(img - 0.5)
+        h, w = fs[3].shape[2], fs[3].shape[3]
+        return torch.cat([f.reshape(1, c * s * s, h, w) for f, (c, s) in zip(fs, LEVELS)], 1).half()
 
 
 class FlowOnnx(torch.nn.Module):
-    def __init__(self, net, pw: int, ph: int):
+    def __init__(self, net):
         super().__init__()
         self.net = net
-        x = torch.zeros(1, 3, ph, pw, device=next(net.parameters()).device)
-        with torch.no_grad():
-            self.shapes = [tuple(f.shape) for f in net.encoder(x)]
 
     def unpack(self, f):
+        h, w = f.shape[2], f.shape[3]
         out, at = [], 0
-        for s in self.shapes:
-            n = s[0] * s[1] * s[2] * s[3]
-            out.append(f[at:at + n].reshape(s).float())
+        for c, s in LEVELS:
+            n = c * s * s
+            out.append(f[:, at:at + n].reshape(1, c, h * s, w * s).float())
             at += n
         return out
 
-    def forward(self, img0, img1, t, f0, f1):
+    def forward(self, t, f0, f1):
         return decode(self.net, self.unpack(f0), self.unpack(f1), t)

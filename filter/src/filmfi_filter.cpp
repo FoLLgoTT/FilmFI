@@ -350,7 +350,7 @@ void FilmFIFilter::PublishStatus() {
     std::lock_guard<std::mutex> lock(status_mu_);
     status_.mode = static_cast<int>(settings_.mode);
     status_.strength = ModeStrength(settings_.mode, settings_.custom);
-    status_.network_res = FrameNetworkRes(in_fmt_.width, settings_.network_res);
+    status_.network_res = FrameNetworkRes(in_fmt_.width, in_fmt_.height, settings_.network_res);
     status_.fast_res = interp_.fast_res();
     status_.pairs = interp_.pair_count();
     status_.fast_pairs = interp_.fast_pair_count();

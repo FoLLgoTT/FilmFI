@@ -6,14 +6,14 @@ import torch.nn.functional as F
 
 
 def warp(img, flow):
-    """Backward warp (from the official IFRNet utils.py)."""
-    B, _, H, W = flow.shape
-    xx = torch.linspace(-1.0, 1.0, W).view(1, 1, 1, W).expand(B, -1, H, -1)
-    yy = torch.linspace(-1.0, 1.0, H).view(1, 1, H, 1).expand(B, -1, -1, W)
-    grid = torch.cat([xx, yy], 1).to(img)
-    flow_ = torch.cat([flow[:, 0:1, :, :] / ((W - 1.0) / 2.0), flow[:, 1:2, :, :] / ((H - 1.0) / 2.0)], 1)
-    grid_ = (grid + flow_).permute(0, 2, 3, 1)
-    return F.grid_sample(input=img, grid=grid_, mode='bilinear', padding_mode='border', align_corners=True)
+    """Backward warp (as in the official IFRNet utils.py; FilmFI: written so that the ONNX export keeps the size open)."""
+    H, W = flow.shape[2], flow.shape[3]
+    gx = torch.arange(W, device=flow.device, dtype=torch.float32).view(1, 1, 1, -1)
+    gy = torch.arange(H, device=flow.device, dtype=torch.float32).view(1, 1, -1, 1)
+    x = (gx + flow[:, 0:1]) * (2.0 / (W - 1.0)) - 1.0
+    y = (gy + flow[:, 1:2]) * (2.0 / (H - 1.0)) - 1.0
+    grid = torch.cat([x, y], 1).permute(0, 2, 3, 1).to(img)
+    return F.grid_sample(input=img, grid=grid, mode='bilinear', padding_mode='border', align_corners=True)
 
 
 def resize(x, scale_factor):
@@ -53,11 +53,11 @@ class ResBlock(nn.Module):
     def forward(self, x):
         out = self.conv1(x)
         # FilmFI: concat instead of slice assignment (same result; exports without ScatterND)
-        k = out.shape[1] - self.side_channels
+        k = self.conv5.in_channels - self.side_channels
         out = torch.cat([out[:, :k], self.conv2(out[:, k:])], 1)
         out = self.conv3(out)
         # FilmFI: concat instead of slice assignment (same result; exports without ScatterND)
-        k = out.shape[1] - self.side_channels
+        k = self.conv5.in_channels - self.side_channels
         out = torch.cat([out[:, :k], self.conv4(out[:, k:])], 1)
         out = self.prelu(x + self.conv5(out))
         return out

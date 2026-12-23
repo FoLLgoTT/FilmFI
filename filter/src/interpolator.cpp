@@ -118,8 +118,8 @@ static bool HaveModels(const std::string& enc, const std::string& flow) {
     return Exists(PathFromUtf8(enc)) && Exists(PathFromUtf8(flow));
 }
 
-CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size) {
-    const double res = FrameNetworkRes(f.width, f.network_res);
+CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size, std::string* fast_size) {
+    const double res = FrameNetworkRes(f.width, f.height, f.network_res);
     const auto sized = [&](double r) {
         return std::to_string(PaddedNetworkSize(f.width, r, kPadMultiple)) + "x" +
                std::to_string(PaddedNetworkSize(f.height, r, kPadMultiple));
@@ -132,20 +132,17 @@ CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size) {
     cfg.res = res;
     cfg.nv12 = f.nv12;
     cfg.matrix = f.matrix;
-    const std::string prefix = "ifrnetl";   // IFRNet-L, export_onnx.py (models/onnx/ifrnetl_{enc,flow}_<size>.onnx)
-    cfg.enc_onnx = PathToUtf8(models / (prefix + "_enc_" + *size + ".onnx"));
-    cfg.flow_onnx = PathToUtf8(models / (prefix + "_flow_" + *size + ".onnx"));
+    cfg.enc_onnx = PathToUtf8(models / "ifrnetl_enc.onnx");  // IFRNet-L, export_onnx.py
+    cfg.flow_onnx = PathToUtf8(models / "ifrnetl_flow.onnx");
     cfg.engine_dir = PathToUtf8(EngineDir());
     cfg.slots = kFrameSlots;
     cfg.pairs = kPairSlots;
-    // Second network set for very fast motion; only below the set resolution, and only with models.
+    // Second network set for very fast motion; only below the set resolution.
     if (f.fast_res > 0) {
-        const double fres = FrameNetworkRes(f.width, f.fast_res);
+        const double fres = FrameNetworkRes(f.width, f.height, f.fast_res);
         if (fres < res) {
-            const std::string fsize = sized(fres);
-            cfg.fast_enc_onnx = PathToUtf8(models / (prefix + "_enc_" + fsize + ".onnx"));
-            cfg.fast_flow_onnx = PathToUtf8(models / (prefix + "_flow_" + fsize + ".onnx"));
-            if (HaveModels(cfg.fast_enc_onnx, cfg.fast_flow_onnx)) cfg.fast_res = fres;
+            cfg.fast_res = fres;
+            if (fast_size) *fast_size = sized(fres);
         }
     }
     return cfg;
@@ -190,7 +187,7 @@ DWORD WINAPI PrebuildThread(void*) {
             ps.st.progress = 0;
         }
         try {
-            if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) throw CoreError("no model for " + size);
+            if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) throw CoreError("model files not found");
             cfg.build.progress = [&ps](double f) {
                 std::lock_guard<std::mutex> lock(ps.mu);
                 ps.st.progress = f;
@@ -237,8 +234,9 @@ bool Interpolator::StartPrebuild(double network_res, bool adaptive, int extra_wi
         f.network_res = network_res;
         f.fast_res = adaptive ? kFastNetworkRes : 0.0;
         std::string size;
-        const CoreConfig cfg = MakeConfig(f, &size);
-        size += "|" + cfg.fast_flow_onnx;
+        std::string fast_size;
+        MakeConfig(f, &size, &fast_size);
+        size += "|" + fast_size;
         if (std::find(seen.begin(), seen.end(), size) != seen.end()) continue;
         seen.push_back(size);
         todo.push_back(f);
@@ -367,7 +365,8 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
         return false;
     }
     std::string size;
-    CoreConfig cfg = MakeConfig(f, &size);
+    std::string fast_size;
+    CoreConfig cfg = MakeConfig(f, &size, &fast_size);
     const double res = cfg.res;
     const int nw = NetworkSize(f.width, res), nh = NetworkSize(f.height, res);
     net_w_ = nw;
@@ -389,11 +388,11 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
         prefix.c_str(), res, nw, nh, size.c_str(),
         PathToUtf8(models).c_str());
     if (f.fast_res > 0 && cfg.fast_res > 0)
-        Log("interpolation: very fast motion at %.4g (%s)", cfg.fast_res, PathToUtf8(PathFromUtf8(cfg.fast_flow_onnx).stem()).c_str());
+        Log("interpolation: very fast motion at %.4g (%s)", cfg.fast_res, fast_size.c_str());
     else if (f.fast_res > 0)
-        Log("interpolation: very fast motion at the set resolution (no smaller model for this size)");
+        Log("interpolation: very fast motion at the set resolution (not above it)");
     if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) {
-        Fail("configure", (std::string("no ") + prefix + " model for network size " + size).c_str());
+        Fail("configure", (prefix + " model files not found in " + PathToUtf8(models)).c_str());
         return false;
     }
     state_ = State::Loading;

@@ -110,7 +110,7 @@ __device__ __forceinline__ float BilinearYuv(const void* p, size_t pitch, int ch
 
 // Antialiased bilinear weights for output index i (PyTorch's upsample_bilinear2d_aa: triangle
 // filter widened by the scale, weights normalised).
-constexpr int kMaxTaps = 12;
+constexpr int kMaxTaps = 34;  // 2 * scale + 1 at most, for scales up to 16
 struct AaSpan {
     int min, size;
     float w[kMaxTaps];

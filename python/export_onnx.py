@@ -1,57 +1,65 @@
-"""Exports IFRNet-L as used by the FilmFI filter as ONNX, one pair per network size.
+"""Exports IFRNet-L as used by the FilmFI filter as ONNX: one pair of files for every network size.
 
-  models/onnx/ifrnetl_enc_<W>x<H>.onnx    feature encoder (img -> out, the four levels packed)
-  models/onnx/ifrnetl_flow_<W>x<H>.onnx   decoder (t, f0, f1) -> flows + mask (5 channels)
+  models/onnx/ifrnetl_enc.onnx    feature encoder (img -> out, the four levels packed)
+  models/onnx/ifrnetl_flow.onnx   decoder (t, f0, f1) -> flows + mask (5 channels)
 
-W x H is the padded network size (multiple of 16). Network resolution 0.25 / 0.1875 of UHD and
-0.5 up to FHD:
-  3840x1600 -> 960x400 -> 960x400     3840x2160 -> 960x540 -> 960x544
-  3840x1600 -> 720x300 -> 720x304     3840x2160 -> 720x405 -> 720x416
-  1920x1080 -> 960x540 -> 960x544     1920x800  -> 960x400 -> 960x400
+Width and height are left open. The filter sets them (network size, padded to multiples of 16) when
+it builds the TensorRT engines, so the engines have fixed sizes.
 
-  python python/export_onnx.py [--sizes <list>; default: all sizes the filter uses, including the
-                        reduced sizes for very fast motion 480x272, 480x208, 368x208, 368x160]
-                        [--out models/onnx]
-  (UHD at 0.375: 1440x810 -> 1440x816, 1440x600 -> 1440x608; at 0.5: 1920x1080 -> 1920x1088,
-  1920x800 -> 1920x800)
-
+  python python/export_onnx.py [--out models/onnx]
 """
 import argparse
 import os
+import tempfile
 
+import onnx
 import torch
 
-
-def export_ifrnet(variant: str, pw: int, ph: int, out_dir: str):
-    from filmvfi.ifrnet import EncOnnx, FlowOnnx, Ifrnet
-    assert pw % 16 == 0 and ph % 16 == 0, "size must be a multiple of 16"
-    tag = variant.replace("-", "")
-    enc_p = os.path.join(out_dir, f"{tag}_enc_{pw}x{ph}.onnx")
-    flow_p = os.path.join(out_dir, f"{tag}_flow_{pw}x{ph}.onnx")
-    m = Ifrnet(pw, ph, variant, res=1.0, fp16=False)
-    x = torch.rand(1, 3, ph, pw, device="cuda")
-    t = torch.full((1, 1, 1, 1), 0.5, device="cuda")
-    enc, flow = EncOnnx(m.net).eval(), FlowOnnx(m.net, pw, ph).eval()
-    with torch.no_grad():
-        f = enc(x)
-        torch.onnx.export(enc, (x,), enc_p, input_names=["img"], output_names=["out"], opset_version=17, dynamo=False)
-        torch.onnx.export(flow, (x, x, t, f, f), flow_p, input_names=["img0", "img1", "t", "f0", "f1"],
-                          output_names=["out"], opset_version=17, dynamo=False)
-    del m, enc, flow, x, f
-    torch.cuda.empty_cache()
-    print(f"{pw}x{ph}: {os.path.basename(enc_p)}, {os.path.basename(flow_p)}")
+CHECK_SIZES = ((960, 544), (960, 400), (720, 576), (960, 720))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sizes", default="960x544,960x400,720x416,720x304,1440x816,1440x608,1920x1088,1920x800,480x272,480x208,368x208,368x160")
-    ap.add_argument("--version", default="ifrnet-l", help="ifrnet-l (the only network kept)")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "onnx"))
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    for s in args.sizes.split(","):
-        w, h = (int(v) for v in s.lower().split("x"))
-        export_ifrnet(args.version, w, h, args.out)
+
+    from filmvfi.ifrnet import EncOnnx, FlowOnnx, Ifrnet
+    net = Ifrnet(960, 400, "ifrnet-l", res=1.0, fp16=False).net
+    enc, flow = EncOnnx(net).eval(), FlowOnnx(net).eval()
+    t = torch.full((1, 1, 1, 1), 0.5, device="cuda")
+    with torch.no_grad():
+        # Packing and unpacking the features must not change anything except the rounding to fp16.
+        for w, h in CHECK_SIZES:
+            a, b = torch.rand(2, 1, 3, h, w, device="cuda")
+            for x in (a, b):
+                same = [torch.equal(p, f.half().float()) for p, f in zip(flow.unpack(enc(x)), net.encoder(x - 0.5))]
+                assert all(same), f"packing wrong at {w}x{h}: {same}"
+            assert flow(t, enc(a), enc(b)).shape == (1, 5, h, w)
+        # Exported twice from different sizes: identical graphs mean that no size was fixed by tracing.
+        with tempfile.TemporaryDirectory() as tmp:
+            export(enc, flow, t, 960, 400, args.out)
+            export(enc, flow, t, 320, 192, tmp)
+            for name in ("enc", "flow"):
+                a, b = (onnx.load(os.path.join(d, f"ifrnetl_{name}.onnx")).graph for d in (args.out, tmp))
+                for part in ("node", "initializer", "input", "output"):
+                    same = [x.SerializeToString() for x in getattr(a, part)] == [x.SerializeToString() for x in getattr(b, part)]
+                    if not same:
+                        os.remove(os.path.join(args.out, f"ifrnetl_{name}.onnx"))
+                        raise SystemExit(f"ifrnetl_{name}: the size is fixed in the graph ({part}); file removed")
+
+
+def export(enc, flow, t, w, h, out_dir):
+    x = torch.rand(1, 3, h, w, device="cuda")
+    f = enc(x)
+    for name, model, inputs, names, axes in (
+            ("enc", enc, (x,), ["img"], {"img": {2: "H", 3: "W"}, "out": {2: "H16", 3: "W16"}}),
+            ("flow", flow, (t, f, f), ["t", "f0", "f1"],
+             {"f0": {2: "H16", 3: "W16"}, "f1": {2: "H16", 3: "W16"}, "out": {2: "H", 3: "W"}})):
+        path = os.path.join(out_dir, f"ifrnetl_{name}.onnx")
+        torch.onnx.export(model, inputs, path, input_names=names, output_names=["out"], opset_version=17,
+                          dynamo=False, dynamic_axes=axes)
+        print(f"{os.path.basename(path)}: {os.path.getsize(path) / 1e6:.1f} MB")
 
 
 if __name__ == "__main__":
