@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/logo.svg" alt="FilmFI: film frames following each other in fading steps" width="212"></p>
+<p align="center"><img src="docs/logo.svg" alt="FilmFI: a race car speeding away from an explosion on a curved cinema screen" width="320"></p>
 
 # FilmFI
 
