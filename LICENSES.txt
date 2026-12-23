@@ -18,5 +18,5 @@ Side data interface (filter/src/media_side_data.h)
   metadata on media samples; no code of those projects is included.
 
 Not included, installed by the user:
-  NVIDIA CUDA Toolkit and TensorRT (NVIDIA licence terms; filmfi.ax loads the TensorRT DLLs at run time)
+  NVIDIA CUDA Toolkit and TensorRT for RTX (NVIDIA licence terms; filmfi.ax loads the TensorRT DLLs at run time)
   LAV Filters, madVR, MPC-HC (players and filters the graph test drives)

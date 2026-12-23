@@ -2,7 +2,7 @@
 // (policy.h).
 //
 // Configure() prepares the core for a stream format: the TensorRT engines are loaded, or built on
-// the first start (a few minutes) in a background thread; until the core is ready the filter keeps
+// the first start (a few seconds) in a background thread; until the core is ready the filter keeps
 // repeating source frames.
 //
 // Push() hands over every source frame in order. Each frame is uploaded and kept on the GPU; with

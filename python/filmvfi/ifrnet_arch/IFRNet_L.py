@@ -6,14 +6,19 @@ import torch.nn.functional as F
 
 
 def warp(img, flow):
-    """Backward warp (as in the official IFRNet utils.py; FilmFI: written so that the ONNX export keeps the size open)."""
+    """Backward warp (as in the official IFRNet utils.py; FilmFI: written so that the ONNX export keeps the size open).
+
+    FilmFI: both frames in one call (batch of 2): much faster in TensorRT for RTX than
+    two separate warps. Always computed in fp32, also in an fp16 network: grid values in [-1, 1] are too coarse in fp16.
+    """
+    flow = flow.float()
     H, W = flow.shape[2], flow.shape[3]
     gx = torch.arange(W, device=flow.device, dtype=torch.float32).view(1, 1, 1, -1)
     gy = torch.arange(H, device=flow.device, dtype=torch.float32).view(1, 1, -1, 1)
     x = (gx + flow[:, 0:1]) * (2.0 / (W - 1.0)) - 1.0
     y = (gy + flow[:, 1:2]) * (2.0 / (H - 1.0)) - 1.0
-    grid = torch.cat([x, y], 1).permute(0, 2, 3, 1).to(img)
-    return F.grid_sample(input=img, grid=grid, mode='bilinear', padding_mode='border', align_corners=True)
+    grid = torch.cat([x, y], 1).permute(0, 2, 3, 1)
+    return F.grid_sample(input=img.float(), grid=grid, mode='bilinear', padding_mode='border', align_corners=True).to(img)
 
 
 def resize(x, scale_factor):
@@ -118,9 +123,9 @@ class Decoder3(nn.Module):
         )
 
     def forward(self, ft_, f0, f1, up_flow0, up_flow1):
-        f0_warp = warp(f0, up_flow0)
-        f1_warp = warp(f1, up_flow1)
-        f_in = torch.cat([ft_, f0_warp, f1_warp, up_flow0, up_flow1], 1)
+        f_warp = warp(torch.cat([f0, f1]), torch.cat([up_flow0, up_flow1]))
+        n = int(f0.shape[0])  # fixed in the export
+        f_in = torch.cat([ft_, f_warp[:n], f_warp[n:], up_flow0.to(ft_), up_flow1.to(ft_)], 1)
         f_out = self.convblock(f_in)
         return f_out
 
@@ -135,9 +140,9 @@ class Decoder2(nn.Module):
         )
 
     def forward(self, ft_, f0, f1, up_flow0, up_flow1):
-        f0_warp = warp(f0, up_flow0)
-        f1_warp = warp(f1, up_flow1)
-        f_in = torch.cat([ft_, f0_warp, f1_warp, up_flow0, up_flow1], 1)
+        f_warp = warp(torch.cat([f0, f1]), torch.cat([up_flow0, up_flow1]))
+        n = int(f0.shape[0])  # fixed in the export
+        f_in = torch.cat([ft_, f_warp[:n], f_warp[n:], up_flow0.to(ft_), up_flow1.to(ft_)], 1)
         f_out = self.convblock(f_in)
         return f_out
 
@@ -152,9 +157,9 @@ class Decoder1(nn.Module):
         )
         
     def forward(self, ft_, f0, f1, up_flow0, up_flow1):
-        f0_warp = warp(f0, up_flow0)
-        f1_warp = warp(f1, up_flow1)
-        f_in = torch.cat([ft_, f0_warp, f1_warp, up_flow0, up_flow1], 1)
+        f_warp = warp(torch.cat([f0, f1]), torch.cat([up_flow0, up_flow1]))
+        n = int(f0.shape[0])  # fixed in the export
+        f_in = torch.cat([ft_, f_warp[:n], f_warp[n:], up_flow0.to(ft_), up_flow1.to(ft_)], 1)
         f_out = self.convblock(f_in)
         return f_out
 

@@ -14,14 +14,8 @@
 #include <functional>
 #include <map>
 #include <mutex>
-#include <set>
 #include <thread>
-#include <unordered_map>
 #include <utility>
-
-// BuilderFlag::kFP16 is deprecated in favour of strongly typed networks; the weakly typed path is
-// what the Python reference uses (fp16 everywhere except the grid_sample coordinates).
-#pragma warning(disable : 4996)
 
 namespace filmfi {
 
@@ -60,56 +54,10 @@ namespace {
 
 bool IsFloat(DataType t) { return t == DataType::kFLOAT || t == DataType::kHALF; }
 
-bool OutputsFloat(ILayer* l) {
-    for (int j = 0; j < l->getNbOutputs(); ++j)
-        if (!IsFloat(l->getOutput(j)->getType())) return false;
-    return true;
-}
-
-// Keeps every GRID_SAMPLE layer and the arithmetic that computes its grid (up to `depth` layers back,
-// stopping at convolutions/activations) in fp32: grid values in [-1, 1] have only ~0.5 px resolution
-// in fp16 at 4K.
-int PinGridPathFp32(INetworkDefinition* net, int depth = 8) {
-    std::unordered_map<std::string, ILayer*> producer;
-    for (int i = 0; i < net->getNbLayers(); ++i) {
-        ILayer* l = net->getLayer(i);
-        for (int j = 0; j < l->getNbOutputs(); ++j) producer[l->getOutput(j)->getName()] = l;
-    }
-    std::set<std::string> pinned;
-    auto pin = [&](ILayer* l) {
-        if (pinned.count(l->getName()) || !OutputsFloat(l)) return;
-        pinned.insert(l->getName());
-        l->setPrecision(DataType::kFLOAT);
-        for (int j = 0; j < l->getNbOutputs(); ++j)
-            if (IsFloat(l->getOutputType(j))) l->setOutputType(j, DataType::kFLOAT);
-    };
-    for (int i = 0; i < net->getNbLayers(); ++i) {
-        ILayer* l = net->getLayer(i);
-        if (l->getType() != LayerType::kGRID_SAMPLE) continue;
-        pin(l);
-        std::vector<std::pair<ITensor*, int>> todo{{l->getInput(1), 0}};  // input 1 = grid
-        while (!todo.empty()) {
-            auto [t, d] = todo.back();
-            todo.pop_back();
-            if (!t) continue;
-            auto it = producer.find(t->getName());
-            if (it == producer.end()) continue;
-            ILayer* src = it->second;
-            const LayerType ty = src->getType();
-            if (ty == LayerType::kCONVOLUTION || ty == LayerType::kDECONVOLUTION || ty == LayerType::kACTIVATION ||
-                d >= depth || !OutputsFloat(src))
-                continue;
-            pin(src);
-            if (ty == LayerType::kCONSTANT) continue;
-            for (int k = 0; k < src->getNbInputs(); ++k) todo.push_back({src->getInput(k), d + 1});
-        }
-    }
-    return static_cast<int>(pinned.size());
-}
-
 // Lets a running build be aborted (e.g. when the player closes during the first start) and reports
 // its progress. TensorRT reports nested phases with step counts, but nearly all of the time goes into
-// two of them (TensorRT 10.16, IFRNet on an RTX 3060 Ti): "Timing graph nodes" (about 70 %, one step
+// two of them (standard TensorRT, IFRNet on an RTX 3060 Ti; TensorRT for RTX builds in about a second
+// without them, so its progress jumps to the end): "Timing graph nodes" (about 70 %, one step
 // per layer group) and "Timing tensor reformats" (about 25 %). The progress follows their steps:
 // 0-5 % before, 5-75 % and 75-95 % during them, then 95-99 %; 100 % once the engine is written.
 class BuildMonitor : public IProgressMonitor {
@@ -176,6 +124,7 @@ private:
     const std::atomic<bool>* cancel_;
     std::function<void(double)> progress_;
     LogFn log_;
+#pragma warning(suppress : 4996)  // getenv: only read, never kept
     const bool debug_ = std::getenv("FILMFI_LOG_BUILD") != nullptr;
     std::mutex mu_;
     int stage_ = 0;  // 0 before timing, 1 graph nodes, 2 reformats, 3 after
@@ -190,6 +139,7 @@ TrtEngine::TrtEngine() = default;
 TrtEngine::~TrtEngine() {
     for (auto& g : graphs_) cudaGraphExecDestroy(g.second);
     delete ctx_;
+    delete cache_;
     delete engine_;
     delete runtime_;
 }
@@ -200,7 +150,7 @@ static std::vector<char> ReadFile(const std::string& path) {
     return std::vector<char>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
-// The engine folder must take the engine: checked before the build, which takes minutes.
+// The engine folder must take the engine: checked before the build.
 static void CheckEngineFolder(const std::filesystem::path& dir, const std::string& temp_name) {
     constexpr uintmax_t kNeeded = 100u << 20;  // an engine has about 40 MB
     std::error_code ec;
@@ -231,6 +181,7 @@ void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_pa
     CheckEngineFolder(engine_file.parent_path(), tmp);
     TrtPtr<IBuilder> builder(createInferBuilder(logger));
     if (!builder) throw CoreError(ErrorKind::Build, "TensorRT: createInferBuilder failed");
+    // The network computes with the types in the ONNX file (export_onnx.py: fp16, flows and warping fp32).
     TrtPtr<INetworkDefinition> net(builder->createNetworkV2(0));
     TrtPtr<nvonnxparser::IParser> parser(nvonnxparser::createParser(*net, logger));
     const std::vector<char> model = ReadFile(onnx_path);  // parseFromFile takes no UTF-8 path
@@ -255,12 +206,9 @@ void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_pa
     }
     TrtPtr<IBuilderConfig> cfg(builder->createBuilderConfig());
     cfg->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, opt.workspace_bytes);
-    if (opt.fp16) {
-        cfg->setFlag(BuilderFlag::kFP16);
-        cfg->setFlag(BuilderFlag::kOBEY_PRECISION_CONSTRAINTS);
-        const int n = PinGridPathFp32(net.get());
-        if (log) log("TensorRT: " + std::to_string(n) + " grid layers pinned to fp32");
-    }
+    // For this GPU only: smaller and possibly faster than the default (one engine for Ampere and later).
+    cfg->setNbComputeCapabilities(1);
+    cfg->setComputeCapability(ComputeCapability::kCURRENT, 0);
     cfg->setBuilderOptimizationLevel(opt.optimization_level);
     BuildMonitor monitor(opt.cancel, opt.progress, log);
     cfg->setProgressMonitor(&monitor);
@@ -342,7 +290,26 @@ void TrtEngine::LoadOrBuild(const std::string& onnx_path, const std::string& eng
         if (!data.empty()) engine_ = runtime_->deserializeCudaEngine(data.data(), data.size());
     }
     if (!engine_) throw CoreError("TensorRT: cannot load " + engine_path);
-    ctx_ = engine_->createExecutionContext();
+    // The GPU code is compiled here (a few seconds), and kept next to the engine for the next start.
+    TrtPtr<IRuntimeConfig> rt(engine_->createRuntimeConfig());
+    if (!rt) throw CoreError("TensorRT: createRuntimeConfig failed");
+    const std::filesystem::path cache_file = PathFromUtf8(engine_path + ".cache");
+    cache_ = rt->createRuntimeCache();
+    if (cache_) {
+        if (std::filesystem::exists(cache_file)) {
+            const std::vector<char> data = ReadFile(engine_path + ".cache");
+            if (!data.empty()) cache_->deserialize(data.data(), data.size());  // rejected if it does not fit: compiled anew
+        }
+        rt->setRuntimeCache(*cache_);
+    }
+    rt->setCudaGraphStrategy(CudaGraphStrategy::kDISABLED);  // Enqueue captures its own graphs
+    ctx_ = engine_->createExecutionContext(rt.get());
+    if (ctx_ && cache_ && cache_->hasUnserializedChanges()) {
+        if (TrtPtr<IHostMemory> data(cache_->serialize()); data) {
+            std::ofstream f(cache_file, std::ios::binary);
+            f.write(static_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
+        }
+    }
     if (!ctx_) throw CoreError(ErrorKind::Memory, "TensorRT: createExecutionContext failed");
 }
 
@@ -421,7 +388,7 @@ void TrtEngine::Enqueue(cudaStream_t s) {
 std::string TrtEngine::Tag(int device) {
     cudaDeviceProp p{};
     FILMFI_CUDA(cudaGetDeviceProperties(&p, device));
-    const int v = getInferLibVersion();  // e.g. 101601 = 10.16.1
+    const int v = getInferLibVersion();  // e.g. 10802 = 1.8.2
     return "trt" + std::to_string(v / 10000) + "." + std::to_string(v / 100 % 100) + "." + std::to_string(v % 100) +
            "_sm" + std::to_string(p.major) + std::to_string(p.minor);
 }

@@ -15,6 +15,7 @@ namespace nvinfer1 {
 class IRuntime;
 class ICudaEngine;
 class IExecutionContext;
+class IRuntimeCache;
 }  // namespace nvinfer1
 
 namespace filmfi {
@@ -23,7 +24,6 @@ namespace filmfi {
 using LogFn = std::function<void(const std::string&)>;
 
 struct BuildOptions {
-    bool fp16 = true;  // fp16 network, grid_sample coordinates pinned to fp32
     int optimization_level = 3;
     int net_w = 0, net_h = 0;  // network size (multiples of 16); the ONNX files leave it open
     size_t workspace_bytes = size_t(1) << 30;
@@ -63,7 +63,7 @@ public:
     // from a CUDA graph captured for those addresses (less launch overhead). Must not be called while another stream of the thread is being captured.
     void Enqueue(cudaStream_t s);
 
-    // Engine file name tag: TensorRT version and GPU, e.g. "trt10.16.1_sm86".
+    // Engine file name tag: TensorRT version and GPU, e.g. "trt1.8.2_sm86".
     static std::string Tag(int device);
 
 private:
@@ -71,6 +71,7 @@ private:
     nvinfer1::IRuntime* runtime_ = nullptr;
     nvinfer1::ICudaEngine* engine_ = nullptr;
     nvinfer1::IExecutionContext* ctx_ = nullptr;
+    nvinfer1::IRuntimeCache* cache_ = nullptr;  // compiled GPU code, must outlive ctx_
     std::map<std::string, void*> bound_;                  // tensor name -> address
     std::map<std::map<std::string, void*>, int> seen_;    // runs per address set before capture
     std::map<std::map<std::string, void*>, cudaGraphExec_t> graphs_;

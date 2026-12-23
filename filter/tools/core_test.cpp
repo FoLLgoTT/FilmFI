@@ -2,7 +2,7 @@
 // by export_core_ref.py) and measures the time per source frame.
 //
 //   filmfi_core_test [--ref build/refdata] [--onnx <dir with the ONNX files, default models/onnx>]
-//                    [--engines build/engines] [--fp32] [--opt 0..5] [--bench 30] [--cam-bench 20]
+//                    [--engines build/engines] [--opt 0..5] [--bench 30] [--cam-bench 20]
 //
 // Checks per pair:
 //   convert  network input vs net_a.f32                      max |diff| < 1e-4
@@ -150,7 +150,6 @@ int main(int argc, char** argv) {
     fs::path ref = FILMFI_SOURCE_ROOT "/build/refdata";  // export_core_ref.py writes there
     fs::path onnx_dir = FILMFI_SOURCE_ROOT "/models/onnx";
     fs::path engines = FILMFI_SOURCE_ROOT "/build/engines";
-    bool fp32 = false;
     int bench = 30;
     int cam_bench = 0;
     int opt = 3;
@@ -159,7 +158,6 @@ int main(int argc, char** argv) {
         if (a == "--ref" && i + 1 < argc) ref = argv[++i];
         else if (a == "--onnx" && i + 1 < argc) onnx_dir = argv[++i];
         else if (a == "--engines" && i + 1 < argc) engines = argv[++i];
-        else if (a == "--fp32") fp32 = true;
         else if (a == "--opt" && i + 1 < argc) opt = std::stoi(argv[++i]);
         else if (a == "--bench" && i + 1 < argc) bench = std::stoi(argv[++i]);
         else if (a == "--cam-bench" && i + 1 < argc) cam_bench = std::stoi(argv[++i]);
@@ -217,14 +215,13 @@ int main(int argc, char** argv) {
         cfg.enc_onnx = PathToUtf8(onnx_dir / "ifrnetl_enc.onnx");
         cfg.flow_onnx = PathToUtf8(onnx_dir / "ifrnetl_flow.onnx");
         cfg.engine_dir = PathToUtf8(engines);
-        cfg.build.fp16 = !fp32;
 
         FilmCore core;
         const auto t0 = Clock::now();
         core.Init(cfg, [](const std::string& m) { std::printf("  %s\n", m.c_str()); });
         const NetGeometry& g = core.geometry();
-        std::printf("core ready in %.1f s: %dx%d, network %dx%d (padded %dx%d), %s\n", Ms(t0, Clock::now()) / 1000, W,
-                    H, g.nw, g.nh, g.pw, g.ph, fp32 ? "fp32" : "fp16");
+        std::printf("core ready in %.1f s: %dx%d, network %dx%d (padded %dx%d)\n", Ms(t0, Clock::now()) / 1000, W,
+                    H, g.nw, g.nh, g.pw, g.ph);
 
         const size_t luma = static_cast<size_t>(W) * H, frame = luma + luma / 2;
         const size_t plane = static_cast<size_t>(g.pw) * g.ph;
