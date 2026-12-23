@@ -137,8 +137,9 @@ Diagnostic variables:
 | `FILMFI_TARGET_FPS` | forces the display rate, e.g. `60000/1001` or `144` (turns the periodic check off) |
 | `FILMFI_WAIT_ENGINES` | the output thread waits for the engines instead of repeating frames |
 | `FILMFI_LOG_BUILD` | logs TensorRT's build phases |
+| `FILMFI_TEST_GPU` | simulates a computer that cannot interpolate: `oldgpu`, `newgpu`, `nogpu`, `olddriver`, `nodriver`, `error` |
 | `FILMFI_TEST_FAIL_AFTER` | simulates a GPU error after n source frames |
-| `FILMFI_TEST_FAIL_LOAD` | makes the first n attempts to load the engines fail |
+| `FILMFI_TEST_FAIL_LOAD` | makes the first n attempts to load the engines fail like too little video memory |
 | `FILMFI_TEST_FAIL_BLEND` | makes the first n even blends fail |
 | `GRAPHTEST_DUMP` | `filmfi_graphtest` writes output frames 20–24 as raw files to this folder |
 
@@ -241,6 +242,14 @@ it.
 
 ### Robustness
 
+- Before the engines are loaded, `gpu_check.cpp` asks the driver (nvcuda.dll) for the GPU and the
+  CUDA version. No NVIDIA GPU, a GPU older than Turing, one without kernels in this build or a driver
+  below 580 (CUDA 13) switches interpolation off for good, with the reason in the log, on the property
+  page and for 15 s in the picture. The check looks at the first CUDA GPU, the one the core uses.
+- Errors that switch interpolation off are shown in the picture for 15 s: missing model files or
+  TensorRT DLLs (with the folder), an engine folder that is full (below 100 MB) or not writable
+  (checked before a build), too little video memory, and a GPU error during playback. A failed load
+  that is tried again shows its message only after the last attempt.
 - A GPU error during playback switches interpolation off (source frames are repeated); the core
   is rebuilt at the next start or seek, at most twice per format. If the engines cannot be loaded
   (e.g. too little free video memory), it tries again after 10 s, also during playback. 1000 frames

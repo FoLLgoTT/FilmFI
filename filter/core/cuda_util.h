@@ -19,13 +19,19 @@ inline std::string PathToUtf8(const std::filesystem::path& p) {
     return p.u8string();
 }
 
+// What the user can do something about; the filter shows it in the picture.
+enum class ErrorKind { Other, Memory, Storage, Build };  // video memory; engine folder not writable or full; engine build failed
+
 struct CoreError : std::runtime_error {
     using std::runtime_error::runtime_error;
+    CoreError(ErrorKind k, const std::string& msg) : std::runtime_error(msg), kind(k) {}
+    ErrorKind kind = ErrorKind::Other;
 };
 
 inline void CudaCheck(cudaError_t e, const char* what, const char* file, int line) {
     if (e != cudaSuccess) {
-        throw CoreError(std::string(what) + " failed: " + cudaGetErrorString(e) + " (" + file + ":" +
+        throw CoreError(e == cudaErrorMemoryAllocation ? ErrorKind::Memory : ErrorKind::Other,
+                        std::string(what) + " failed: " + cudaGetErrorString(e) + " (" + file + ":" +
                         std::to_string(line) + ")");
     }
 }

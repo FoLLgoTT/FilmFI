@@ -48,7 +48,9 @@ binary releases yet: you build the filter and export the network models yourself
 
 - Windows 10 or 11, x64, and a 64-bit DirectShow player, for example MPC-HC with LAV Filters and
   madVR.
-- An NVIDIA GPU from the Turing generation (RTX 20) or newer. 4K needs a strong GPU: an
+- An NVIDIA GPU of the Turing generation (GTX 16, RTX 20) or newer with driver 580 or newer. Older
+  cards such as the GTX 10 series do not work; FilmFI then shows the reason in the picture for the
+  first 15 seconds and repeats the source frames. 4K needs a strong GPU: an
   RTX 3060 Ti interpolates 4K at the default network resolution at 36–46 source frames per second
   (real time needs 24, and madVR needs GPU time as well). 1080p uses the same network by default and
   is only a little faster; a smaller one can be set.
@@ -143,6 +145,11 @@ The filter loads IFRNet-L from two ONNX files that serve every video size. Make 
    takes 2–4 minutes; meanwhile the video plays without interpolation, with a progress panel in
    the picture. The engines are cached in `%LOCALAPPDATA%\FilmFI\engines`, and later starts take
    a fraction of a second. "Build engines now" on the property page builds them ahead of time.
+   Engines work only with the same GPU generation, TensorRT version and model files, so there is no
+   need to pass them on.
+
+If something is missing or fails, FilmFI shows the reason in the picture for 15 seconds, and the
+property page keeps it.
 
 `FILMFI_TENSORRT`, `FILMFI_MODELS` and `FILMFI_ENGINES` point the filter to other folders.
 

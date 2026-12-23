@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "film_core.h"
+#include "gpu_check.h"
 
 namespace fs = std::filesystem;
 
@@ -59,13 +60,15 @@ fs::path EnvPath(const wchar_t* name) {
 fs::path TensorRtDir() {
     if (fs::path p = EnvPath(L"FILMFI_TENSORRT"); !p.empty()) return p;
     if (fs::path p = ModuleDir(); Exists(p / "nvinfer_10.dll")) return p;
-    return fs::path(FILMFI_TENSORRT_DEV_DIR);
+    if (fs::path p = FILMFI_TENSORRT_DEV_DIR; Exists(p / "nvinfer_10.dll")) return p;
+    return ModuleDir();
 }
 
 fs::path ModelDir() {
     if (fs::path p = EnvPath(L"FILMFI_MODELS"); !p.empty()) return p;
     if (fs::path p = ModuleDir() / "models"; Exists(p)) return p;
-    return fs::path(FILMFI_MODELS_DEV_DIR);
+    if (fs::path p = FILMFI_MODELS_DEV_DIR; Exists(p)) return p;
+    return ModuleDir() / "models";
 }
 
 fs::path EngineDir() {
@@ -73,20 +76,37 @@ fs::path EngineDir() {
     return EnvPath(L"LOCALAPPDATA") / "FilmFI" / "engines";
 }
 
+// Result of LoadTensorRt; notice: reason for the user if a DLL is missing.
+struct TensorRtFiles {
+    std::mutex mu;
+    int result = -1;
+    std::string error, notice;
+    std::string no_builder;  // notice for a missing builder resource DLL: needed only to build engines
+};
+TensorRtFiles& TrtFiles() {
+    static TensorRtFiles f;
+    return f;
+}
+
+// Path as the user writes it.
+std::string ShownPath(fs::path p) { return PathToUtf8(p.make_preferred()); }
+
 // The filter links TensorRT with delay loading, so a missing TensorRT never stops filmfi.ax from
 // loading. The DLLs are loaded here by full path; the delay-load helper then finds them by name.
 // The builder resource DLL for this GPU is loaded too: TensorRT looks it up by name only.
 bool LoadTensorRt(std::string* err) {
-    static std::mutex mu;
-    static int result = -1;
-    static std::string error;
+    auto& [mu, result, error, notice, no_builder] = TrtFiles();
     std::lock_guard<std::mutex> lock(mu);
     if (result < 0) {
         const fs::path dir = TensorRtDir();
         result = 1;
         for (const char* name : {"nvinfer_10.dll", "nvonnxparser_10.dll"}) {
             if (!LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
-                error = "cannot load " + PathToUtf8(dir / name) + " (error " + std::to_string(GetLastError()) + ")";
+                const DWORD code = GetLastError();
+                error = "cannot load " + PathToUtf8(dir / name) + " (error " + std::to_string(code) + ")";
+                notice = std::string(name) +
+                         (Exists(dir / name) ? " cannot be loaded (error " + std::to_string(code) + ")" : std::string(" is missing")) +
+                         "\nFolder: " + ShownPath(dir);
                 result = 0;
                 break;
             }
@@ -96,6 +116,8 @@ bool LoadTensorRt(std::string* err) {
             cudaDeviceProp p{};
             if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
                 const std::string sm = "nvinfer_builder_resource_sm" + std::to_string(p.major) + std::to_string(p.minor) + "_10.dll";
+                if (!Exists(dir / sm))
+                    no_builder = sm + " is missing\nFolder: " + ShownPath(dir);
                 for (const std::string& name : {sm, std::string("nvinfer_builder_resource_ptx_10.dll")})
                     if (Exists(dir / name)) LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
             } else {
@@ -107,6 +129,25 @@ bool LoadTensorRt(std::string* err) {
     }
     if (!result && err) *err = error;
     return result == 1;
+}
+
+// A reason in one line, for the log and the property page.
+std::string OneLine(std::string s) {
+    if (const size_t p = s.find('\n'); p != std::string::npos) s.replace(p, 1, ". ");
+    return s;
+}
+
+std::string ModelsMissing() { return "ifrnetl_enc.onnx or ifrnetl_flow.onnx is missing\nFolder: " + ShownPath(ModelDir()); }
+
+// Reason of an error while loading that another attempt cannot help, empty for the others.
+std::string FinalReason(const std::exception& e) {
+    const auto* core = dynamic_cast<const CoreError*>(&e);
+    const ErrorKind kind = core ? core->kind : ErrorKind::Other;
+    if (kind == ErrorKind::Storage) return "the engine folder is full or not writable\nFolder: " + ShownPath(EngineDir());
+    TensorRtFiles& f = TrtFiles();
+    std::lock_guard<std::mutex> lock(f.mu);
+    if (!f.notice.empty()) return f.notice;
+    return kind == ErrorKind::Build ? f.no_builder : std::string();
 }
 
 }  // namespace
@@ -174,8 +215,8 @@ DWORD WINAPI PrebuildThread(void*) {
         std::lock_guard<std::mutex> lock(ps.mu);
         todo = ps.todo;
     }
-    std::string err;
-    if (!LoadTensorRt(&err)) {
+    std::string err = OneLine(GpuProblem());
+    if (!err.empty() || !LoadTensorRt(&err)) {
         std::lock_guard<std::mutex> lock(ps.mu);
         ps.st.error = err;
         todo.clear();
@@ -191,7 +232,6 @@ DWORD WINAPI PrebuildThread(void*) {
             ps.st.progress = 0;
         }
         try {
-            if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) throw CoreError("model files not found");
             cfg.build.progress = [&ps](double f) {
                 std::lock_guard<std::mutex> lock(ps.mu);
                 ps.st.progress = f;
@@ -202,7 +242,8 @@ DWORD WINAPI PrebuildThread(void*) {
         } catch (const std::exception& e) {
             Log("engine prebuild: %s failed: %s", name.c_str(), e.what());
             std::lock_guard<std::mutex> lock(ps.mu);
-            ps.st.error = name + ": " + e.what();
+            const std::string reason = OneLine(HaveModels(cfg.enc_onnx, cfg.flow_onnx) ? FinalReason(e) : ModelsMissing());
+            ps.st.error = reason.empty() ? name + ": " + e.what() : reason;
         }
         std::lock_guard<std::mutex> lock(ps.mu);
         ps.st.done = static_cast<int>(i) + 1;
@@ -288,11 +329,40 @@ void Interpolator::Shutdown() {
     Reset();
 }
 
-void Interpolator::Fail(const char* what, const char* msg) {
-    Log("interpolation off: %s: %s", what, msg);
+void Interpolator::Fail(const char* what, const std::exception& e) {
+    const auto* core = dynamic_cast<const CoreError*>(&e);
+    const ErrorKind kind = core ? core->kind : ErrorKind::Other;
+    const bool loading = std::strcmp(what, "engine") == 0;
+    if (cancel_) return Fail(what, e.what());
+    if (loading)
+        if (const std::string reason = FinalReason(e); !reason.empty()) return Fail(what, e.what(), reason);
+    // Tried again: a failed load after some seconds, an error during playback at the next seek.
+    const bool last = failures_ + 1 > kMaxRetries;
+    std::string text;
+    if (loading) {
+        if (last)
+            text = kind == ErrorKind::Memory
+                       ? "not enough free video memory\nClose other programs or choose a smaller network"
+                       : "the motion network could not be loaded\nThe FilmFI settings show the error";
+    } else {
+        text = std::string(kind == ErrorKind::Memory ? "not enough free video memory" : "GPU error") +
+               (last ? "\nOpen the video again to retry" : "\nJump to another position to retry");
+    }
+    Fail(what, e.what(), text, true);
+}
+
+std::string Interpolator::Notice() const {
+    std::lock_guard<std::mutex> lock(err_mu_);
+    // Mode off needs the core as well: it finds the cuts for the even blending of the film frames.
+    const char* begin = mode_ == Mode::Off ? (stopped_ ? "FilmFI: blending of the film frames stopped, " : "FilmFI: the film frames cannot be blended, ")
+                                           : (stopped_ ? "FilmFI: interpolation stopped, " : "FilmFI: no interpolation, ");
+    return begin + notice_;
+}
+
+void Interpolator::Fail(const char* what, const std::string& msg, const std::string& reason, bool retry) {
+    Log("interpolation off: %s: %s", what, msg.c_str());
     load_failed_ = std::strcmp(what, "engine") == 0;
-    if ((load_failed_ && !cancel_) || std::strcmp(what, "push") == 0 || std::strcmp(what, "render") == 0 ||
-        std::strcmp(what, "blend") == 0) {
+    if (retry) {
         can_retry_ = true;
         ++failures_;
         failed_at_ = GetTickCount64();
@@ -300,7 +370,13 @@ void Interpolator::Fail(const char* what, const char* msg) {
     }
     {
         std::lock_guard<std::mutex> lock(err_mu_);
-        last_error_ = std::string(what) + ": " + msg;
+        // For the property page: the reason as in the picture; where that is only general (retry), the
+        // technical message follows. The log always has the latter.
+        const std::string general = reason.empty() ? what : reason.substr(0, reason.find('\n'));
+        last_error_ = reason.empty() || retry ? general + ": " + msg : OneLine(reason);
+        notice_ = reason;
+        stopped_ = retry && !load_failed_;
+        notice_id_ = reason.empty() ? 0 : ++notice_count_;
     }
     state_ = State::Failed;
 }
@@ -397,19 +473,24 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     else if (f.fast_res > 0)
         Log("interpolation: very fast motion at the set resolution (not above it)");
     if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) {
-        Fail("configure", (prefix + " model files not found in " + PathToUtf8(models)).c_str());
+        Fail("configure", prefix + " model files not found in " + PathToUtf8(models),
+             ModelsMissing());
         return false;
     }
     state_ = State::Loading;
     loader_ = std::thread([this, cfg] {
         try {
+            if (!GpuProblem().empty()) {
+                Fail("GPU", OneLine(GpuProblem()), GpuProblem());
+                return;
+            }
             std::string err;
             if (!LoadTensorRt(&err)) throw CoreError(err);
-            // Tests: FILMFI_TEST_FAIL_LOAD=n makes the first n loads fail.
+            // Tests: FILMFI_TEST_FAIL_LOAD=n makes the first n loads fail like too little video memory.
             static int loads = 0;
             wchar_t buf[32];
             if (GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_LOAD", buf, 32) && ++loads <= _wtol(buf))
-                throw CoreError("test failure (FILMFI_TEST_FAIL_LOAD)");
+                throw CoreError(ErrorKind::Memory, "test failure (FILMFI_TEST_FAIL_LOAD)");
             const auto t0 = GetTickCount64();
             auto core = std::make_unique<FilmCore>();
             core->Init(cfg, [](const std::string& m) { Log("%s", m.c_str()); });
@@ -418,7 +499,7 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
             Log("interpolation ready after %.1f s", (GetTickCount64() - t0) / 1000.0);
             state_ = State::Ready;
         } catch (const std::exception& e) {
-            Fail("engine", e.what());
+            Fail("engine", e);
         }
     });
     return true;
@@ -519,7 +600,7 @@ int64_t Interpolator::Push(uint64_t seq, const uint8_t* frame, int width, int he
         Reset();
         return -2;
     } catch (const std::exception& e) {
-        Fail("push", e.what());
+        Fail("push", e);
         return -2;
     }
 }
@@ -542,7 +623,7 @@ bool Interpolator::Decided(int64_t pair, Decision* d) {
         try {
             cam = core_->Camera(p->slot);
         } catch (const std::exception& e) {
-            Fail("render", e.what());
+            Fail("render", e);
             return false;
         }
         Log("pair %lld%s: raw %.4f warp %.4f ratio %.3f hist %.4f motion p50 %.5f p95 %.5f%s camera %.2f -> "
@@ -562,7 +643,7 @@ bool Interpolator::Render(int64_t pair, double t, uint8_t* dst, int stride) {
         core_->Download(dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
         return true;
     } catch (const std::exception& e) {
-        Fail("render", e.what());
+        Fail("render", e);
         return false;
     }
 }
@@ -580,7 +661,7 @@ bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, uint8_t* dst
         core_->Download(dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
         return true;
     } catch (const std::exception& e) {
-        Fail("blend", e.what());
+        Fail("blend", e);
         return false;
     }
 }
@@ -593,7 +674,7 @@ bool Interpolator::RenderSource(uint64_t seq, uint8_t* dst, int stride) {
             core_->DownloadFrame(i, dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
             return true;
         } catch (const std::exception& e) {
-            Fail("render", e.what());
+            Fail("render", e);
             return false;
         }
     }
