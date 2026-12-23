@@ -1248,6 +1248,28 @@ void FilmFIFilter::SendOutput(IMediaSample* out) {
     }
 }
 
+// Source frames show the progress while an engine is being built, and for some seconds
+// why there is no interpolation after an error.
+void FilmFIFilter::DrawOverlay(BYTE* frame) {
+    if (const double progress = interp_.BuildProgress(); progress >= 0) {
+        wchar_t buf[160];
+        swprintf_s(buf, L"FilmFI: preparing the motion network for this video size (first use only)  %d %%",
+                   static_cast<int>((std::clamp)(progress, 0.0, 1.0) * 100.0));
+        overlay_.Draw(frame, out_fmt_, out_fmt_.height, transfer_, buf, progress);
+    } else if (const uint64_t id = interp_.NoticeId()) {
+        if (id != notice_id_) {
+            const std::string s = interp_.Notice();
+            notice_.resize(s.size());
+            notice_.resize(MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), notice_.data(),
+                                               static_cast<int>(notice_.size())));
+            notice_id_ = id;
+            notice_until_ = GetTickCount64() + kNoticeMs;
+        }
+        if (GetTickCount64() < notice_until_)
+            overlay_.Draw(frame, out_fmt_, out_fmt_.height, transfer_, notice_, -1.0);
+    }
+}
+
 void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     const bool pass = sched_.pass_through();
     // Pass-through keeps the source frame's own times and flags unchanged.
@@ -1259,10 +1281,7 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     const double t0 = NowMs();
     CopyFrame(src_ptr, src.fmt, dst_ptr, out_fmt_);
     t_copy_.Add(NowMs() - t0);
-    // While an engine is being built, the source frames show its progress.
-    if (!pass)
-        if (const double progress = interp_.BuildProgress(); progress >= 0)
-            overlay_.Draw(dst_ptr, out_fmt_, out_fmt_.height, transfer_, progress);
+    if (!pass) DrawOverlay(dst_ptr);
     CopySideData(src.sample, out);
     if (pass) {
         out->SetSyncPoint(src.sample->IsSyncPoint() == S_OK ? TRUE : FALSE);

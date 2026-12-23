@@ -90,6 +90,11 @@ public:
     std::string last_error() const;
     // Progress of a running engine build, 0..1; -1 if no engine is being built.
     double BuildProgress() const { return state_.load() == State::Loading ? build_progress_.load() : -1.0; }
+    // Message for the picture while interpolation is off because of an error: one or two lines of
+    // UTF-8 text. NoticeId is 0 without a message (also while another attempt is due), and new for
+    // every message. Notice: output thread only.
+    uint64_t NoticeId() const { return state_.load() == State::Failed ? notice_id_.load() : 0; }
+    std::string Notice() const;
     int network_width() const { return net_w_; }
     // Network resolution of the fast-motion set (relative to this frame size), 0 if none.
     double fast_res() const { return fast_res_; }
@@ -127,7 +132,9 @@ public:
 
 private:
     void Shutdown();
-    void Fail(const char* what, const char* msg);
+    // Interpolation off. reason: for the picture (see Notice), empty: no message; retry: Configure tries again.
+    void Fail(const char* what, const std::string& msg, const std::string& reason = {}, bool retry = false);
+    void Fail(const char* what, const std::exception& e);
     struct PairInfo;
     const PairInfo* FindPair(int64_t pair) const;
     struct Uploaded {
@@ -158,6 +165,10 @@ private:
     bool final_ = false;              // Finish() called
     mutable std::mutex err_mu_;
     std::string last_error_;
+    std::string notice_;             // reason, without the beginning that Notice() adds
+    bool stopped_ = false;           // the error came during playback, not while loading
+    std::atomic<uint64_t> notice_id_{0};
+    uint64_t notice_count_ = 0;
     int net_w_ = 0, net_h_ = 0;
     long fail_after_ = 0, pushes_ = 0;
     static constexpr int kMaxRetries = 2;

@@ -262,7 +262,12 @@ private:
     uint64_t blended_ = 0;     // output frames blended from two film frames (very fast motion)
     uint64_t held_back_ = 0;   // output frames between source frames shown as a source frame (mode, cuts)
     Interpolator interp_;
-    BuildOverlay overlay_;           // engine build progress drawn into the frames
+    void DrawOverlay(BYTE* frame);
+    BuildOverlay overlay_;           // engine build progress or error message drawn into the frames
+    std::wstring notice_;            // the interpolator's error message
+    uint64_t notice_id_ = 0;
+    static constexpr uint64_t kNoticeMs = 15'000;
+    uint64_t notice_until_ = 0;      // GetTickCount64
     Transfer transfer_ = Transfer::SDR;
     std::deque<PendingPair> pending_;
     std::shared_ptr<HeldFrame> last_held_;

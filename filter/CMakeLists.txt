@@ -62,6 +62,7 @@ add_library(filmfi_filter STATIC
     src/side_data.cpp src/side_data.h
     src/build_overlay.cpp src/build_overlay.h
     src/display_rate.cpp src/display_rate.h
+    src/gpu_check.cpp src/gpu_check.h
     src/scheduler.cpp src/scheduler.h
     src/interpolator.cpp src/interpolator.h
     src/policy.cpp src/policy.h

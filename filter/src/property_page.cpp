@@ -234,12 +234,15 @@ void FilmFIPropertyPage::UpdateStatus() {
                             L"playback is not at normal speed.\n", st.display_hz, st.source_fps);
         }
         text += buf;
+        // The reason first: the counters below are of no use then, and the field is small.
+        const bool failed = st.engine == 3 && st.message[0];
+        if (failed) text += std::wstring(L"Off after an error: ") + st.message + L"\n";
         swprintf_s(buf, L"Frame %dx%d. Interpolation: %s, strength %s, network IFRNet-L %.4g = %dx%d.\n", st.width, st.height,
                    st.engine == 1 && st.build_progress >= 0 ? L"building the engines for this size" : EngineName(st.engine),
                    StrengthLabel(st.mode == 0 ? 0 : SliderPos(Mode::Custom, st.strength)).c_str(),
                    st.network_res, st.net_width, st.net_height);
         text += buf;
-        if (st.fast_res > 0) {
+        if (!failed && st.fast_res > 0) {
             swprintf_s(buf, L"Very fast motion at %.4g: %llu of %llu pairs.\n", st.fast_res, st.fast_pairs, st.pairs);
             text += buf;
         }
@@ -249,15 +252,16 @@ void FilmFIPropertyPage::UpdateStatus() {
                        st.build_progress * 100.0);
             text += buf;
         }
-        swprintf_s(buf, L"Output frames: %llu; interpolated %llu, blended %llu; between source frames but shown "
-                        L"as a source frame (cuts, failed pairs) %llu.\n",
-                   st.delivered, st.interpolated, st.blended, st.held_back);
-        text += buf;
-        swprintf_s(buf, L"Mean GPU step times: upload + analysis %.1f ms per source frame, intermediate frame "
-                        L"%.1f ms, source frame %.1f ms.\n",
-                   st.ms_push, st.ms_render, st.ms_source);
-        text += buf;
-        if (st.message[0]) text += std::wstring(L"Last error: ") + st.message + L"\n";
+        if (!failed) {
+            swprintf_s(buf, L"Output frames: %llu; interpolated %llu, blended %llu; between source frames but shown "
+                            L"as a source frame (cuts, failed pairs) %llu.\n",
+                       st.delivered, st.interpolated, st.blended, st.held_back);
+            text += buf;
+            swprintf_s(buf, L"Mean GPU step times: upload + analysis %.1f ms per source frame, intermediate frame "
+                            L"%.1f ms, source frame %.1f ms.\n",
+                       st.ms_push, st.ms_render, st.ms_source);
+            text += buf;
+        }
     }
     // Engines built ahead of playback ("Build engines now").
     auto wide = [](const std::string& s) {
@@ -272,8 +276,10 @@ void FilmFIPropertyPage::UpdateStatus() {
         text += L".";
     } else if (pb.total > 0) {
         // The error can be long (all messages of the ONNX parser): no fixed buffer.
-        text += L"Engines built for " + std::to_wstring(pb.total) + L" sizes";
-        if (!pb.error.empty()) text += L"; error: " + wide(pb.error.substr(0, 1000));
+        if (pb.error.empty())
+            text += L"Engines built for " + std::to_wstring(pb.total) + L" sizes";
+        else
+            text += L"Not all engines were built: " + wide(pb.error.substr(0, 1000));
         text += L".";
     } else if (!(status_ && st.streaming)) {
         text += L"\"Build engines now\" prepares the network setting above for UHD and FHD (16:9 and wider), "

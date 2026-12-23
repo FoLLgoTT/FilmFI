@@ -4,11 +4,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cwchar>
 
 namespace filmfi {
 
-void BuildOverlay::RenderText(const std::wstring& text, int width, int height) {
+void BuildOverlay::RenderText(const std::wstring& text, int width, int height, int lines) {
     if (text == text_ && width == mask_w_ && height == mask_h_) return;
     text_ = text;
     mask_w_ = width;
@@ -32,14 +31,21 @@ void BuildOverlay::RenderText(const std::wstring& text, int width, int height) {
         return;
     }
     HGDIOBJ old_bmp = SelectObject(dc, bmp);
-    HFONT font = CreateFontW(-(height * 3 / 4), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    HFONT font = CreateFontW(-(height / lines * 3 / 4), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     HGDIOBJ old_font = SelectObject(dc, font);
     RECT r{0, 0, width, height};
     FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
     SetTextColor(dc, RGB(255, 255, 255));
     SetBkMode(dc, TRANSPARENT);
-    DrawTextW(dc, text.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    size_t from = 0;
+    for (int i = 0; i < lines; ++i) {
+        const size_t to = (std::min)(text.find(L'\n', from), text.size());
+        RECT line{0, height / lines * i, width, height / lines * (i + 1)};
+        DrawTextW(dc, text.c_str() + from, static_cast<int>(to - from), &line,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        from = (std::min)(to + 1, text.size());
+    }
     GdiFlush();
     const auto* px = static_cast<const uint8_t*>(bits);
     for (size_t i = 0; i < mask_.size(); ++i) mask_[i] = px[i * 4 + 1];  // green channel = coverage
@@ -50,7 +56,8 @@ void BuildOverlay::RenderText(const std::wstring& text, int width, int height) {
     DeleteDC(dc);
 }
 
-void BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, Transfer transfer, double progress) {
+void BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, Transfer transfer,
+                        const std::wstring& text, double progress) {
     if (!frame || !f.valid || f.planar_420_vu || f.width < 320 || visible_height < 240) return;
     const bool wide = f.bytes_per_px == 2;  // P010/P016: 16-bit samples, 10-bit values in the top bits
     // Levels as 10-bit limited-range codes: black 64, text and bar white, panel darkening.
@@ -63,19 +70,19 @@ void BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, T
     const double kBlack = 64, kNeutral = 512, kDim = 0.3;
 
     const int W = f.width, H = visible_height;
-    const int text_h = (std::max)(20, W / 60) & ~1;
-    const int bar_h = (std::max)(6, W / 240) & ~1;
-    const int pad = text_h / 3 & ~1;
-    const int panel_w = (W * 6 / 10) & ~1;
-    const int panel_h = (text_h + bar_h + 3 * pad) & ~1;
+    const bool bar = progress >= 0;
+    const int lines = 1 + static_cast<int>(std::count(text.begin(), text.end(), L'\n'));
+    const int text_h = ((std::max)(20, W / 60) & ~1) * lines;
+    const int bar_h = bar ? (std::max)(6, W / 240) & ~1 : 0;
+    const int pad = text_h / lines / 3 & ~1;
+    // 60 % of the width; more in small videos, where the text has a minimum size.
+    const int panel_w = (std::min)(W * 95 / 100, (std::max)(W * 6 / 10, text_h / lines * 36)) & ~1;
+    const int panel_h = (text_h + bar_h + (bar ? 3 : 2) * pad) & ~1;
     const int x0 = ((W - panel_w) / 2) & ~1;
     const int y0 = (H - H / 12 - panel_h) & ~1;
     if (y0 < 0) return;
 
-    const int pct = static_cast<int>(std::floor((std::clamp)(progress, 0.0, 1.0) * 100.0));
-    wchar_t buf[160];
-    swprintf_s(buf, L"FilmFI: preparing the motion network for this video size (first use only)  %d %%", pct);
-    RenderText(buf, panel_w - 2 * pad, text_h);
+    RenderText(text, panel_w - 2 * pad, text_h, lines);
 
     const int bar_x0 = x0 + pad, bar_x1 = x0 + panel_w - pad;
     const int bar_y0 = y0 + 2 * pad + text_h, bar_y1 = bar_y0 + bar_h;
