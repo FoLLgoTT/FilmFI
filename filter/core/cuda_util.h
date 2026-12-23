@@ -36,7 +36,10 @@ inline void CudaCheck(cudaError_t e, const char* what, const char* file, int lin
     }
 }
 
-#define FILMFI_CUDA(x) ::filmfi::CudaCheck((x), #x, __FILE__, __LINE__)
+#ifndef FILMFI_FILE  // kernels.cu sets it: the CUDA compiler writes the full path of this computer
+#define FILMFI_FILE __FILE__
+#endif
+#define FILMFI_CUDA(x) ::filmfi::CudaCheck((x), #x, FILMFI_FILE, __LINE__)
 
 // Device memory for n elements of T (not initialised).
 template <typename T>

@@ -150,6 +150,47 @@ static std::vector<char> ReadFile(const std::string& path) {
     return std::vector<char>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
+// Own temp name per write: two builds of the same engine (the dialog's "build now" while a player
+// builds, two players) wrote the same .tmp before and could interleave (review 21 Dec 2026).
+static std::string TempName(const std::string& path) {
+    return path + "." +
+           std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) ^
+                          static_cast<size_t>(std::chrono::steady_clock::now().time_since_epoch().count())) +
+           ".tmp";
+}
+
+// The compiled GPU code next to the engine only saves time: no error here may stop the loading.
+static void LoadCache(IRuntimeCache& cache, const std::string& path, const LogFn& log) {
+    std::error_code ec;
+    if (!std::filesystem::exists(PathFromUtf8(path), ec)) return;
+    try {
+        const std::vector<char> data = ReadFile(path);
+        if (!data.empty() && cache.deserialize(data.data(), data.size())) return;
+        if (log) log("GPU code in " + path + " does not fit, compiling it again");
+    } catch (const std::exception& e) {
+        if (log) log(std::string("GPU code not loaded, compiling it again: ") + e.what());
+    }
+}
+
+// Through a temp file, so that no other player reads a half-written one.
+static void SaveCache(IRuntimeCache& cache, const std::string& path, const LogFn& log) {
+    try {
+        const TrtPtr<IHostMemory> data(cache.serialize());
+        if (!data) return;
+        const std::filesystem::path tmp = PathFromUtf8(TempName(path));
+        std::ofstream f(tmp, std::ios::binary);
+        f.write(static_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
+        f.close();  // the last block is written here
+        std::error_code ec;
+        if (f) std::filesystem::rename(tmp, PathFromUtf8(path), ec);
+        if (f && !ec) return;
+        std::filesystem::remove(tmp, ec);
+        if (log) log("GPU code not saved: cannot write " + path);
+    } catch (const std::exception& e) {
+        if (log) log(std::string("GPU code not saved: ") + e.what());
+    }
+}
+
 // The engine folder must take the engine: checked before the build.
 static void CheckEngineFolder(const std::filesystem::path& dir, const std::string& temp_name) {
     constexpr uintmax_t kNeeded = 100u << 20;  // an engine has about 40 MB
@@ -172,12 +213,7 @@ void TrtEngine::Build(const std::string& onnx_path, const std::string& engine_pa
     Logger& logger = Logger::Get();
     logger.Set(log);
     const std::filesystem::path engine_file = PathFromUtf8(engine_path);
-    // Own temp name per build: two builds of the same engine (the dialog's "build now" while a
-    // player builds, two players) wrote the same .tmp before and could interleave (review 21 Dec 2026).
-    const std::string tmp = engine_path + "." +
-                            std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) ^
-                                           static_cast<size_t>(std::chrono::steady_clock::now().time_since_epoch().count())) +
-                            ".tmp";
+    const std::string tmp = TempName(engine_path);
     CheckEngineFolder(engine_file.parent_path(), tmp);
     TrtPtr<IBuilder> builder(createInferBuilder(logger));
     if (!builder) throw CoreError(ErrorKind::Build, "TensorRT: createInferBuilder failed");
@@ -293,23 +329,14 @@ void TrtEngine::LoadOrBuild(const std::string& onnx_path, const std::string& eng
     // The GPU code is compiled here (a few seconds), and kept next to the engine for the next start.
     TrtPtr<IRuntimeConfig> rt(engine_->createRuntimeConfig());
     if (!rt) throw CoreError("TensorRT: createRuntimeConfig failed");
-    const std::filesystem::path cache_file = PathFromUtf8(engine_path + ".cache");
     cache_ = rt->createRuntimeCache();
     if (cache_) {
-        if (std::filesystem::exists(cache_file)) {
-            const std::vector<char> data = ReadFile(engine_path + ".cache");
-            if (!data.empty()) cache_->deserialize(data.data(), data.size());  // rejected if it does not fit: compiled anew
-        }
+        LoadCache(*cache_, engine_path + ".cache", log);
         rt->setRuntimeCache(*cache_);
     }
     rt->setCudaGraphStrategy(CudaGraphStrategy::kDISABLED);  // Enqueue captures its own graphs
     ctx_ = engine_->createExecutionContext(rt.get());
-    if (ctx_ && cache_ && cache_->hasUnserializedChanges()) {
-        if (TrtPtr<IHostMemory> data(cache_->serialize()); data) {
-            std::ofstream f(cache_file, std::ios::binary);
-            f.write(static_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
-        }
-    }
+    if (ctx_ && cache_ && cache_->hasUnserializedChanges()) SaveCache(*cache_, engine_path + ".cache", log);
     if (!ctx_) throw CoreError(ErrorKind::Memory, "TensorRT: createExecutionContext failed");
 }
 

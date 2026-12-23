@@ -1,0 +1,5 @@
+// Generated from version.h.in; the version is set in filter/CMakeLists.txt.
+#pragma once
+#define FILMFI_VERSION_NUMBERS @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@FILMFI_VERSION_PATCH@,0
+#define FILMFI_VERSION_STRING "@PROJECT_VERSION@"
+#define FILMFI_PAGE_HEADING "FilmFI @PROJECT_VERSION@ - Settings"  // the resource compiler joins no strings

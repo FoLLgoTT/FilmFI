@@ -3,6 +3,7 @@
 //   avg_pool2d                          -> box average in YuvToNetKernel
 //   F.interpolate(bilinear, ac=False)   -> UpsampleFm
 //   F.grid_sample(bilinear, border, ac=True) via ops.backwarp -> SampleCoord/Bilinear
+#define FILMFI_FILE "kernels.cu"
 #include "kernels.h"
 #include "cuda_util.h"
 

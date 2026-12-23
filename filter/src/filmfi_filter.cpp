@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "side_data.h"
+#include "version.h"
 
 // Subtypes not in older SDK headers.
 // {3231564E-0000-0010-8000-00AA00389B71}
@@ -735,8 +736,8 @@ HRESULT FilmFIFilter::EndFlush() {
 HRESULT FilmFIFilter::StartStreaming() {
     StopStreaming();
     ReloadSettings();
-    Log("start: mode %s, network setting %.4g%s, max %.0f fps", ModeName(settings_.mode), settings_.network_res,
-        settings_.double_fhd ? " (FHD doubled)" : "", settings_.max_fps);
+    Log("start: FilmFI " FILMFI_VERSION_STRING ", mode %s, network setting %.4g%s, max %.0f fps",
+        ModeName(settings_.mode), settings_.network_res, settings_.double_fhd ? " (FHD doubled)" : "", settings_.max_fps);
     bool pass = true;
     UpdateRenderTarget();
     const Rational refresh = TargetRefresh();
