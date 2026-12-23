@@ -8,7 +8,8 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | Setting | Registry value | Environment override | Meaning |
 |---|---|---|---|
 | Strength (slider: Off, 5% to 95%, Maximum) | `Mode`: `off` or `custom` with `CustomStrength` 0.05–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default 60%; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
-| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | network width = setting × 3840 pixels, at most the source width (0.25: 960 for UHD and FHD). Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
+| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | network size relative to the format: network width = setting × 3840 pixels for UHD, setting × 1920 for FHD and smaller, doubled by the next option (on by default); at most the source width. Up to 1920x1080 counts as FHD, everything above (e.g. 2560x1440) as UHD. Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
+| Double the network size for FHD and smaller | `DoubleFhdNetwork` | `FILMFI_DOUBLE_FHD` (`0`/`1`) | on by default: FHD and smaller get the network of UHD at the same setting (0.25: 960 pixels wide for both), so both share the engines. Off: half of that, for less GPU load |
 | Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
 | Stable pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
 | Fewer smears | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | see "Motion-adaptive network resolution" |
@@ -71,19 +72,30 @@ repeats frames).
 
 Models: `python/export_onnx.py` writes `ifrnetl_enc.onnx` (encoder; IFRNet's four feature levels
 packed into one tensor) and `ifrnetl_flow.onnx` (decoder at t = 0.5, returns flows and mask). Width
-and height are open in both. The filter sets them when it builds the engines (source size ×
-resolution, rounded up to a multiple of 16), so every video size works and the engines have fixed
-sizes (same speed and quality as with one model per size; measured 23 Dec 2026).
+and height are open in both. The filter sets them when it builds the engines, so every video size
+works and the engines have fixed sizes (same speed and quality as with one model per size; measured
+23 Dec 2026).
+
+The engine size is the network size (source size × resolution) rounded up to a multiple of 16, with
+the height filled up to 16:9 (black). At the default, UHD and FHD use 960x544, for every video from
+16:9 to the widest, so videos with cropped black bars need no engines of their own; they take the
+GPU time of 16:9. Against engines of the exact size, the bottom twelfth of the picture lost 0.06 dB
+on average at 2.40:1 and 0.18 dB at 2.76:1 (71 frame pairs, middle frame only, 23 Dec 2026). Known
+limit: on vertical camera moves the still black area disturbs the motion in the bottom rows
+(synthetic pans: 10 to 15 dB lower in the last 8 rows). The width is not filled up: with 4:3 the
+right edge got worse. 4:3 and DVD get their own engines, and so do DCI 4K (4096 pixels wide:
+1024x576) and, above the setting 0.25, 1280x720 (the network is at most as wide as the video).
 
 Engines are built by TensorRT on the user's machine on the first use of a size (2–4 minutes; fp16,
 the grid-sample coordinate path pinned to fp32). Meanwhile the filter shows the source frames with
 a progress panel, and the property page shows a progress bar. "Build engines now" on the page (or
-`filmfi_graphtest prebuild <setting> [<fast 0|1>]`) builds the usual sizes (UHD and FHD, 16:9 and
-2.40:1) ahead. Engine file names carry the network size, the TensorRT version, the GPU and a stamp of the ONNX file,
-so a new driver, GPU or model gets new engines. After a build, engines of
+`filmfi_graphtest prebuild <setting> [<fast 0|1>] [<double FHD 0|1>]`) builds them ahead for UHD and
+FHD, 16:9 and wider. Engine file names carry the network size, the TensorRT version, the GPU and a
+stamp of the ONNX file, so a new TensorRT, GPU or model gets new engines. After a build, engines of
 earlier models are deleted from the cache (about 40 MB per size each). To compare two model folders
-(`FILMFI_MODELS`), give each its own `FILMFI_ENGINES`, otherwise they delete each other's engines. An engine that cannot be loaded is renamed to
-`.bad` and built again once (not if the load failed for lack of video memory).
+(`FILMFI_MODELS`), give each its own `FILMFI_ENGINES`, otherwise they delete each other's engines.
+An engine that cannot be loaded is renamed to `.bad` and built again once (not if the load failed
+for lack of video memory).
 
 ## Tests
 
@@ -206,15 +218,15 @@ histogram correlation, median and 95th percentile of the motion.
 
 IFRNet searches motion over a limited range in network pixels. At a high network resolution very
 fast motion spans many network pixels and is partly missed, which leaves smears and wavy contours.
-The core therefore holds two network sets: the set resolution and 0.125 (FHD: 0.25). Every frame is
-encoded at both; the flow network runs per pair at the size `ResolutionSwitch` chooses
-(`src/policy.h`, port of `AdaptiveVFI` in `python/filmvfi/realtime.py`): to 0.125 when the motion's
-95th percentile exceeds 2.5 % of the width and the median motion is at least
-0.2 × that percentile (most of the picture moves); back after 3 pairs in a row below 1.8 %, and
-after a cut. The pair that triggers the switch is analysed a second time at 0.125 (one more run of the
-small flow network), so the first pair of a fast motion, often the first after a cut, is already
-clean. Thin objects standing still in front of racing terrain keep the set resolution,
-because the small network breaks them up.
+The core therefore holds two network sets: the set resolution and a small one, 480 pixels wide
+(0.125 of UHD, 0.25 of FHD), if the set one is larger. Every frame is encoded at both; the flow
+network runs per pair at the size `ResolutionSwitch` chooses (`src/policy.h`, port of `AdaptiveVFI`
+in `python/filmvfi/realtime.py`): to 0.125 when the motion's 95th percentile exceeds 2.5 % of the
+width and the median motion is at least 0.2 × that percentile (most of the picture moves); back
+after 3 pairs in a row below 1.8 %, and after a cut. The pair that triggers the switch is analysed a
+second time at 0.125 (one more run of the small flow network), so the first pair of a fast motion,
+often the first after a cut, is already clean. Thin objects standing still in front of racing
+terrain keep the set resolution, because the small network breaks them up.
 
 ### Camera-motion fit
 

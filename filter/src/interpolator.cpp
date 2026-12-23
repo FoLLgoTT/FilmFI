@@ -33,8 +33,6 @@ const char* MatrixName(Matrix m) {
 
 namespace {
 
-constexpr int kPadMultiple = 16;    // IFRNet needs multiples of 16 (its encoder works down to 1/16)
-
 fs::path ModuleDir() {
     HMODULE h = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -113,16 +111,22 @@ bool LoadTensorRt(std::string* err) {
 
 }  // namespace
 
+bool StreamFormat::SameCore(const StreamFormat& o) const {
+    return width == o.width && height == o.height && nv12 == o.nv12 && fast_res == o.fast_res &&
+           FrameNetworkRes(width, height, network_res, double_fhd) ==
+               FrameNetworkRes(o.width, o.height, o.network_res, o.double_fhd);
+}
+
 // Encoder and flow model files exist.
 static bool HaveModels(const std::string& enc, const std::string& flow) {
     return Exists(PathFromUtf8(enc)) && Exists(PathFromUtf8(flow));
 }
 
 CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size, std::string* fast_size) {
-    const double res = FrameNetworkRes(f.width, f.height, f.network_res);
+    const double res = FrameNetworkRes(f.width, f.height, f.network_res, f.double_fhd);
     const auto sized = [&](double r) {
-        return std::to_string(PaddedNetworkSize(f.width, r, kPadMultiple)) + "x" +
-               std::to_string(PaddedNetworkSize(f.height, r, kPadMultiple));
+        const NetSize s = EngineSize(f.width, f.height, r);
+        return std::to_string(s.w) + "x" + std::to_string(s.h);
     };
     *size = sized(res);
     const fs::path models = ModelDir();
@@ -139,7 +143,7 @@ CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size, st
     cfg.pairs = kPairSlots;
     // Second network set for very fast motion; only below the set resolution.
     if (f.fast_res > 0) {
-        const double fres = FrameNetworkRes(f.width, f.height, f.fast_res);
+        const double fres = NetworkWidthRes(f.width, f.height, f.fast_res);
         if (fres < res) {
             cfg.fast_res = fres;
             if (fast_size) *fast_size = sized(fres);
@@ -218,12 +222,12 @@ DWORD WINAPI PrebuildThread(void*) {
 
 }  // namespace
 
-bool Interpolator::StartPrebuild(double network_res, bool adaptive, int extra_width, int extra_height) {
+bool Interpolator::StartPrebuild(double network_res, bool double_fhd, bool adaptive, int extra_width, int extra_height) {
     PrebuildShared& ps = Prebuild();
     std::lock_guard<std::mutex> lock(ps.mu);
     if (ps.st.running) return false;
-    // The usual sizes (UHD and FHD, 16:9 and 2.40:1) and the playing video's; one entry per network size.
-    std::vector<std::pair<int, int>> sizes = {{3840, 2160}, {3840, 1600}, {1920, 1080}, {1920, 800}};
+    // UHD and FHD (16:9, which serves all wider pictures too) and the playing video's; one entry per engine size.
+    std::vector<std::pair<int, int>> sizes = {{3840, 2160}, {1920, 1080}};
     if (extra_width > 0 && extra_height > 0) sizes.insert(sizes.begin(), {extra_width & ~1, extra_height & ~1});
     std::vector<StreamFormat> todo;
     std::vector<std::string> seen;
@@ -232,6 +236,7 @@ bool Interpolator::StartPrebuild(double network_res, bool adaptive, int extra_wi
         f.width = w;
         f.height = h;
         f.network_res = network_res;
+        f.double_fhd = double_fhd;
         f.fast_res = adaptive ? kFastNetworkRes : 0.0;
         std::string size;
         std::string fast_size;

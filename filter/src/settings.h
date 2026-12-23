@@ -1,7 +1,7 @@
 // User settings of the filter, stored in the registry under HKCU\Software\FilmFI.
 // Environment variables override the stored values (tests, diagnostics):
 //   FILMFI_MODE (off/1-5/custom), FILMFI_CUSTOM (strength 0.05-1), FILMFI_NETWORK_RES, FILMFI_MAX_FPS, FILMFI_LOG (log file path),
-//   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1),
+//   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1), FILMFI_DOUBLE_FHD (0/1),
 //   FILMFI_FAST_BLEND (0/1).
 // The motion network is always IFRNet-L.
 // The filter reads the settings at every playback start, seek and new segment; the property page
@@ -21,7 +21,8 @@ constexpr int kMaxFpsCount = 3;
 
 struct Settings {
     Mode mode = Mode::Level3;
-    double network_res = 0.25; // network width relative to UHD width: 0.5, 0.375, 0.25 or 0.1875 (FHD: twice that)
+    double network_res = 0.25; // network size relative to UHD, or to FHD for FHD and smaller: 0.5, 0.375, 0.25 or 0.1875
+    bool double_fhd = true;    // twice network_res for FHD and smaller: the same network as UHD
     bool adaptive_res = true;  // very fast motion at kFastNetworkRes (fewer smears), see ResolutionSwitch
     double max_fps = 60.0;     // cap of the output rate: kMaxFpsChoices (the refresh rate divided by the smallest
                                // integer that keeps it at or below the cap, see CapRate)
@@ -48,8 +49,8 @@ struct Settings {
 // adaptive resolution (21 Dec 2026: no longer a setting of its own; a stored 0.125 becomes 0.1875).
 constexpr double kNetworkResolutions[] = {0.5, 0.375, 0.25, 0.1875};
 constexpr int kNetworkResolutionCount = 4;
-// Network resolution for very fast motion (adaptive_res; same scale as network_res, FHD: twice that).
-// Only used with a higher setting.
+// Network resolution for very fast motion (adaptive_res): relative to UHD width for every
+// format, i.e. 480 pixels wide. Only used if the set network is larger.
 constexpr double kFastNetworkRes = 0.125;
 
 }  // namespace filmfi

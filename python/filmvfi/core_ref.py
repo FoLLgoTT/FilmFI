@@ -25,6 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from .ops import backwarp
+from .ifrnet import net_size
 from .realtime import derive_flow_mask
 
 # (Kr, Kb) of the YCbCr matrices
@@ -64,7 +65,7 @@ def p010_to_net(y: np.ndarray, uv: np.ndarray, res: float, pw: int, ph: int, mat
         ys = F.avg_pool2d(yt, k)                   # (1,1,H/k,W/k)
         cs = F.avg_pool2d(uvt, k // 2) if k > 2 else uvt
     else:
-        size = (round(h * res), round(w * res))
+        size = (net_size(h, res), net_size(w, res))
         ys = F.interpolate(yt, size=size, mode="bilinear", align_corners=False, antialias=True)
         cs = F.interpolate(uvt, size=size, mode="bilinear", align_corners=False, antialias=True)
     yn = (ys - 64.0) / 876.0                       # limited range, 10 bit

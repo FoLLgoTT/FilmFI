@@ -27,8 +27,11 @@ std::wstring StrengthLabel(int pos) {
 }
 int StrengthSel(HWND dlg) { return static_cast<int>(SendDlgItemMessageW(dlg, IDC_STRENGTH, TBM_GETPOS, 0, 0)); }
 void ShowStrength(HWND dlg) { SetDlgItemTextW(dlg, IDC_STRENGTH_TEXT, StrengthLabel(StrengthSel(dlg)).c_str()); }
-const wchar_t* const kResNames[] = {L"0.5 (sharpest, needs a very fast GPU)", L"0.375 (sharper, needs a fast GPU)",
-                                    L"0.25 (default)", L"0.1875 (less GPU load)"};
+const wchar_t* const kResNames[] = {L"0.5 (UHD: 1920, FHD: 960 wide)", L"0.375 (UHD: 1440, FHD: 720 wide)",
+                                    L"0.25 (UHD: 960, FHD: 480 wide, default)", L"0.1875 (UHD: 720, FHD: 360 wide)"};
+// With the size for FHD doubled.
+const wchar_t* const kResNamesDouble[] = {L"0.5 (UHD and FHD: 1920 wide)", L"0.375 (UHD and FHD: 1440 wide)",
+                                          L"0.25 (UHD and FHD: 960 wide, default)", L"0.1875 (UHD and FHD: 720 wide)"};
 const wchar_t* const kMaxFpsNames[kMaxFpsCount] = {L"60 fps (default)", L"120 fps (fast GPU)", L"144 fps (very fast GPU)"};
 
 int Sel(HWND dlg, int id) { return static_cast<int>(SendDlgItemMessageW(dlg, id, CB_GETCURSEL, 0, 0)); }
@@ -40,10 +43,14 @@ void Fill(HWND dlg, int id, const wchar_t* const* items, int n, int sel) {
     SendMessageW(c, CB_SETCURSEL, sel, 0);
 }
 
+void FillRes(HWND dlg, int sel, bool double_fhd) {
+    Fill(dlg, IDC_NETWORK_RES, double_fhd ? kResNamesDouble : kResNames, kNetworkResolutionCount, sel);
+}
+
 
 std::wstring EnvOverrides() {
     std::wstring s;
-    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_FAST_BLEND"}) {
+    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND"}) {
         wchar_t buf[MAX_PATH];
         if (GetEnvironmentVariableW(name, buf, MAX_PATH)) {
             s += s.empty() ? L"Environment variables override these settings: " : L", ";
@@ -102,7 +109,8 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     int res_sel = 2;
     for (int i = 0; i < kNetworkResolutionCount; ++i)
         if (std::fabs(s.network_res - kNetworkResolutions[i]) < 1e-6) res_sel = i;
-    Fill(m_Dlg, IDC_NETWORK_RES, kResNames, kNetworkResolutionCount, res_sel);
+    FillRes(m_Dlg, res_sel, s.double_fhd);
+    CheckDlgButton(m_Dlg, IDC_DOUBLE_FHD, s.double_fhd ? BST_CHECKED : BST_UNCHECKED);
     int fps = 0;
     for (int i = 0; i < kMaxFpsCount; ++i)
         if (std::fabs(s.max_fps - kMaxFpsChoices[i]) < 0.01) fps = i;
@@ -133,6 +141,7 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     }
     const int res = Sel(m_Dlg, IDC_NETWORK_RES);
     if (res >= 0) s.network_res = kNetworkResolutions[res];
+    s.double_fhd = IsDlgButtonChecked(m_Dlg, IDC_DOUBLE_FHD) == BST_CHECKED;
     const int fps = Sel(m_Dlg, IDC_MAX_FPS);
     if (fps >= 0) s.max_fps = kMaxFpsChoices[fps];
     s.log = IsDlgButtonChecked(m_Dlg, IDC_LOG) == BST_CHECKED;
@@ -156,6 +165,11 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
     switch (msg) {
         case WM_COMMAND: {
             const int id = LOWORD(wparam), code = HIWORD(wparam);
+            if (id == IDC_DOUBLE_FHD && code == BN_CLICKED) {
+                FillRes(hwnd, Sel(hwnd, IDC_NETWORK_RES), IsDlgButtonChecked(hwnd, id) == BST_CHECKED);
+                SetDirty();
+                return TRUE;
+            }
             if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_CAMERA || id == IDC_FAST_BLEND))) {
                 SetDirty();
                 return TRUE;
@@ -167,12 +181,15 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
                 if (const int sel = Sel(hwnd, IDC_NETWORK_RES);
                     sel >= 0 && GetEnvironmentVariableW(L"FILMFI_NETWORK_RES", nullptr, 0) == 0)
                     res = kNetworkResolutions[sel];
+                bool double_fhd = stored.double_fhd;
+                if (GetEnvironmentVariableW(L"FILMFI_DOUBLE_FHD", nullptr, 0) == 0)
+                    double_fhd = IsDlgButtonChecked(hwnd, IDC_DOUBLE_FHD) == BST_CHECKED;
                 bool adaptive = stored.adaptive_res;
                 if (GetEnvironmentVariableW(L"FILMFI_ADAPTIVE_RES", nullptr, 0) == 0)
                     adaptive = IsDlgButtonChecked(hwnd, IDC_ADAPTIVE_RES) == BST_CHECKED;
                 FilmFIStatus st;
                 const bool playing = status_ && SUCCEEDED(status_->GetStatus(&st)) && st.streaming;
-                Interpolator::StartPrebuild(res, adaptive, playing ? st.width : 0, playing ? st.height : 0);
+                Interpolator::StartPrebuild(res, double_fhd, adaptive, playing ? st.width : 0, playing ? st.height : 0);
                 UpdateStatus();
                 return TRUE;
             }
@@ -259,7 +276,7 @@ void FilmFIPropertyPage::UpdateStatus() {
         if (!pb.error.empty()) text += L"; error: " + wide(pb.error.substr(0, 1000));
         text += L".";
     } else if (!(status_ && st.streaming)) {
-        text += L"\"Build engines now\" prepares the network setting above for UHD and FHD (16:9, 2.40:1), "
+        text += L"\"Build engines now\" prepares the network setting above for UHD and FHD (16:9 and wider), "
                 L"1-4 minutes per size.";
     }
     SetDlgItemTextW(m_Dlg, IDC_STATUS, text.c_str());

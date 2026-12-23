@@ -1239,12 +1239,12 @@ int wmain(int argc, wchar_t** argv) {
                  L"       filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|rate]\n");
         return 2;
     }
-    // prebuild <setting> [<fast motion 0|1>, default 1]: "Build engines now" of the
+    // prebuild <setting> [<fast motion 0|1>, default 1] [<double FHD 0|1>, default 1]: "Build engines now" of the
     // property page (FILMFI_ENGINES applies).
     if (std::wstring(argv[1]) == L"prebuild") {
         const double res = _wtof(argv[2]);
         const bool adaptive = argc <= 3 || _wtoi(argv[3]) != 0;
-        if (!filmfi::Interpolator::StartPrebuild(res, adaptive, 0, 0)) {
+        if (!filmfi::Interpolator::StartPrebuild(res, argc <= 4 || _wtoi(argv[4]) != 0, adaptive, 0, 0)) {
             wprintf(L"RESULT: not started\n");
             return 1;
         }
