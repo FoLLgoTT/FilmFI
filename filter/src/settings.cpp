@@ -85,6 +85,7 @@ Settings Settings::LoadStored() {
     if (ReadDword(key, L"Log", &d)) s.log = d != 0;
     if (ReadDword(key, L"LogPairs", &d)) s.log_pairs = d != 0;
     if (ReadDword(key, L"AdaptiveResolution", &d)) s.adaptive_res = d != 0;
+    if (ReadDword(key, L"DoubleFhdNetwork", &d)) s.double_fhd = d != 0;
     if (ReadDword(key, L"CameraFit", &d)) s.camera = d != 0;
     if (ReadDword(key, L"FastBlend", &d)) s.fast_blend = d != 0;
     if (ReadString(key, L"CustomStrength", &v)) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
@@ -105,6 +106,7 @@ Settings Settings::Load() {
     }
     if (!Env(L"FILMFI_LOG_PAIRS").empty()) s.log_pairs = true;
     if (std::wstring v = Env(L"FILMFI_ADAPTIVE_RES"); !v.empty()) s.adaptive_res = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_DOUBLE_FHD"); !v.empty()) s.double_fhd = v != L"0";
     if (std::wstring v = Env(L"FILMFI_CAMERA"); !v.empty()) s.camera = v != L"0";
     if (std::wstring v = Env(L"FILMFI_FAST_BLEND"); !v.empty()) s.fast_blend = v != L"0";
     if (medium) s.custom = 0.6;
@@ -131,6 +133,7 @@ bool Settings::Save() const {
     ok &= put_d(L"Log", log ? 1 : 0);
     ok &= put_d(L"LogPairs", log_pairs ? 1 : 0);
     ok &= put_d(L"AdaptiveResolution", adaptive_res ? 1 : 0);
+    ok &= put_d(L"DoubleFhdNetwork", double_fhd ? 1 : 0);
     ok &= put_d(L"CameraFit", camera ? 1 : 0);
     ok &= put_d(L"FastBlend", fast_blend ? 1 : 0);
     ok &= put_s(L"CustomStrength", Format(custom));

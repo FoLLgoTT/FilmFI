@@ -350,7 +350,7 @@ void FilmFIFilter::PublishStatus() {
     std::lock_guard<std::mutex> lock(status_mu_);
     status_.mode = static_cast<int>(settings_.mode);
     status_.strength = ModeStrength(settings_.mode, settings_.custom);
-    status_.network_res = FrameNetworkRes(in_fmt_.width, in_fmt_.height, settings_.network_res);
+    status_.network_res = FrameNetworkRes(in_fmt_.width, in_fmt_.height, settings_.network_res, settings_.double_fhd);
     status_.fast_res = interp_.fast_res();
     status_.pairs = interp_.pair_count();
     status_.fast_pairs = interp_.fast_pair_count();
@@ -735,8 +735,8 @@ HRESULT FilmFIFilter::EndFlush() {
 HRESULT FilmFIFilter::StartStreaming() {
     StopStreaming();
     ReloadSettings();
-    Log("start: mode %s, network setting %.4g, max %.0f fps", ModeName(settings_.mode), settings_.network_res,
-        settings_.max_fps);
+    Log("start: mode %s, network setting %.4g%s, max %.0f fps", ModeName(settings_.mode), settings_.network_res,
+        settings_.double_fhd ? " (FHD doubled)" : "", settings_.max_fps);
     bool pass = true;
     UpdateRenderTarget();
     const Rational refresh = TargetRefresh();
@@ -896,6 +896,7 @@ void FilmFIFilter::ConfigureInterpolator(const CMediaType& mt, const FrameFormat
     sf.matrix = DetectMatrix(mt, f);
     transfer_ = DetectTransfer(mt, f);
     sf.network_res = settings_.network_res;
+    sf.double_fhd = settings_.double_fhd;
     sf.fast_res = settings_.adaptive_res ? kFastNetworkRes : 0.0;
     interp_.Configure(sf, settings_);
 }

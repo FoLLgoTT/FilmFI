@@ -53,14 +53,23 @@ struct CameraInfo {
     double used = 0;      // share of the image whose flow was replaced (blend weight)
 };
 
-// Network size for a frame size at resolution res, and the same padded to the model's multiple.
+// Network size for a frame size at resolution res.
 int NetworkSize(int frame_size, double res);
-// The setting is the network width relative to UHD width (3840), for every frame size: the network
-// is setting x 3840 pixels wide, at most the frame width (factor 1). FHD at 0.25 gets 960 (factor
-// 0.5, as before 20 Dec 2026, when FHD always used 0.5), at 0.1875 720 (0.375); UHD uses the
-// setting as it is. Pictures taller than 16:9 get the network area of 16:9 (same GPU time).
-double FrameNetworkRes(int frame_width, int frame_height, double setting);
-int PaddedNetworkSize(int frame_size, double res, int multiple = 16);
+// Factor network / frame for a network setting. The setting is relative to the format: 0.5 is half of
+// UHD (1920 pixels wide) and half of FHD (960). Up to 1920x1080 is FHD, everything above UHD. Smaller videos get the network width of FHD, at most
+// their own width (factor 1). Pictures taller than 16:9 get the network area of 16:9 (same GPU time).
+// double_fhd: twice that for FHD and smaller, i.e. the network of UHD.
+double FrameNetworkRes(int frame_width, int frame_height, double setting, bool double_fhd);
+// The same with the setting relative to UHD width for every format.
+double NetworkWidthRes(int frame_width, int frame_height, double setting);
+// Size of the engines for a frame size: multiples of 16 (IFRNet's encoder works down to 1/16), and the
+// height filled up to 16:9 (960x544), so that wider pictures with cropped bars share the engines. They
+// take the GPU time of 16:9, which has to run anyway. The area outside the picture is black. Only the
+// height: filling up the width (4:3) costs quality at the right edge (measured 23 Dec 2026).
+struct NetSize {
+    int w = 0, h = 0;
+};
+NetSize EngineSize(int frame_width, int frame_height, double res);
 
 // Statistics of a pair (filmvfi/realtime.py, PairStats), at network resolution.
 struct PairStats {

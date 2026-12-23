@@ -49,8 +49,9 @@ binary releases yet: you build the filter and export the network models yourself
 - Windows 10 or 11, x64, and a 64-bit DirectShow player, for example MPC-HC with LAV Filters and
   madVR.
 - An NVIDIA GPU from the Turing generation (RTX 20) or newer. 4K needs a strong GPU: an
-  RTX 3060 Ti interpolates 4K at the default network resolution at 27–34 source frames per second
-  (real time needs 24, and madVR needs GPU time as well). 1080p is much lighter.
+  RTX 3060 Ti interpolates 4K at the default network resolution at 36–46 source frames per second
+  (real time needs 24, and madVR needs GPU time as well). 1080p uses the same network by default and
+  is only a little faster; a smaller one can be set.
 - Interpolated formats: P010 and P016 (10-bit, HDR), NV12 (8-bit). Other formats pass through
   with repeated frames.
 
@@ -59,7 +60,7 @@ binary releases yet: you build the filter and export the network models yourself
 For every pair of source frames FilmFI:
 
 1. uploads both frames to the GPU and converts them to the network's input size (by default
-   a quarter of the UHD width);
+   960 pixels wide);
 2. runs IFRNet-L through TensorRT once, at the middle of the pair, giving a motion field and a
    blend mask; the frames at other times reuse it;
 3. computes pair statistics (motion, match error, picture change) that drive the cut detection,
@@ -87,7 +88,8 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | Setting | Choices |
 |---|---|
 | Strength | Off (film frames, evenly blended), 5% to 95% in steps of 5% (default 60%), Maximum |
-| Network resolution | 0.5, 0.375, 0.25 (default), 0.1875, relative to the UHD width. Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
+| Network resolution | 0.5, 0.375, 0.25 (default), 0.1875: network size relative to the format, UHD or FHD (videos up to 1920x1080 count as FHD, larger ones as UHD). Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
+| Double the network size for FHD and smaller | on (default): the same network as for UHD, at 0.25 960 pixels wide / off: half of that, less GPU load |
 | Maximum output rate | 60 (default), 120 or 144 fps |
 | Stable pans | on (default) / off |
 | Fewer smears | on (default) / off |
@@ -137,7 +139,7 @@ The filter loads IFRNet-L from two ONNX files that serve every video size. Make 
      `nvinfer_builder_resource_*_10.dll` files.
 2. Add the filter to the player. MPC-HC: Options → External Filters → Add Filter → Browse →
    `filmfi.ax` → Prefer. Alternatively, register it with `regsvr32 filmfi.ax`.
-3. Play a video. On the first use of a video size, TensorRT builds the engines for your GPU. This
+3. Play a video. On the first use of a picture format, TensorRT builds the engines for your GPU. This
    takes 2–4 minutes; meanwhile the video plays without interpolation, with a progress panel in
    the picture. The engines are cached in `%LOCALAPPDATA%\FilmFI\engines`, and later starts take
    a fraction of a second. "Build engines now" on the property page builds them ahead of time.

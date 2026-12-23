@@ -14,7 +14,12 @@ namespace filmfi {
 
 int NetworkSize(int frame_size, double res) { return static_cast<int>(std::lround(frame_size * res)); }
 
-double FrameNetworkRes(int frame_width, int frame_height, double setting) {
+double FrameNetworkRes(int frame_width, int frame_height, double setting, bool double_fhd) {
+    const bool fhd = frame_width <= 1920 && frame_height <= 1088;  // 1088: 1080 lines as coded
+    return NetworkWidthRes(frame_width, frame_height, fhd && !double_fhd ? setting / 2 : setting);
+}
+
+double NetworkWidthRes(int frame_width, int frame_height, double setting) {
     constexpr double kUhdWidth = 3840, kUhdHeight = 2160;
     if (frame_width <= 0 || frame_height <= 0) return setting;
     // UHD and DCI 4K take the setting as it is (whole box averages).
@@ -26,9 +31,11 @@ double FrameNetworkRes(int frame_width, int frame_height, double setting) {
     return res;
 }
 
-int PaddedNetworkSize(int frame_size, double res, int multiple) {
-    const int n = NetworkSize(frame_size, res);
-    return (n + multiple - 1) / multiple * multiple;
+NetSize EngineSize(int frame_width, int frame_height, double res) {
+    const auto pad = [](int n) { return (n + 15) / 16 * 16; };
+    NetSize s{pad(NetworkSize(frame_width, res)), pad(NetworkSize(frame_height, res))};
+    s.h = (std::max)(s.h, pad((s.w * 9 + 15) / 16));
+    return s;
 }
 
 YuvFrame FilmCore::Slot::frame() const {
@@ -73,9 +80,9 @@ std::string FilmCore::EnginePath(const std::string& onnx, double res) const {
     int dev = 0;
     FILMFI_CUDA(cudaGetDevice(&dev));
     const std::string stem = PathToUtf8(PathFromUtf8(onnx).stem());
+    const NetSize size = EngineSize(cfg_.width, cfg_.height, res);
     return PathToUtf8(PathFromUtf8(cfg_.engine_dir) /
-            (stem + "_" + std::to_string(PaddedNetworkSize(cfg_.width, res)) + "x" +
-             std::to_string(PaddedNetworkSize(cfg_.height, res)) + "_" + FileStamp(onnx) + "_" + (cfg_.build.fp16 ? "fp16" : "fp32") + "_o" +
+            (stem + "_" + std::to_string(size.w) + "x" + std::to_string(size.h) + "_" + FileStamp(onnx) + "_" + (cfg_.build.fp16 ? "fp16" : "fp32") + "_o" +
              std::to_string(cfg_.build.optimization_level) + "_" + TrtEngine::Tag(dev) + ".engine"));
 }
 
@@ -139,8 +146,9 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
     double done = 0;
     for (int i = 0; i < 4; ++i) {
         builds[i] = cfg.build;
-        builds[i].net_w = PaddedNetworkSize(cfg.width, jobs[i].res);
-        builds[i].net_h = PaddedNetworkSize(cfg.height, jobs[i].res);
+        const NetSize size = EngineSize(cfg.width, cfg.height, jobs[i].res);
+        builds[i].net_w = size.w;
+        builds[i].net_h = size.h;
         const double lo = total > 0 ? done / total : 0.0;
         const double hi = total > 0 && jobs[i].build ? (done + jobs[i].weight) / total : lo;
         if (jobs[i].build) done += jobs[i].weight;

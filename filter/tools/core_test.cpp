@@ -170,18 +170,28 @@ int main(int argc, char** argv) {
     }
 
     {
-        // Network sizes (padded) at the default setting 0.25.
+        // Engine sizes at 0.25, FHD and smaller at 0.5: the same network for UHD and FHD.
         const struct { int w, h, nw, nh; } sizes[] = {
-            {3840, 2160, 960, 544}, {3840, 1600, 960, 400}, {4096, 2160, 1024, 544}, {1920, 1080, 960, 544},
-            {1920, 1088, 960, 544}, {1920, 804, 960, 416}, {1280, 720, 960, 544}, {1440, 1080, 832, 624},
-            {720, 576, 720, 576}, {1080, 1920, 544, 960}, {2160, 3840, 544, 960}, {7680, 4320, 960, 544}, {320, 240, 320, 240}};
+            {3840, 2160, 960, 544}, {3840, 1600, 960, 544}, {4096, 2160, 1024, 576}, {1920, 1080, 960, 544},
+            {1920, 1088, 960, 544}, {1920, 804, 960, 544}, {1280, 720, 960, 544}, {1440, 1080, 832, 624},
+            {720, 576, 720, 576}, {1080, 1920, 544, 960}, {2160, 3840, 544, 960}, {7680, 4320, 960, 544}, {320, 240, 320, 240},
+            {3840, 1604, 960, 544}, {1920, 832, 960, 544}, {1280, 536, 960, 544}, {1920, 696, 960, 544}, {1920, 872, 960, 544},
+            {1920, 1040, 960, 544}, {1920, 960, 960, 544}, {1904, 1072, 960, 544}, {1920, 400, 960, 544}, {2560, 1440, 960, 544}, {1920, 1200, 912, 576}};
         for (const auto& s : sizes) {
-            const double r = FrameNetworkRes(s.w, s.h, 0.25);
-            const int nw = PaddedNetworkSize(s.w, r), nh = PaddedNetworkSize(s.h, r);
-            if (nw != s.nw || nh != s.nh) {
-                std::printf("FAIL network size for %dx%d: %dx%d instead of %dx%d\n", s.w, s.h, nw, nh, s.nw, s.nh);
+            const double r = FrameNetworkRes(s.w, s.h, s.w <= 1920 && s.h <= 1088 ? 0.5 : 0.25, false);
+            const NetSize e = EngineSize(s.w, s.h, r);
+            if (e.w != s.nw || e.h != s.nh) {
+                std::printf("FAIL network size for %dx%d: %dx%d instead of %dx%d\n", s.w, s.h, e.w, e.h, s.nw, s.nh);
                 return 1;
             }
+        }
+        const NetSize half = EngineSize(1920, 1080, FrameNetworkRes(1920, 1080, 0.25, false));
+        const NetSize twice = EngineSize(1920, 1080, FrameNetworkRes(1920, 1080, 0.25, true));
+        const NetSize uhd = EngineSize(3840, 2160, FrameNetworkRes(3840, 2160, 0.25, true));
+        if (half.w != 480 || half.h != 272 || twice.w != 960 || twice.h != 544 || uhd.w != 960 || uhd.h != 544) {
+            std::printf("FAIL network size at 0.25: FHD %dx%d, doubled %dx%d, UHD %dx%d\n", half.w, half.h, twice.w,
+                        twice.h, uhd.w, uhd.h);
+            return 1;
         }
     }
     try {

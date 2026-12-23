@@ -17,15 +17,26 @@ VARIANTS = {"ifrnet-l": "IFRNet_L"}
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "models", "ifrnet")
 
 
+def net_size(n, res):
+    """Halves round up, like lround in the filter (Python's round goes to the even number)."""
+    return math.floor(n * res + 0.5)
+
+
+def engine_size(nw, nh):
+    """Padded network size, same rule as EngineSize in filter/core/film_core.cpp."""
+    pw = math.ceil(nw / 16) * 16
+    return pw, math.ceil(max(nh, pw * 9 / 16) / 16) * 16
+
+
 class Ifrnet:
     def __init__(self, width: int, height: int, variant: str = "ifrnet-l", res: float = 1.0,
                  device="cuda", fp16: bool = True):
         self.device = torch.device(device)
         self.dtype = torch.float16 if fp16 else torch.float32
         self.w, self.h, self.res = width, height, res
-        self.nw, self.nh = round(width * res), round(height * res)
-        # pad to multiples of 16 (IFRNet's encoder works down to 1/16); 64 cost 6-11 % network time for nothing
-        self.pw, self.ph = math.ceil(self.nw / 16) * 16, math.ceil(self.nh / 16) * 16
+        self.nw, self.nh = net_size(width, res), net_size(height, res)
+        self.pw, self.ph = engine_size(self.nw, self.nh)
+        self.fixed_mean = True  # as the filter; False: the pair's mean over the picture
         self.pad = (0, self.pw - self.nw, 0, self.ph - self.nh)
         name = VARIANTS[variant]
         mod = importlib.import_module(f"filmvfi.ifrnet_arch.{name}")
@@ -39,7 +50,7 @@ class Ifrnet:
         if self.res != 1.0:
             x = F.interpolate(x, size=(self.nh, self.nw), mode="bilinear", align_corners=False, antialias=True)
         if any(self.pad):
-            x = F.pad(x, self.pad, mode="replicate")
+            x = F.pad(x, self.pad)  # black, as in the filter
         return x
 
     @torch.inference_mode()
@@ -52,7 +63,7 @@ class Ifrnet:
         x0, x1 = a[1], b[1]
         # fixed_mean: subtract 0.5 instead of the pair's mean, so each frame's encoder output can be
         # cached and reused for two pairs (as in the filter; no measurable quality difference).
-        mean = 0.5 if getattr(self, "fixed_mean", False) else torch.cat([x0, x1], 2).mean((1, 2, 3), keepdim=True)
+        mean = 0.5 if self.fixed_mean else torch.stack([x0, x1])[..., :self.nh, :self.nw].mean()
         embt = torch.full((1, 1, 1, 1), t, dtype=self.dtype, device=self.device)
         return decode(self.net, self.net.encoder(x0 - mean), self.net.encoder(x1 - mean), embt)
 

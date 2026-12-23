@@ -5,11 +5,11 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 274
+IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 288
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    GROUPBOX        "Settings", -1, 4, 2, 272, 152
+    GROUPBOX        "Settings", -1, 4, 2, 272, 166
     LTEXT           "Strength:", -1, 12, 18, 90, 8
     CONTROL         "", IDC_STRENGTH, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 106, 14, 124, 18
     LTEXT           "", IDC_STRENGTH_TEXT, 232, 18, 38, 8
@@ -17,18 +17,19 @@ BEGIN
     COMBOBOX        IDC_NETWORK_RES, 110, 35, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     LTEXT           "Maximum output rate:", -1, 12, 53, 90, 8
     COMBOBOX        IDC_MAX_FPS, 110, 51, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    AUTOCHECKBOX    "Stable pans (fits the camera motion)", IDC_CAMERA, 12, 68, 256, 10
-    AUTOCHECKBOX    "Fewer smears (lower network resolution on fast motion)", IDC_ADAPTIVE_RES, 12, 82, 256, 10
-    AUTOCHECKBOX    "No artifacts in fast scenes (blends film frames instead of interpolating)", IDC_FAST_BLEND, 12, 96, 256, 10
-    AUTOCHECKBOX    "Write a log file", IDC_LOG, 12, 110, 100, 10
-    AUTOCHECKBOX    "Log every frame pair", IDC_LOG_PAIRS, 110, 110, 100, 10
-    PUSHBUTTON      "Open folder", IDC_OPEN_LOG, 218, 108, 50, 14
-    LTEXT           "Apply takes effect at once; the picture re-syncs briefly.", -1, 12, 125, 256, 8
-    LTEXT           "", IDC_OVERRIDES, 12, 135, 256, 16
-    GROUPBOX        "Status", -1, 4, 156, 272, 114
-    LTEXT           "", IDC_STATUS, 12, 167, 256, 80
-    PUSHBUTTON      "Build engines now", IDC_PREBUILD, 12, 250, 76, 14
-    CONTROL         "", IDC_BUILD_PROGRESS, "msctls_progress32", WS_BORDER, 94, 253, 174, 8
+    AUTOCHECKBOX    "Double the network size for FHD and smaller", IDC_DOUBLE_FHD, 12, 68, 256, 10
+    AUTOCHECKBOX    "Stable pans (fits the camera motion)", IDC_CAMERA, 12, 82, 256, 10
+    AUTOCHECKBOX    "Fewer smears (lower network resolution on fast motion)", IDC_ADAPTIVE_RES, 12, 96, 256, 10
+    AUTOCHECKBOX    "No artifacts in fast scenes (blends film frames instead of interpolating)", IDC_FAST_BLEND, 12, 110, 256, 10
+    AUTOCHECKBOX    "Write a log file", IDC_LOG, 12, 124, 100, 10
+    AUTOCHECKBOX    "Log every frame pair", IDC_LOG_PAIRS, 110, 124, 100, 10
+    PUSHBUTTON      "Open folder", IDC_OPEN_LOG, 218, 122, 50, 14
+    LTEXT           "Apply takes effect at once; the picture re-syncs briefly.", -1, 12, 139, 256, 8
+    LTEXT           "", IDC_OVERRIDES, 12, 149, 256, 16
+    GROUPBOX        "Status", -1, 4, 170, 272, 114
+    LTEXT           "", IDC_STATUS, 12, 181, 256, 80
+    PUSHBUTTON      "Build engines now", IDC_PREBUILD, 12, 264, 76, 14
+    CONTROL         "", IDC_BUILD_PROGRESS, "msctls_progress32", WS_BORDER, 94, 267, 174, 8
 END
 
 STRINGTABLE

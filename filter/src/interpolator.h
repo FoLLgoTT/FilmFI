@@ -40,12 +40,11 @@ struct StreamFormat {
     bool nv12 = false;          // 8-bit NV12, else P010 (10-bit in 16-bit samples)
     Matrix matrix = Matrix::BT709;
     double network_res = 0.25;
+    bool double_fhd = true;     // Settings::double_fhd
     double fast_res = 0;        // network setting for very fast motion (kFastNetworkRes), 0: none
     // Same core (engines, buffers); the matrix can change without reloading.
-    bool SameCore(const StreamFormat& o) const {
-        return width == o.width && height == o.height && nv12 == o.nv12 && network_res == o.network_res &&
-               fast_res == o.fast_res;
-    }
+    // double_fhd counts only where it changes the network (FHD and smaller).
+    bool SameCore(const StreamFormat& o) const;
 };
 
 const char* MatrixName(Matrix m);
@@ -63,8 +62,8 @@ public:
     static CoreConfig MakeConfig(const StreamFormat& f, std::string* size, std::string* fast_size = nullptr);
 
     // Building the engines ahead of playback (property page): in a background thread, for the
-    // network setting in the usual frame sizes (UHD and FHD, 16:9 and 2.40:1) plus the given one
-    // (the playing video, 0 for none). Missing engines are built, existing ones only loaded.
+    // network setting in UHD and FHD (16:9, which serves wider pictures too) plus the given frame
+    // size (the playing video, 0 for none). Missing engines are built, existing ones only loaded.
     struct PrebuildStatus {
         bool running = false;
         int done = 0, total = 0;     // network sizes
@@ -72,7 +71,7 @@ public:
         double progress = -1;        // of the current size, 0..1
         std::string error;           // last error, or empty
     };
-    static bool StartPrebuild(double network_res, bool adaptive, int extra_width, int extra_height);
+    static bool StartPrebuild(double network_res, bool double_fhd, bool adaptive, int extra_width, int extra_height);
     static PrebuildStatus PrebuildState();
 
     // Starts preparing the core for this format; keeps the current core if only the matrix or the
