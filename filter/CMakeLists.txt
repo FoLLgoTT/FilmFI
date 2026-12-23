@@ -26,10 +26,10 @@ target_compile_definitions(baseclasses PUBLIC UNICODE _UNICODE
 target_compile_options(baseclasses PRIVATE /W0 /permissive)
 target_link_libraries(baseclasses PUBLIC strmiids winmm)
 
-# GPU core: CUDA kernels + TensorRT. Needs the CUDA toolkit (configure with
-# -T cuda=<toolkit dir>) and the TensorRT SDK zip package.
+# GPU core: CUDA kernels + TensorRT for RTX. Needs the CUDA toolkit (configure with
+# -T cuda=<toolkit dir>) and the TensorRT-RTX SDK zip package.
 find_package(CUDAToolkit REQUIRED)
-set(TENSORRT_ROOT "$ENV{TENSORRT_ROOT}" CACHE PATH "TensorRT SDK (Windows zip package), e.g. C:/SDK/TensorRT-10.16")
+set(TENSORRT_ROOT "$ENV{TENSORRT_ROOT}" CACHE PATH "TensorRT-RTX SDK (Windows zip package), e.g. C:/SDK/TensorRT-RTX-1.8")
 if(NOT EXISTS "${TENSORRT_ROOT}/include/NvInfer.h")
     message(FATAL_ERROR "TensorRT not found in TENSORRT_ROOT=${TENSORRT_ROOT}")
 endif()
@@ -47,12 +47,12 @@ target_include_directories(filmfi_core PUBLIC core)
 target_include_directories(filmfi_core SYSTEM PUBLIC ${TENSORRT_ROOT}/include)
 target_compile_options(filmfi_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
 target_link_libraries(filmfi_core PUBLIC CUDA::cudart_static
-    ${TENSORRT_ROOT}/lib/nvinfer_10.lib ${TENSORRT_ROOT}/lib/nvonnxparser_10.lib)
+    ${TENSORRT_ROOT}/lib/tensorrt_rtx_1_8.lib ${TENSORRT_ROOT}/lib/tensorrt_onnxparser_rtx_1_8.lib)
 
 # Binaries that may load TensorRT: delay loading, so they start without TensorRT (the filter then
 # repeats frames) and the DLLs can be loaded from the filter's own folder (see interpolator.cpp).
 function(filmfi_delay_load_tensorrt target)
-    target_link_options(${target} PRIVATE /DELAYLOAD:nvinfer_10.dll /DELAYLOAD:nvonnxparser_10.dll)
+    target_link_options(${target} PRIVATE /DELAYLOAD:tensorrt_rtx_1_8.dll /DELAYLOAD:tensorrt_onnxparser_rtx_1_8.dll)
     target_link_libraries(${target} PRIVATE delayimp)
 endfunction()
 

@@ -82,7 +82,7 @@ std::string FilmCore::EnginePath(const std::string& onnx, double res) const {
     const std::string stem = PathToUtf8(PathFromUtf8(onnx).stem());
     const NetSize size = EngineSize(cfg_.width, cfg_.height, res);
     return PathToUtf8(PathFromUtf8(cfg_.engine_dir) /
-            (stem + "_" + std::to_string(size.w) + "x" + std::to_string(size.h) + "_" + FileStamp(onnx) + "_" + (cfg_.build.fp16 ? "fp16" : "fp32") + "_o" +
+            (stem + "_" + std::to_string(size.w) + "x" + std::to_string(size.h) + "_" + FileStamp(onnx) + "_o" +
              std::to_string(cfg_.build.optimization_level) + "_" + TrtEngine::Tag(dev) + ".engine"));
 }
 
@@ -92,7 +92,7 @@ void FilmCore::RemoveOldEngines(const LogFn& log) const {
     int removed = 0;
     std::error_code ec;
     for (const std::string* onnx : {&cfg_.enc_onnx, &cfg_.flow_onnx}) {
-        const std::regex name(PathToUtf8(PathFromUtf8(*onnx).stem()) + "_[0-9]+x[0-9]+_([0-9a-f]{8})_.*\\.engine(\\.bad)?");
+        const std::regex name(PathToUtf8(PathFromUtf8(*onnx).stem()) + "_[0-9]+x[0-9]+_([0-9a-f]{8})_.*\\.engine(\\.bad|\\.cache)?");
         const std::string stamp = FileStamp(*onnx);
         std::vector<std::filesystem::path> old;
         for (std::filesystem::directory_iterator it(PathFromUtf8(cfg_.engine_dir), ec), end; !ec && it != end; it.increment(ec)) {

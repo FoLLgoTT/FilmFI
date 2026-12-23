@@ -71,7 +71,9 @@ repeats frames).
 | Engine cache | `FILMFI_ENGINES`, `%LOCALAPPDATA%\FilmFI\engines` |
 
 Models: `python/export_onnx.py` writes `ifrnetl_enc.onnx` (encoder; IFRNet's four feature levels
-packed into one tensor) and `ifrnetl_flow.onnx` (decoder at t = 0.5, returns flows and mask). Width
+packed into one tensor) and `ifrnetl_flow.onnx` (decoder at t = 0.5, returns flows and mask). The
+export replaces some operators by equal ones that TensorRT for RTX runs faster: both warps of a level in
+one GridSample, ConvTranspose as convolution + pixel shuffle, PReLU as relu(x) - a * relu(-x). Width
 and height are open in both. The filter sets them when it builds the engines, so every video size
 works and the engines have fixed sizes (same speed and quality as with one model per size; measured
 23 Dec 2026).
@@ -86,8 +88,10 @@ limit: on vertical camera moves the still black area disturbs the motion in the 
 right edge got worse. 4:3 and DVD get their own engines, and so do DCI 4K (4096 pixels wide:
 1024x576) and, above the setting 0.25, 1280x720 (the network is at most as wide as the video).
 
-Engines are built by TensorRT on the user's machine on the first use of a size (2–4 minutes; fp16,
-the grid-sample coordinate path pinned to fp32). Meanwhile the filter shows the source frames with
+Engines are built by TensorRT for RTX on the user's machine on the first use of a size (a few
+seconds). The types are fixed in the ONNX files: fp16, the flows and the warping in fp32. The GPU
+code is compiled when an engine is loaded for the first time and kept next to it (`.engine.cache`).
+Meanwhile the filter shows the source frames with
 a progress panel, and the property page shows a progress bar. "Build engines now" on the page (or
 `filmfi_graphtest prebuild <setting> [<fast 0|1>] [<double FHD 0|1>]`) builds them ahead for UHD and
 FHD, 16:9 and wider. Engine file names carry the network size, the TensorRT version, the GPU and a
@@ -107,7 +111,7 @@ python python/export_policy_ref.py                 # writes build\policy_ref.txt
 filmfi_policy_test
 # GPU core against the Python reference python/filmvfi/core_ref.py (TensorRT DLLs on PATH)
 python python/export_core_ref.py "<video.mkv>"    # writes build\refdata
-filmfi_core_test [--ref <dir>] [--onnx <dir>] [--engines <dir>] [--fp32] [--bench n]
+filmfi_core_test [--ref <dir>] [--onnx <dir>] [--engines <dir>] [--bench n]
 
 # Graph tests: LAV is loaded from its DLLs (--lav <folder>, default the MPC-HC LAV folder),
 # FilmFI from filmfi.ax next to the test program; nothing has to be registered.

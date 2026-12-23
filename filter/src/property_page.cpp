@@ -247,7 +247,7 @@ void FilmFIPropertyPage::UpdateStatus() {
             text += buf;
         }
         if (st.engine == 1 && st.build_progress >= 0) {
-            swprintf_s(buf, L"Building: %.0f %% (first use of this size and network, 1-4 minutes; the source frames "
+            swprintf_s(buf, L"Building: %.0f %% (first use of this size and network, a few seconds; the source frames "
                             L"are shown meanwhile).\n",
                        st.build_progress * 100.0);
             text += buf;
@@ -283,7 +283,7 @@ void FilmFIPropertyPage::UpdateStatus() {
         text += L".";
     } else if (!(status_ && st.streaming)) {
         text += L"\"Build engines now\" prepares the network setting above for UHD and FHD (16:9 and wider), "
-                L"1-4 minutes per size.";
+                L"A few seconds per size.";
     }
     SetDlgItemTextW(m_Dlg, IDC_STATUS, text.c_str());
     EnableWindow(GetDlgItem(m_Dlg, IDC_PREBUILD), !pb.running);

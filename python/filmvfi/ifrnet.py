@@ -69,25 +69,29 @@ class Ifrnet:
 
 
 def decode(n, fa, fb, embt):
-    """IFRNet decoders from the encoder pyramids of both frames -> flows to t + mask (no residual)."""
+    """IFRNet decoders from the encoder pyramids of both frames -> flows to t + mask (no residual).
+
+    The flows stay in fp32 from one decoder to the next, also in an fp16 network.
+    """
     up = lambda f: 2.0 * F.interpolate(f, scale_factor=2.0, mode="bilinear", align_corners=False)
     o = n.decoder4(fa[3], fb[3], embt)
-    fl0, fl1, ft = o[:, 0:2], o[:, 2:4], o[:, 4:]
+    fl0, fl1, ft = o[:, 0:2].float(), o[:, 2:4].float(), o[:, 4:]
     o = n.decoder3(ft, fa[2], fb[2], fl0, fl1)
-    fl0, fl1, ft = o[:, 0:2] + up(fl0), o[:, 2:4] + up(fl1), o[:, 4:]
+    fl0, fl1, ft = o[:, 0:2].float() + up(fl0), o[:, 2:4].float() + up(fl1), o[:, 4:]
     o = n.decoder2(ft, fa[1], fb[1], fl0, fl1)
-    fl0, fl1, ft = o[:, 0:2] + up(fl0), o[:, 2:4] + up(fl1), o[:, 4:]
+    fl0, fl1, ft = o[:, 0:2].float() + up(fl0), o[:, 2:4].float() + up(fl1), o[:, 4:]
     o = n.decoder1(ft, fa[0], fb[0], fl0, fl1)
-    fl0, fl1 = o[:, 0:2] + up(fl0), o[:, 2:4] + up(fl1)
-    return torch.cat([fl0, fl1, torch.sigmoid(o[:, 4:5])], 1)
+    fl0, fl1 = o[:, 0:2].float() + up(fl0), o[:, 2:4].float() + up(fl1)
+    return torch.cat([fl0, fl1, torch.sigmoid(o[:, 4:5]).float()], 1)
 
 
 # ONNX wrappers for the filter (export_onnx.py), for any size that is a multiple of 16:
 #   enc:  img (1,3,ph,pw) in [0,1] -> out (1,K,ph/16,pw/16): the four encoder levels one after the
 #         other, fp16. Not a picture with K channels, only a shape the decoder can read the size from.
 #   flow: t (1,1,1,1), f0, f1 (out of enc) -> out (1,5,ph,pw)
-# The features pass between the two engines as fp16: TensorRT computes them in fp16 anyway, and
-# fp32 I/O cost a conversion of every feature set per pair (flow network 7.8 -> 6.9 ms at 960x400).
+# Inputs and outputs are fp32 except the features: the networks run in fp16, and fp32 I/O cost a
+# conversion of every feature set per pair (flow network 7.8 -> 6.9 ms at 960x400). The precision
+# of the network passed in decides that of the engine: TensorRT for RTX uses the types in the ONNX file.
 LEVELS = ((64, 8), (96, 4), (144, 2), (192, 1))  # channels and size (in 1/16 of the picture) of the encoder levels
 
 
@@ -97,7 +101,7 @@ class EncOnnx(torch.nn.Module):
         self.net = net
 
     def forward(self, img):
-        fs = self.net.encoder(img - 0.5)
+        fs = self.net.encoder((img - 0.5).to(next(self.net.parameters())))
         h, w = fs[3].shape[2], fs[3].shape[3]
         return torch.cat([f.reshape(1, c * s * s, h, w) for f, (c, s) in zip(fs, LEVELS)], 1).half()
 
@@ -112,9 +116,9 @@ class FlowOnnx(torch.nn.Module):
         out, at = [], 0
         for c, s in LEVELS:
             n = c * s * s
-            out.append(f[:, at:at + n].reshape(1, c, h * s, w * s).float())
+            out.append(f[:, at:at + n].reshape(1, c, h * s, w * s).to(next(self.net.parameters())))
             at += n
         return out
 
     def forward(self, t, f0, f1):
-        return decode(self.net, self.unpack(f0), self.unpack(f1), t)
+        return decode(self.net, self.unpack(f0), self.unpack(f1), t.to(next(self.net.parameters())))

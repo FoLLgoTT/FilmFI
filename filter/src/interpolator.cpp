@@ -59,8 +59,8 @@ fs::path EnvPath(const wchar_t* name) {
 // TensorRT DLLs: next to filmfi.ax (installation), else the SDK used for the build (development).
 fs::path TensorRtDir() {
     if (fs::path p = EnvPath(L"FILMFI_TENSORRT"); !p.empty()) return p;
-    if (fs::path p = ModuleDir(); Exists(p / "nvinfer_10.dll")) return p;
-    if (fs::path p = FILMFI_TENSORRT_DEV_DIR; Exists(p / "nvinfer_10.dll")) return p;
+    if (fs::path p = ModuleDir(); Exists(p / "tensorrt_rtx_1_8.dll")) return p;
+    if (fs::path p = FILMFI_TENSORRT_DEV_DIR; Exists(p / "tensorrt_rtx_1_8.dll")) return p;
     return ModuleDir();
 }
 
@@ -81,7 +81,6 @@ struct TensorRtFiles {
     std::mutex mu;
     int result = -1;
     std::string error, notice;
-    std::string no_builder;  // notice for a missing builder resource DLL: needed only to build engines
 };
 TensorRtFiles& TrtFiles() {
     static TensorRtFiles f;
@@ -93,14 +92,13 @@ std::string ShownPath(fs::path p) { return PathToUtf8(p.make_preferred()); }
 
 // The filter links TensorRT with delay loading, so a missing TensorRT never stops filmfi.ax from
 // loading. The DLLs are loaded here by full path; the delay-load helper then finds them by name.
-// The builder resource DLL for this GPU is loaded too: TensorRT looks it up by name only.
 bool LoadTensorRt(std::string* err) {
-    auto& [mu, result, error, notice, no_builder] = TrtFiles();
+    auto& [mu, result, error, notice] = TrtFiles();
     std::lock_guard<std::mutex> lock(mu);
     if (result < 0) {
         const fs::path dir = TensorRtDir();
         result = 1;
-        for (const char* name : {"nvinfer_10.dll", "nvonnxparser_10.dll"}) {
+        for (const char* name : {"tensorrt_rtx_1_8.dll", "tensorrt_onnxparser_rtx_1_8.dll"}) {
             if (!LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
                 const DWORD code = GetLastError();
                 error = "cannot load " + PathToUtf8(dir / name) + " (error " + std::to_string(code) + ")";
@@ -114,13 +112,7 @@ bool LoadTensorRt(std::string* err) {
         if (result) {
             int dev = 0;
             cudaDeviceProp p{};
-            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
-                const std::string sm = "nvinfer_builder_resource_sm" + std::to_string(p.major) + std::to_string(p.minor) + "_10.dll";
-                if (!Exists(dir / sm))
-                    no_builder = sm + " is missing\nFolder: " + ShownPath(dir);
-                for (const std::string& name : {sm, std::string("nvinfer_builder_resource_ptx_10.dll")})
-                    if (Exists(dir / name)) LoadLibraryExW((dir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-            } else {
+            if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
                 error = "no CUDA device";
                 result = 0;
             }
@@ -146,8 +138,7 @@ std::string FinalReason(const std::exception& e) {
     if (kind == ErrorKind::Storage) return "the engine folder is full or not writable\nFolder: " + ShownPath(EngineDir());
     TensorRtFiles& f = TrtFiles();
     std::lock_guard<std::mutex> lock(f.mu);
-    if (!f.notice.empty()) return f.notice;
-    return kind == ErrorKind::Build ? f.no_builder : std::string();
+    return f.notice;
 }
 
 }  // namespace

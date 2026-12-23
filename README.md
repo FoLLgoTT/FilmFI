@@ -48,12 +48,11 @@ binary releases yet: you build the filter and export the network models yourself
 
 - Windows 10 or 11, x64, and a 64-bit DirectShow player, for example MPC-HC with LAV Filters and
   madVR.
-- An NVIDIA GPU of the Turing generation (GTX 16, RTX 20) or newer with driver 580 or newer. Older
+- An NVIDIA RTX GPU (RTX 20 or newer) with driver 580 or newer. The GTX 16 series is untested. Older
   cards such as the GTX 10 series do not work; FilmFI then shows the reason in the picture for the
-  first 15 seconds and repeats the source frames. 4K needs a strong GPU: an
-  RTX 3060 Ti interpolates 4K at the default network resolution at 36–46 source frames per second
-  (real time needs 24, and madVR needs GPU time as well). 1080p uses the same network by default and
-  is only a little faster; a smaller one can be set.
+  first 15 seconds and repeats the source frames. 4K needs a strong GPU: an RTX 3060 Ti handles it in
+  real time at the default network resolution, and madVR needs GPU time as well. 1080p uses the same
+  network by default and is only a little faster; a smaller one can be set.
 - Interpolated formats: P010 and P016 (10-bit, HDR), NV12 (8-bit). Other formats pass through
   with repeated frames.
 
@@ -63,7 +62,7 @@ For every pair of source frames FilmFI:
 
 1. uploads both frames to the GPU and converts them to the network's input size (by default
    960 pixels wide);
-2. runs IFRNet-L through TensorRT once, at the middle of the pair, giving a motion field and a
+2. runs IFRNet-L through TensorRT for RTX once, at the middle of the pair, giving a motion field and a
    blend mask; the frames at other times reuse it;
 3. computes pair statistics (motion, match error, picture change) that drive the cut detection,
    the blend of film frames on very fast motion and the choice of network resolution;
@@ -108,14 +107,14 @@ You need:
 
 - Visual Studio 2026 with the C++ workload (CMake is included);
 - the CUDA Toolkit 13.5 (13.2 does not work: its `cudafe++` crashes with this compiler);
-- TensorRT 10.16 for Windows (zip package).
+- [TensorRT for RTX](https://developer.nvidia.com/tensorrt-rtx) 1.8 for Windows, CUDA 13 (zip package).
 
 The CUDA redistributable archives and the TensorRT zip can be unpacked anywhere; no installer or
 admin rights are needed. For example:
 
 ```powershell
 $cmake = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-& $cmake -S filter -B C:\Build\FilmFI -G "Visual Studio 18 2026" -A x64 -T cuda=C:/SDK/CUDA/v13.5 -DTENSORRT_ROOT=C:/SDK/TensorRT-10.16
+& $cmake -S filter -B C:\Build\FilmFI -G "Visual Studio 18 2026" -A x64 -T cuda=C:/SDK/CUDA/v13.5 -DTENSORRT_ROOT=C:/SDK/TensorRT-RTX-1.8
 & $cmake --build C:\Build\FilmFI --config Release
 ```
 
@@ -130,19 +129,19 @@ The filter loads IFRNet-L from two ONNX files that serve every video size. Make 
 2. Download the IFRNet-L Vimeo90K checkpoint `IFRNet_L_Vimeo90K.pth` (link in the README of
    [IFRNet](https://github.com/ltkong218/IFRNet)) to `models/ifrnet/`.
 3. Run `python python/export_onnx.py`. It writes `models/onnx/ifrnetl_enc.onnx` and
-   `ifrnetl_flow.onnx` (79 MB together).
+   `ifrnetl_flow.onnx` (44 MB together).
 
 ## Installation
 
 1. Put into one folder:
    - `filmfi.ax`;
    - a `models` folder with the two ONNX files;
-   - from TensorRT's `bin` folder: `nvinfer_10.dll`, `nvonnxparser_10.dll` and the
-     `nvinfer_builder_resource_*_10.dll` files.
+   - from the `bin` folder of TensorRT for RTX: `tensorrt_rtx_1_8.dll` and
+     `tensorrt_onnxparser_rtx_1_8.dll`.
 2. Add the filter to the player. MPC-HC: Options → External Filters → Add Filter → Browse →
    `filmfi.ax` → Prefer. Alternatively, register it with `regsvr32 filmfi.ax`.
 3. Play a video. On the first use of a picture format, TensorRT builds the engines for your GPU. This
-   takes 2–4 minutes; meanwhile the video plays without interpolation, with a progress panel in
+   takes a few seconds; meanwhile the video plays without interpolation, with a progress panel in
    the picture. The engines are cached in `%LOCALAPPDATA%\FilmFI\engines`, and later starts take
    a fraction of a second. "Build engines now" on the property page builds them ahead of time.
    Engines work only with the same GPU generation, TensorRT version and model files, so there is no
