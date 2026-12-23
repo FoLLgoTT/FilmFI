@@ -6,10 +6,10 @@
 smoothness.**
 
 FilmFI is a DirectShow video filter for Windows. It sits between the decoder (LAV Video) and the
-renderer (madVR) and adds intermediate frames, computed on an NVIDIA GPU with a neural motion
+video renderer and adds intermediate frames, computed on an NVIDIA GPU with a neural motion
 network.
 
-## Why
+## Motivation
 
 Films run at 24 frames per second. On a large screen, camera pans and fast motion judder visibly,
 and the larger the picture, the more it shows. Full motion interpolation smooths the judder away,
@@ -41,22 +41,23 @@ interpolation whose strength could be set freely. FilmFI closes that gap:
 
 ## Status
 
-A working filter, developed and tested with MPC-HC, LAV Filters and madVR on an RTX 3060 Ti. There are no
+A working filter, developed and tested with MPC-HC and LAV Filters on an RTX 3060 Ti. There are no
 binary releases yet: you build the filter and export the network models yourself (see below).
 
 ## Requirements
 
-- Windows 10 or 11, x64, and a 64-bit DirectShow player, for example MPC-HC with LAV Filters and
-  madVR.
+- Windows 10 or 11, x64, and a 64-bit DirectShow player, for example MPC-HC with LAV Filters.
 - An NVIDIA RTX GPU (RTX 20 or newer) with driver 580 or newer. The GTX 16 series is untested. Older
   cards such as the GTX 10 series do not work; FilmFI then shows the reason in the picture for the
   first 15 seconds and repeats the source frames. 4K needs a strong GPU: an RTX 3060 Ti handles it in
-  real time at the default network resolution, and madVR needs GPU time as well. 1080p uses the same
-  network by default and is only a little faster; a smaller one can be set.
+  real time at the default network resolution, and the renderer needs GPU time as well. 1080p uses
+  the same network by default and is only a little faster; a smaller one can be set.
 - Interpolated formats: P010 and P016 (10-bit, HDR), NV12 (8-bit). Other formats pass through
   with repeated frames.
 
 ## How it works
+
+<p align="center"><img src="docs/processing.svg" alt="Processing: every source frame is uploaded, converted and encoded; every pair gets a motion field, statistics and a camera-motion fit; every output frame is a source frame, an even blend or a warped and blended frame" width="860"></p>
 
 For every pair of source frames FilmFI:
 
@@ -65,7 +66,8 @@ For every pair of source frames FilmFI:
 2. runs IFRNet-L through TensorRT for RTX once, at the middle of the pair, giving a motion field and a
    blend mask; the frames at other times reuse it;
 3. computes pair statistics (motion, match error, picture change) that drive the cut detection,
-   the blend of film frames on very fast motion and the choice of network resolution;
+   the blend of film frames on very fast motion and the choice of network resolution, and fits the
+   camera motion so that pans stay steady;
 4. for every output frame in the pair, warps both source frames to the frame's time, scaled by
    the strength, and blends them, at full resolution, in the source's colour format.
 
