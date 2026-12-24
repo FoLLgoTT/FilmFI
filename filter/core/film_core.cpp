@@ -123,7 +123,7 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
     };
     // Host waits block the thread instead of spinning a CPU core.
     const unsigned host_wait = cudaEventDisableTiming | cudaEventBlockingSync;
-    events(slot_ready_, cfg.slots, cudaEventDisableTiming);
+    events(slot_ready_, cfg.slots, host_wait);
     events(pair_ready_, cfg.pairs, cudaEventDisableTiming);
     events(stats_ready_, cfg.pairs, host_wait);
     events(cam_ready_, cfg.pairs, host_wait);
@@ -192,6 +192,11 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
     cam_done_.assign(cfg.pairs, false);
     out_y_.Alloc(row, cfg.height);
     out_uv_.Alloc(row, cfg.height / 2);
+    try {
+        download_.Init(row * cfg.height + row * (cfg.height / 2));
+    } catch (const std::exception& e) {  // only slower without it
+        if (log) log(std::string("frames are copied without page-locked memory: ") + e.what());
+    }
 
     // Engine I/O that never changes.
     for (Level& lv : levels_)
@@ -246,6 +251,20 @@ void FilmCore::Upload(int slot, const void* y, size_t y_pitch, const void* uv, s
     FILMFI_CUDA(cudaMemcpy2DAsync(s.uv.get(), s.uv.pitch(), uv, uv_pitch, s.uv.width_bytes(), s.uv.rows(),
                                   cudaMemcpyHostToDevice, stream_));
     FILMFI_CUDA(cudaEventRecord(slot_ready_.at(slot), stream_));
+}
+
+void FilmCore::WaitUpload(int slot) { FILMFI_CUDA(cudaEventSynchronize(slot_ready_.at(slot))); }
+
+void FilmCore::Drain() noexcept { cudaStreamSynchronize(stream_); }
+
+bool PinHostMemory(void* p, size_t bytes) {
+    if (cudaHostRegister(p, bytes, cudaHostRegisterDefault) == cudaSuccess) return true;
+    cudaGetLastError();
+    return false;
+}
+
+void UnpinHostMemory(void* p) {
+    if (cudaHostUnregister(p) != cudaSuccess) cudaGetLastError();
 }
 
 void FilmCore::Prepare(int slot) {
@@ -375,24 +394,24 @@ void FilmCore::Blend(int pair, double w, Curve curve) {
 }
 
 void FilmCore::Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch) {
-    FILMFI_CUDA(cudaMemcpy2DAsync(y, y_pitch, out_y_.get(), out_y_.pitch(), out_y_.width_bytes(), out_y_.rows(),
-                                  cudaMemcpyDeviceToHost, render_));
-    FILMFI_CUDA(cudaMemcpy2DAsync(uv, uv_pitch, out_uv_.get(), out_uv_.pitch(), out_uv_.width_bytes(),
-                                  out_uv_.rows(), cudaMemcpyDeviceToHost, render_));
-    FinishRender();
+    DownloadPlanes(out_y_, out_uv_, y, y_pitch, uv, uv_pitch);
 }
 
 void FilmCore::DownloadFrame(int slot, void* y, size_t y_pitch, void* uv, size_t uv_pitch) {
     const Slot& s = slots_.at(slot);
     FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(slot), 0));
-    FILMFI_CUDA(cudaMemcpy2DAsync(y, y_pitch, s.y.get(), s.y.pitch(), s.y.width_bytes(), s.y.rows(),
-                                  cudaMemcpyDeviceToHost, render_));
-    FILMFI_CUDA(cudaMemcpy2DAsync(uv, uv_pitch, s.uv.get(), s.uv.pitch(), s.uv.width_bytes(), s.uv.rows(),
-                                  cudaMemcpyDeviceToHost, render_));
-    FinishRender();
+    DownloadPlanes(s.y, s.uv, y, y_pitch, uv, uv_pitch);
 }
 
-void FilmCore::FinishRender() {
+void FilmCore::DownloadPlanes(const DevicePlane& py, const DevicePlane& puv, void* y, size_t y_pitch, void* uv, size_t uv_pitch) {
+    const FrameDownload::Plane planes[2] = {{py.get(), py.pitch(), y, y_pitch, py.width_bytes(), py.rows()},
+                                            {puv.get(), puv.pitch(), uv, uv_pitch, puv.width_bytes(), puv.rows()}};
+    if (download_.ready()) {
+        download_.Copy(planes, render_);
+    } else {
+        for (const auto& p : planes)
+            FILMFI_CUDA(cudaMemcpy2DAsync(p.dst, p.dst_pitch, p.src, p.src_pitch, p.width_bytes, p.rows, cudaMemcpyDeviceToHost, render_));
+    }
     FILMFI_CUDA(cudaEventRecord(render_idle_, render_));
     FILMFI_CUDA(cudaStreamSynchronize(render_));
 }

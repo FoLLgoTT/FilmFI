@@ -20,6 +20,7 @@ namespace filmfi {
 class SideDataSample : public CMediaSample, public IMediaSideData {
 public:
     SideDataSample(CBaseAllocator* allocator, HRESULT* hr, BYTE* buffer, LONG size);
+    ~SideDataSample() override;
 
     // IUnknown: CMediaSample keeps the reference count and returns the sample to the
     // allocator when it drops to zero.
@@ -32,6 +33,8 @@ public:
     STDMETHODIMP GetSideData(GUID type, const BYTE** data, size_t* size) override;
 
     void ClearSideData();
+    // Page-locks the buffer at the first call, for faster copies to the GPU.
+    void Pin();
 
 private:
     struct GuidLess {
@@ -39,6 +42,7 @@ private:
     };
     CCritSec lock_;
     std::map<GUID, std::vector<BYTE>, GuidLess> entries_;
+    bool pin_tried_ = false, pinned_ = false;
 };
 
 class SideDataAllocator : public CBaseAllocator {
@@ -66,6 +70,9 @@ private:
     std::map<CMediaSample*, BYTE*> mem_;  // every sample and its memory
     std::set<CMediaSample*> retired_;     // old-size samples still outstanding
 };
+
+// SideDataSample::Pin if the sample is one of ours; nothing for samples of other allocators.
+void PinSample(IMediaSample* sample);
 
 // All side data types defined by LAV; copied from input to output samples.
 void CopySideData(IMediaSample* from, IMediaSample* to);

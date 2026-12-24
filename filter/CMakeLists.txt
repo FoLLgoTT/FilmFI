@@ -50,6 +50,7 @@ get_filename_component(FILMFI_SOURCE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/.. ABSOLUT
 
 add_library(filmfi_core STATIC
     core/film_core.cpp core/film_core.h
+    core/frame_download.cpp core/frame_download.h
     core/kernels.cu core/kernels.h
     core/trt_engine.cpp core/trt_engine.h
     core/cuda_util.h)
