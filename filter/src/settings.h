@@ -2,7 +2,7 @@
 // Environment variables override the stored values (tests, diagnostics):
 //   FILMFI_MODE (off/1-5/custom), FILMFI_CUSTOM (strength 0.05-1), FILMFI_NETWORK_RES, FILMFI_MAX_FPS, FILMFI_LOG (log file path),
 //   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1), FILMFI_DOUBLE_FHD (0/1),
-//   FILMFI_FAST_BLEND (0/1).
+//   FILMFI_FAST_BLEND (0/1), FILMFI_NATIVE_INPUT (0/1), FILMFI_NATIVE_OUTPUT (0/1).
 // The motion network is always IFRNet-L.
 // The filter reads the settings at every playback start, seek and new segment; the property page
 // writes them.
@@ -28,6 +28,8 @@ struct Settings {
                                // integer that keeps it at or below the cap, see CapRate)
     bool camera = true;        // camera-motion fit: steady slow pans at reduced network resolution
     bool fast_blend = true;    // scenes that move very fast: film frames, evenly blended, instead of interpolation
+    bool native_input = true;  // decoded frames as D3D11 textures, if the decoder has them (read at the connection)
+    bool native_output = true; // finished frames as D3D11 textures, if the renderer takes them (read at the connection)
     double custom = 0.6;       // Custom: fixed strength, kCustomMin..kCustomMax
     bool log = false;          // write %LOCALAPPDATA%\FilmFI\filmfi.log
     bool log_pairs = false;    // with log: statistics and decision of every pair

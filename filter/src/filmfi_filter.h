@@ -26,9 +26,11 @@
 #include "display_rate.h"
 #include "filmfi_status.h"
 #include "interpolator.h"
+#include "native_output.h"
 #include "scheduler.h"
 #include "build_overlay.h"
 #include "side_data.h"
+#include "texture_reader.h"
 
 namespace filmfi {
 
@@ -132,6 +134,14 @@ public:
     HRESULT SetMediaType(PIN_DIRECTION dir, const CMediaType* mt) override;
     HRESULT CompleteConnect(PIN_DIRECTION dir, IPin* pin) override;
     HRESULT BreakConnect(PIN_DIRECTION dir) override;
+    // The decoder gives us its D3D11 device: its samples hold textures (IMediaSampleD3D11).
+    HRESULT ActivateNativeInput(ID3D11Device* device, HANDLE mutex);
+    bool NativeInputActive() {
+        std::lock_guard<std::mutex> lock(decoder_mu_);
+        return !decoder_devices_.empty();
+    }
+    // Output as D3D11 textures for a connection to this renderer; null: not wanted or not possible.
+    std::unique_ptr<NativeOutput> MakeNativeOutput(IMemInputPin* renderer);
 
     // CTransformFilter: streaming
     HRESULT Receive(IMediaSample* sample) override;
@@ -195,10 +205,12 @@ private:
     // False if nothing was sent (the picture is gone, or stopping).
     bool DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair = -1, double interp_t = -1.0,
                      bool blend = false);  // blend: interp_t is the share of the pair's later frame, no motion
-    // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer.
+    // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer or texture.
     IMediaSample* NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start, REFERENCE_TIME stop,
-                            BYTE** dst);
+                            FrameTarget* dst);
     void SendOutput(IMediaSample* out);
+    // The picture of a decoder's sample; false: it cannot be read.
+    bool Picture(const SourceFrame& frame, FrameSource* src);
     // The renderer's buffers can hold the core's frames of this format.
     bool OutputFits(int width, int height, int bytes_per_px) const;
     // Adds a frame to the GPU core and makes it the last held frame; pair index as Interpolator::Push.
@@ -262,6 +274,17 @@ private:
     uint64_t blended_ = 0;     // output frames blended from two film frames (very fast motion)
     uint64_t held_back_ = 0;   // output frames between source frames shown as a source frame (mode, cuts)
     Interpolator interp_;
+    // D3D11 devices of the decoder and the mutexes (our handles) that guard their contexts, newest last.
+    struct DecoderDevice {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        HANDLE mutex = nullptr;
+    };
+    std::mutex decoder_mu_;
+    std::vector<DecoderDevice> decoder_devices_;
+    void ForgetDecoderDevices();
+    TextureReader reader_;           // output thread
+    int input_kind_ = -1;            // last frame from memory (0) or a texture (1), for the log
+    bool OverlayDue() const;
     void DrawOverlay(BYTE* frame);
     BuildOverlay overlay_;           // engine build progress or error message drawn into the frames
     std::wstring notice_;            // the interpolator's error message

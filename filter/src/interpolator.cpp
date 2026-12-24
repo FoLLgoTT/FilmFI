@@ -518,7 +518,7 @@ void Interpolator::Reset() {
     switch_.Reset();
 }
 
-Interpolator::Uploaded Interpolator::UploadFrame(const uint8_t* frame, int height, int stride) {
+Interpolator::Uploaded Interpolator::UploadFrame(const FrameSource& frame) {
     if (const Matrix m = static_cast<Matrix>(matrix_.load()); m != core_matrix_) {
         core_->SetMatrix(m);
         core_matrix_ = m;
@@ -538,7 +538,7 @@ Interpolator::Uploaded Interpolator::UploadFrame(const uint8_t* frame, int heigh
     next_frame_ = (next_frame_ + 1) % kFrameSlots;
     frame_valid_[slot] = false;
     try {
-        core_->Upload(slot, frame, stride, frame + static_cast<size_t>(stride) * height, stride);
+        Upload(slot, frame);
         core_->Prepare(slot);
         if (ps >= 0) {
             next_pair_slot_ = (next_pair_slot_ + 1) % kPairSlots;
@@ -552,14 +552,14 @@ Interpolator::Uploaded Interpolator::UploadFrame(const uint8_t* frame, int heigh
     return {slot, ps};
 }
 
-int64_t Interpolator::Push(uint64_t seq, const uint8_t* frame, int width, int height, int stride) {
+int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, int height) {
     if (!Ready()) return -2;
-    if (width != fmt_.width || height != fmt_.height || stride < width * (fmt_.nv12 ? 1 : 2)) {
+    if (width != fmt_.width || height != fmt_.height || frame.stride < width * (fmt_.nv12 ? 1 : 2)) {
         Reset();
         return -2;
     }
     try {
-        const Uploaded st = UploadFrame(frame, height, stride);
+        const Uploaded st = UploadFrame(frame);
         const int slot = st.slot;
         frame_seq_[slot] = seq;
         frame_valid_[slot] = true;
@@ -636,12 +636,55 @@ bool Interpolator::Decided(int64_t pair, Decision* d) {
     return true;
 }
 
-bool Interpolator::Render(int64_t pair, double t, uint8_t* dst, int stride) {
+void Interpolator::Upload(int slot, const FrameSource& frame) {
+    const uint8_t* data = frame.data;
+    if (frame.texture) {
+        if (frame.reader->cuda()) {
+            try {
+                // Tests: FILMFI_TEST_FAIL_INPUT=n makes reading the n-th texture fail.
+                static int textures = 0;
+                wchar_t buf[32];
+                if (GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_INPUT", buf, 32) && ++textures == _wtol(buf))
+                    throw TextureError("test failure (FILMFI_TEST_FAIL_INPUT)");
+                core_->UploadTexture(slot, *frame.reader, frame.texture.Get(), frame.slice);
+                return;
+            } catch (const TextureError& e) {
+                Log("%s; the decoder's frames go through memory from here on", e.what());
+                frame.reader->DisableCuda();
+            }
+        }
+        data = frame.reader->ReadBack(frame.texture.Get(), frame.slice);
+    }
+    core_->Upload(slot, data, frame.stride, data + static_cast<size_t>(frame.stride) * fmt_.height, frame.stride);
+}
+
+void Interpolator::Output(int slot, const FrameTarget& dst) {
+    if (dst.texture && dst.writer->Takes(fmt_.width, fmt_.height, fmt_.nv12)) {
+        try {
+            // Tests: FILMFI_TEST_FAIL_TEXTURE=n makes the n-th texture fail.
+            static int textures = 0;
+            wchar_t buf[32];
+            if (GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_TEXTURE", buf, 32) && ++textures == _wtol(buf))
+                throw TextureError("test failure (FILMFI_TEST_FAIL_TEXTURE)");
+            core_->WriteTexture(slot, *dst.writer, dst.texture);
+            return;
+        } catch (const TextureError& e) {
+            Log("%s; the frames go to the textures through memory from here on", e.what());
+            dst.writer->DisableCuda();
+        }
+    }
+    uint8_t* uv = dst.data + static_cast<size_t>(dst.stride) * fmt_.height;
+    if (slot >= 0) core_->DownloadFrame(slot, dst.data, dst.stride, uv, dst.stride);
+    else core_->Download(dst.data, dst.stride, uv, dst.stride);
+    if (dst.texture) dst.writer->Upload(dst.data, dst.stride, dst.texture);
+}
+
+bool Interpolator::Render(int64_t pair, double t, const FrameTarget& dst) {
     const PairInfo* p = FindPair(pair);
     if (!Ready() || !p) return false;
     try {
         core_->Synthesize(p->slot, t);
-        core_->Download(dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
+        Output(-1, dst);
         return true;
     } catch (const std::exception& e) {
         Fail("render", e);
@@ -649,7 +692,7 @@ bool Interpolator::Render(int64_t pair, double t, uint8_t* dst, int stride) {
     }
 }
 
-bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, uint8_t* dst, int stride) {
+bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst) {
     const PairInfo* p = FindPair(pair);
     if (!Ready() || !p) return false;
     try {
@@ -659,7 +702,7 @@ bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, uint8_t* dst
         if (GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_BLEND", buf, 32) && ++blends <= _wtol(buf))
             throw CoreError("test failure (FILMFI_TEST_FAIL_BLEND)");
         core_->Blend(p->slot, w, curve);
-        core_->Download(dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
+        Output(-1, dst);
         return true;
     } catch (const std::exception& e) {
         Fail("blend", e);
@@ -667,12 +710,12 @@ bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, uint8_t* dst
     }
 }
 
-bool Interpolator::RenderSource(uint64_t seq, uint8_t* dst, int stride) {
+bool Interpolator::RenderSource(uint64_t seq, const FrameTarget& dst) {
     if (!Ready()) return false;
     for (int i = 0; i < kFrameSlots; ++i) {
         if (!frame_valid_[i] || frame_seq_[i] != seq) continue;
         try {
-            core_->DownloadFrame(i, dst, stride, dst + static_cast<size_t>(stride) * fmt_.height, stride);
+            Output(i, dst);
             return true;
         } catch (const std::exception& e) {
             Fail("render", e);

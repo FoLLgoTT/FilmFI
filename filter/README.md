@@ -14,6 +14,8 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | Stable pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
 | Fewer smears | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | see "Motion-adaptive network resolution" |
 | No artifacts in fast scenes | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | on by default; see "Decisions per pair" |
+| D3D11 native: input | `NativeInput` | `FILMFI_NATIVE_INPUT` (`0`/`1`) | on by default, read when the decoder is connected to the filter; see "Input as textures" |
+| D3D11 native: output | `NativeOutput` | `FILMFI_NATIVE_OUTPUT` (`0`/`1`) | on by default, read when the filter is connected to the renderer; see "Output as textures" |
 | Log file | `Log`, `LogPairs` | `FILMFI_LOG` (path), `FILMFI_LOG_PAIRS` | `%LOCALAPPDATA%\FilmFI\filmfi.log`, restarted above 20 MB (the old one is kept as `.old`) |
 
 The registry values are in `HKCU\Software\FilmFI`. The page names any environment override that
@@ -124,6 +126,9 @@ filmfi_graphtest typeseek <file> --change s [--reject|--lose]  # seeks around a 
 filmfi_graphtest copytest         # frame copy between formats (no file, no GPU)
 filmfi_graphtest soak <file> [--seconds n|0] [--seek-every s] [--fail-after n] [--apply-at s]
 filmfi_graphtest madvr <file> [--seconds n] [--fps display|rate] [--fullscreen]  # plays into madVR, prints drawn and dropped frames
+                 [--seek-every s] [--shot <bmp>]  # seeks, stop/run and pause in turn; picture at the end
+# --native (all modes but madvr and speed): the test's renderer takes D3D11 textures and reads them
+# back, so the same checks cover the output as textures. seek needs a file of more than 10 minutes
 ```
 
 With `FILMFI_FAST_BLEND=1`, `rate` prints which frame each output frame shows (`==*|=*` is the
@@ -145,6 +150,9 @@ Diagnostic variables:
 | `FILMFI_TEST_FAIL_AFTER` | simulates a GPU error after n source frames |
 | `FILMFI_TEST_FAIL_LOAD` | makes the first n attempts to load the engines fail like too little video memory |
 | `FILMFI_TEST_FAIL_BLEND` | makes the first n even blends fail |
+| `FILMFI_TEST_FAIL_TEXTURE` | makes writing the n-th output texture from CUDA fail |
+| `FILMFI_TEST_FAIL_INPUT` | makes reading the n-th texture of the decoder into CUDA fail |
+| `FILMFI_TEST_FAIL_COPY` | makes the n-th direct copy from a decoder texture into an output texture fail |
 | `GRAPHTEST_DUMP` | `filmfi_graphtest` writes output frames 20–24 as raw files to this folder |
 
 ## Design
@@ -168,6 +176,51 @@ allocator properties exactly; otherwise LAV switches to its own allocator and th
 lost. Every output frame carries the side data of the source frame it shows (intermediate frames:
 the nearer one). The YCbCr matrix comes from LAV's DXVA extended format bits, else from the frame
 size and bit depth.
+
+### Input as textures
+
+- The input pin offers `ID3D11DecoderConfiguration`, as a renderer does. LAV Video (hardware decoder
+  D3D11, native) then hands over its device, and its samples hold a slice of the decoder's texture
+  array. After that the pin offers no allocator any more: LAV would take it before its own, which
+  alone has the textures.
+- `TextureReader` (`core/texture_reader.h`): the picture is copied into a texture of our own on the
+  decoder's device (guarded by the decoder's mutex, and waiting for the decoding), split into a Y
+  and a UV texture on a second device (`PlaneDevice`, shared with the output) and copied to CUDA from
+  there. In pass-through it goes straight into the output texture.
+- Each sample is looked at on its own: without a texture (software decoding, another decoder, setting
+  off) it is read from memory as before. If CUDA cannot read the textures, or the direct copy into the
+  output textures fails (decoder and renderer on different GPUs), they are read back to memory from
+  then on.
+- When the frame size changes in the middle of a file, LAV flushes everything behind it to get its
+  textures back; about five source frames that wait in the filter are lost each time. Over memory
+  they are not, so `compare` on such a file only succeeds with `FILMFI_NATIVE_INPUT=0`.
+- Measured as below, with texture output: upload + analysis 29 instead of 31 ms per source frame, 0.7
+  instead of 0.8 processor cores, no dropped frames either way.
+
+### Output as textures
+
+- `NativeOutput` (`src/native_output.h`): if the renderer's input pin offers
+  `ID3D11DecoderConfiguration` (madVR; the interface LAV Video uses for "D3D11 native"), the output
+  pin gives it a D3D11 device and an allocator of its own, whose samples hand out NV12 or P010
+  textures instead of memory. The renderer is asked for its number of buffers only after it has the
+  device: madVR then wants 16.
+- `TextureWriter` (`core/texture_writer.h`): CUDA cannot write P010 textures, so it writes a Y and a
+  UV texture, and a pixel shader draws them into the target's planes. This runs on a second D3D11
+  device, because madVR draws with the first one and a change to its context stops the playback. The
+  sample is delivered when the GPU has finished the texture, else the old picture is read.
+- Pictures that are in memory (pass-through, building the engines, messages) are uploaded into the
+  textures.
+- Memory is used as before if the setting is off, the renderer does not take textures, it uses
+  another GPU, the format is P016 or YV12, or the setup fails; the log names the reason (`output:`).
+  If CUDA cannot write the textures during playback, the frames go into them through memory. The
+  connection itself cannot be changed during playback: if the D3D11 device is lost (driver reset),
+  the video has to be opened again.
+- A new frame size replaces all textures; those the renderer still holds are freed when they come back.
+- Measured with `filmfi_graphtest madvr` (RTX 3060 Ti, 2160p24 → 60 fps in a window, mode 5, 20 s,
+  two runs each): no dropped frames and 0.8 processor cores with textures, about 300 dropped frames
+  and 1.3 cores over memory; upload + analysis takes 31 instead of 35 ms per source frame. Full
+  screen this GPU is overloaded either way at network resolution 0.25 (about 22 fps drawn); at
+  0.1875 both ways play without drops.
 
 ### GPU core (`core/`)
 

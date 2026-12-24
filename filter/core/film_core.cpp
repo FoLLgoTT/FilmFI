@@ -1,5 +1,8 @@
 #include "film_core.h"
 
+#include "texture_reader.h"
+#include "texture_writer.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -237,15 +240,27 @@ void FilmCore::InitLevel(Level& lv, double res, const BuildOptions& enc_build, c
     lv.active = true;
 }
 
-void FilmCore::Upload(int slot, const void* y, size_t y_pitch, const void* uv, size_t uv_pitch) {
+void FilmCore::BeginUpload(int slot) {
     cudaGetLastError();  // an old error of this thread must not count against a core set up again
-    Slot& s = slots_.at(slot);
+    (void)slots_.at(slot);
     // The slot's old frame is gone: forget its network input.
     for (Level& lv : levels_)
         for (NetSlot& n : lv.nets)
             if (n.frame == slot) n.frame = -1;
     // The slot may still be read by an earlier render.
     FILMFI_CUDA(cudaStreamWaitEvent(stream_, render_idle_, 0));
+}
+
+void FilmCore::UploadTexture(int slot, TextureReader& reader, ID3D11Texture2D* texture, unsigned slice) {
+    BeginUpload(slot);
+    Slot& s = slots_[slot];
+    reader.Read(texture, slice, s.y.get(), s.y.pitch(), s.uv.get(), s.uv.pitch(), stream_);
+    FILMFI_CUDA(cudaEventRecord(slot_ready_.at(slot), stream_));
+}
+
+void FilmCore::Upload(int slot, const void* y, size_t y_pitch, const void* uv, size_t uv_pitch) {
+    BeginUpload(slot);
+    Slot& s = slots_[slot];
     FILMFI_CUDA(cudaMemcpy2DAsync(s.y.get(), s.y.pitch(), y, y_pitch, s.y.width_bytes(), s.y.rows(),
                                   cudaMemcpyHostToDevice, stream_));
     FILMFI_CUDA(cudaMemcpy2DAsync(s.uv.get(), s.uv.pitch(), uv, uv_pitch, s.uv.width_bytes(), s.uv.rows(),
@@ -414,6 +429,13 @@ void FilmCore::DownloadPlanes(const DevicePlane& py, const DevicePlane& puv, voi
     }
     FILMFI_CUDA(cudaEventRecord(render_idle_, render_));
     FILMFI_CUDA(cudaStreamSynchronize(render_));
+}
+
+void FilmCore::WriteTexture(int slot, TextureWriter& writer, ID3D11Texture2D* target) {
+    if (slot >= 0) FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(slot), 0));
+    const DevicePlane& y = slot >= 0 ? slots_.at(slot).y : out_y_;
+    const DevicePlane& uv = slot >= 0 ? slots_.at(slot).uv : out_uv_;
+    writer.Write(y.get(), y.pitch(), uv.get(), uv.pitch(), target, render_, render_idle_);
 }
 
 void FilmCore::Sync() {

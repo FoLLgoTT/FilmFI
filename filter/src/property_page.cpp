@@ -50,7 +50,7 @@ void FillRes(HWND dlg, int sel, bool double_fhd) {
 
 std::wstring EnvOverrides() {
     std::wstring s;
-    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND"}) {
+    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT"}) {
         wchar_t buf[MAX_PATH];
         if (GetEnvironmentVariableW(name, buf, MAX_PATH)) {
             s += s.empty() ? L"Environment variables override these settings: " : L", ";
@@ -120,6 +120,8 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     CheckDlgButton(m_Dlg, IDC_ADAPTIVE_RES, s.adaptive_res ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_CAMERA, s.camera ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_FAST_BLEND, s.fast_blend ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(m_Dlg, IDC_NATIVE_INPUT, s.native_input ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(m_Dlg, IDC_NATIVE_OUTPUT, s.native_output ? BST_CHECKED : BST_UNCHECKED);
     SetDlgItemTextW(m_Dlg, IDC_OVERRIDES, EnvOverrides().c_str());
     loading_ = false;
     UpdateStatus();
@@ -149,6 +151,8 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     s.adaptive_res = IsDlgButtonChecked(m_Dlg, IDC_ADAPTIVE_RES) == BST_CHECKED;
     s.camera = IsDlgButtonChecked(m_Dlg, IDC_CAMERA) == BST_CHECKED;
     s.fast_blend = IsDlgButtonChecked(m_Dlg, IDC_FAST_BLEND) == BST_CHECKED;
+    s.native_input = IsDlgButtonChecked(m_Dlg, IDC_NATIVE_INPUT) == BST_CHECKED;
+    s.native_output = IsDlgButtonChecked(m_Dlg, IDC_NATIVE_OUTPUT) == BST_CHECKED;
     if (!s.Save()) MessageBoxW(m_Dlg, L"The settings could not be saved.", L"FilmFI", MB_ICONWARNING);
     else if (status_) status_->ApplySettings();  // takes effect at once (short re-sync of the picture)
     m_bDirty = FALSE;
@@ -170,7 +174,8 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
                 SetDirty();
                 return TRUE;
             }
-            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_CAMERA || id == IDC_FAST_BLEND))) {
+            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_CAMERA || id == IDC_FAST_BLEND ||
+                                                                              id == IDC_NATIVE_INPUT || id == IDC_NATIVE_OUTPUT))) {
                 SetDirty();
                 return TRUE;
             }
@@ -258,8 +263,9 @@ void FilmFIPropertyPage::UpdateStatus() {
                        st.delivered, st.interpolated, st.blended, st.held_back);
             text += buf;
             swprintf_s(buf, L"Mean GPU step times: upload + analysis %.1f ms per source frame, intermediate frame "
-                            L"%.1f ms, source frame %.1f ms.\n",
-                       st.ms_push, st.ms_render, st.ms_source);
+                            L"%.1f ms, source frame %.1f ms. Input: %s, output: %s.\n",
+                       st.ms_push, st.ms_render, st.ms_source, st.native_input ? L"D3D11 native" : L"memory",
+                       st.native_output ? L"D3D11 native" : L"memory");
             text += buf;
         }
     }

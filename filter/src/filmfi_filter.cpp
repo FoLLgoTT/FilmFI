@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "native_output.h"
 #include "side_data.h"
 #include "version.h"
 
@@ -25,12 +26,56 @@ DEFINE_GUID(FILMFI_SUBTYPE_YV12, 0x32315659, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0
 namespace filmfi {
 
 // ---------------------------------------------------------------------------------------------
+// Output pin that gives the output thread access to the downstream allocator and input pin, and sets
+// up the output as textures.
+class FilmFIOutputPin : public CTransformOutputPin {
+public:
+    FilmFIOutputPin(FilmFIFilter* filter, HRESULT* hr)
+        : CTransformOutputPin(NAME("FilmFI output pin"), filter, hr, L"Out"), filter_(filter) {}
+    IMemAllocator* allocator() const { return m_pAllocator; }
+    IMemInputPin* downstream_input() const { return m_pInputPin; }
+    NativeOutput* native() const { return native_.get(); }  // null: the output uses memory
+
+    HRESULT DecideAllocator(IMemInputPin* pin, IMemAllocator** allocator) override {
+        native_ = filter_->MakeNativeOutput(pin);
+        if (!native_) return CTransformOutputPin::DecideAllocator(pin, allocator);
+        *allocator = native_->allocator();
+        (*allocator)->AddRef();
+        return S_OK;
+    }
+    HRESULT BreakConnect() override {
+        const HRESULT hr = CTransformOutputPin::BreakConnect();
+        native_.reset();
+        return hr;
+    }
+
+private:
+    FilmFIFilter* filter_;
+    std::unique_ptr<NativeOutput> native_;
+};
+
+static FilmFIOutputPin* Out(CTransformOutputPin* pin) { return static_cast<FilmFIOutputPin*>(pin); }
+
 // Input pin that offers the side data allocator, so the decoder can attach HDR metadata.
 
-class FilmFIInputPin : public CTransformInputPin {
+// To LAV Video it looks like a renderer that takes D3D11 textures (ID3D11DecoderConfiguration); a
+// decoder that does not ask, or decodes in software, delivers in memory as ever.
+class FilmFIInputPin : public CTransformInputPin, public ID3D11DecoderConfiguration {
 public:
     FilmFIInputPin(CTransformFilter* filter, HRESULT* hr)
         : CTransformInputPin(NAME("FilmFI input pin"), filter, hr, L"In") {}
+
+    DECLARE_IUNKNOWN
+    STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv) override {
+        CheckPointer(ppv, E_POINTER);
+        if (riid == __uuidof(ID3D11DecoderConfiguration) && Settings::Load().native_input && NvidiaAdapterIndex() >= 0)
+            return GetInterface(static_cast<ID3D11DecoderConfiguration*>(this), ppv);
+        return CTransformInputPin::NonDelegatingQueryInterface(riid, ppv);
+    }
+    HRESULT STDMETHODCALLTYPE ActivateD3D11Decoding(ID3D11Device* device, ID3D11DeviceContext*, HANDLE mutex, UINT) override {
+        return static_cast<FilmFIFilter*>(m_pTransformFilter)->ActivateNativeInput(device, mutex);
+    }
+    UINT STDMETHODCALLTYPE GetD3D11AdapterIndex() override {  return static_cast<UINT>((std::max)(NvidiaAdapterIndex(), 0)); }
 
     // The base class checks a new input type against the current output type (same height),
     // which rejects a frame size change mid-stream. The filter passes a new input type on to
@@ -40,6 +85,10 @@ public:
         if (hr != S_OK) return hr;
         CBasePin* out = m_pTransformFilter->GetPin(1);
         if (out && out->IsConnected()) {
+            if (static_cast<FilmFIOutputPin*>(out)->native() && !NativeOutput::Supports(ParseFormat(*mt))) {
+                Log("no output textures for the new input type");
+                return VFW_E_TYPE_NOT_ACCEPTED;
+            }
             CMediaType o(*mt);
             if (out->GetConnected()->QueryAccept(&o) != S_OK) {
                 Log("renderer does not accept the new input type");
@@ -61,6 +110,8 @@ public:
     // (including alignment), otherwise LAV falls back to its own allocator, whose samples
     // cannot carry side data.
     STDMETHODIMP GetAllocator(IMemAllocator** allocator) override {
+        // LAV takes the pin's allocator before its own, but only its own has the textures.
+        if (static_cast<FilmFIFilter*>(m_pTransformFilter)->NativeInputActive()) return VFW_E_NO_ALLOCATOR;
         if (!allocator) return E_POINTER;
         CAutoLock lock(m_pLock);
         if (!m_pAllocator) {
@@ -79,16 +130,6 @@ public:
     }
 };
 
-// Output pin that gives the output thread access to the downstream allocator and input pin.
-class FilmFIOutputPin : public CTransformOutputPin {
-public:
-    FilmFIOutputPin(CTransformFilter* filter, HRESULT* hr)
-        : CTransformOutputPin(NAME("FilmFI output pin"), filter, hr, L"Out") {}
-    IMemAllocator* allocator() const { return m_pAllocator; }
-    IMemInputPin* downstream_input() const { return m_pInputPin; }
-};
-
-static FilmFIOutputPin* Out(CTransformOutputPin* pin) { return static_cast<FilmFIOutputPin*>(pin); }
 
 // ---------------------------------------------------------------------------------------------
 // Formats
@@ -274,7 +315,10 @@ FilmFIFilter::FilmFIFilter(LPUNKNOWN outer, HRESULT* hr) : CTransformFilter(NAME
     if (hr) *hr = S_OK;
 }
 
-FilmFIFilter::~FilmFIFilter() { StopStreaming(); }
+FilmFIFilter::~FilmFIFilter() {
+    StopStreaming();
+    ForgetDecoderDevices();
+}
 
 STDMETHODIMP FilmFIFilter::NonDelegatingQueryInterface(REFIID riid, void** ppv) {
     CheckPointer(ppv, E_POINTER);
@@ -471,12 +515,78 @@ HRESULT FilmFIFilter::CompleteConnect(PIN_DIRECTION dir, IPin* pin) {
     return CTransformFilter::CompleteConnect(dir, pin);
 }
 
+HRESULT FilmFIFilter::ActivateNativeInput(ID3D11Device* device, HANDLE mutex) {
+    CheckPointer(device, E_POINTER);
+    SetLogPath(Settings::Load().LogPath());  // the input is connected before the settings are read
+    DecoderDevice d;
+    d.device = device;
+    // A handle of our own: the decoder may close its one while its frames still wait here.
+    if (mutex && !DuplicateHandle(GetCurrentProcess(), mutex, GetCurrentProcess(), &d.mutex, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return E_FAIL;
+    Log("input: the decoder offers D3D11 textures");
+    std::lock_guard<std::mutex> lock(decoder_mu_);
+    decoder_devices_.push_back(std::move(d));
+    return S_OK;
+}
+
+void FilmFIFilter::ForgetDecoderDevices() {
+    reader_.Release();
+    std::lock_guard<std::mutex> lock(decoder_mu_);
+    for (DecoderDevice& d : decoder_devices_)
+        if (d.mutex) CloseHandle(d.mutex);
+    decoder_devices_.clear();
+}
+
+bool FilmFIFilter::Picture(const SourceFrame& frame, FrameSource* src) {
+    *src = FrameSource{};
+    src->stride = frame.fmt.stride;
+    Microsoft::WRL::ComPtr<IMediaSampleD3D11> native;
+    const bool texture = SUCCEEDED(frame.sample->QueryInterface(__uuidof(IMediaSampleD3D11), &native));
+    if (input_kind_ != static_cast<int>(texture)) {
+        input_kind_ = texture;
+        Log("input: %s", texture ? "D3D11 textures" : "memory");
+        std::lock_guard<std::mutex> lock(status_mu_);
+        status_.native_input = texture;
+    }
+    if (!texture) {
+        BYTE* data = nullptr;
+        if (FAILED(frame.sample->GetPointer(&data))) return false;
+        src->data = data;
+        return true;
+    }
+    try {
+        CheckTexture(native->GetD3D11Texture(0, &src->texture, &src->slice), "GetD3D11Texture");
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        src->texture->GetDevice(&device);
+        HANDLE mutex = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(decoder_mu_);
+            for (const DecoderDevice& d : decoder_devices_)
+                if (d.device == device) mutex = d.mutex;
+        }
+        reader_.Prepare(src->texture.Get(), frame.fmt.width, frame.fmt.height, mutex);
+        src->reader = &reader_;
+        return true;
+    } catch (const TextureError& e) {
+        Log("input: %s", e.what());
+        return false;
+    }
+}
+
+std::unique_ptr<NativeOutput> FilmFIFilter::MakeNativeOutput(IMemInputPin* renderer) {
+    ReloadSettings();
+    if (settings_.native_output) return NativeOutput::Create(renderer, out_fmt_);
+    Log("output: memory (setting)");
+    return nullptr;
+}
+
 HRESULT FilmFIFilter::BreakConnect(PIN_DIRECTION dir) {
     if (dir == PINDIR_INPUT) {
         in_type_.reset();
         late_type_.reset();
         pending_type_.reset();
         seen_type_.reset();
+        ForgetDecoderDevices();
     }
     return CTransformFilter::BreakConnect(dir);
 }
@@ -491,6 +601,7 @@ HRESULT FilmFIFilter::DecideBufferSize(IMemAllocator* allocator, ALLOCATOR_PROPE
     HRESULT hr = allocator->SetProperties(props, &actual);
     if (FAILED(hr)) return hr;
     if (actual.cbBuffer < size || actual.cBuffers < 1) return E_FAIL;
+    Log("output buffers: %ld", actual.cBuffers);
     return S_OK;
 }
 
@@ -639,7 +750,9 @@ HRESULT FilmFIFilter::Receive(IMediaSample* sample) {
     if (HRESULT hr = delivery_hr_.load(); hr != S_OK) return hr;
     f.type = in_type_;
     f.fmt = in_fmt_;
-    if (!f.fmt.valid || sample->GetActualDataLength() < FrameSize(f.fmt)) {
+    Microsoft::WRL::ComPtr<IMediaSampleD3D11> native;  // has a texture instead of data
+    if (!f.fmt.valid || (sample->GetActualDataLength() < FrameSize(f.fmt) &&
+                         FAILED(sample->QueryInterface(__uuidof(IMediaSampleD3D11), &native)))) {
         Log("input sample rejected: %ld bytes, format %dx%d needs %ld", sample->GetActualDataLength(), f.fmt.width,
             f.fmt.height, FrameSize(f.fmt));
         return E_UNEXPECTED;
@@ -765,6 +878,7 @@ HRESULT FilmFIFilter::StartStreaming() {
     {
         std::lock_guard<std::mutex> lock(status_mu_);
         status_.streaming = 1;
+        status_.native_output = Out(m_pOutput)->native() ? 1 : 0;
     }
     PublishStatus();
     polled_refresh_ = 0;
@@ -797,6 +911,8 @@ HRESULT FilmFIFilter::StopStreaming() {
     if (worker_.joinable()) worker_.join();
     ClearQueue();
     prev_.reset();
+    reader_.Release();
+    input_kind_ = -1;
     PublishStatus();
     {
         std::lock_guard<std::mutex> lock(status_mu_);
@@ -995,11 +1111,11 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
 }
 
 int64_t FilmFIFilter::PushToCore(const SourceFrame& frame) {
-    BYTE* data = nullptr;
+    FrameSource src;
     const double t0 = NowMs();
-    if (FAILED(frame.sample->GetPointer(&data))) return -2;
-    if (interp_.Ready()) PinSample(frame.sample);
-    const int64_t pair = interp_.Push(frame.seq, data, frame.fmt.width, frame.fmt.height, frame.fmt.stride);
+    if (!Picture(frame, &src)) return -2;
+    if (interp_.Ready() && src.data) PinSample(frame.sample);
+    const int64_t pair = interp_.Push(frame.seq, src, frame.fmt.width, frame.fmt.height);
     if (pair < -1) return pair;
     t_push_.Add(NowMs() - t0);
     auto held = std::make_shared<HeldFrame>();
@@ -1170,10 +1286,11 @@ void FilmFIFilter::ProcessNewSegment(const QueueItem& item) {
 }
 
 IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start,
-                                     REFERENCE_TIME stop, BYTE** dst) {
+                                     REFERENCE_TIME stop, FrameTarget* dst) {
     (void)slot;
     type_attached_ = false;
     const bool pass = sched_.pass_through();
+    NativeOutput* const native = Out(m_pOutput)->native();
     IMediaSample* out = nullptr;
     HRESULT hr = Out(m_pOutput)->allocator()->GetBuffer(&out, &start, &stop, 0);
     if (FAILED(hr) || !out) return nullptr;  // allocator decommitted: stopping
@@ -1188,10 +1305,25 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
         IPin* downstream = m_pOutput->GetConnected();
         if (downstream && downstream->QueryAccept(&mt) == S_OK) {
             // A larger frame needs larger buffers: re-size the renderer's allocator (as LAV does).
-            const LONG need = FrameSize(ParseFormat(mt));
+            const FrameFormat fmt = ParseFormat(mt);
+            const LONG need = FrameSize(fmt);
             ALLOCATOR_PROPERTIES props{};
             IMemAllocator* alloc = Out(m_pOutput)->allocator();
-            if (SUCCEEDED(alloc->GetProperties(&props)) && props.cbBuffer < need) {
+            if (native) {
+                // Textures have exactly the size of the frame. The sample in hand is an old one then.
+                if (!native->Fits(fmt)) {
+                    const double t0 = NowMs();
+                    out->Release();
+                    out = nullptr;
+                    if (!native->SetFormat(fmt)) {
+                        delivery_hr_ = E_FAIL;
+                        return nullptr;
+                    }
+                    Log("output textures now %dx%d, made in %.0f ms", fmt.width, fmt.height, NowMs() - t0);
+                    hr = alloc->GetBuffer(&out, &start, &stop, 0);
+                    if (FAILED(hr) || !out) return nullptr;
+                }
+            } else if (SUCCEEDED(alloc->GetProperties(&props)) && props.cbBuffer < need) {
                 out->Release();
                 out = nullptr;
                 Log("output buffers %ld -> %ld bytes", props.cbBuffer, need);
@@ -1225,9 +1357,22 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
         DeleteMediaType(changed);
         m_pOutput->SetMediaType(&mt);
     }
-    if (FAILED(out->GetPointer(dst)) || !out_fmt_.valid || out->GetSize() < FrameSize(out_fmt_)) {
-        out->Release();
-        return nullptr;
+    if (native) {
+        // The host memory in the target has the size of the textures.
+        if (!NativeOutput::Supports(out_fmt_) || !native->Fits(out_fmt_)) {
+            Log("output format %dx%d does not fit the textures", out_fmt_.width, out_fmt_.height);
+            out->Release();
+            delivery_hr_ = E_FAIL;
+            return nullptr;
+        }
+        *dst = native->Target(out);
+    } else {
+        *dst = FrameTarget{};
+        dst->stride = out_fmt_.stride;
+        if (FAILED(out->GetPointer(&dst->data)) || !out_fmt_.valid || out->GetSize() < FrameSize(out_fmt_)) {
+            out->Release();
+            return nullptr;
+        }
     }
     out->SetActualDataLength(FrameSize(out_fmt_));
     out->SetTime(&start, &stop);
@@ -1248,6 +1393,12 @@ void FilmFIFilter::SendOutput(IMediaSample* out) {
         delivery_hr_ = hr;
         if (FAILED(hr)) Log("renderer returned 0x%08lx", static_cast<unsigned long>(hr));
     }
+}
+
+bool FilmFIFilter::OverlayDue() const {
+    if (interp_.BuildProgress() >= 0) return true;
+    const uint64_t id = interp_.NoticeId();
+    return id && (id != notice_id_ || GetTickCount64() < notice_until_);
 }
 
 // Source frames show the progress while an engine is being built, and for some seconds
@@ -1275,18 +1426,52 @@ void FilmFIFilter::DrawOverlay(BYTE* frame) {
 void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     const bool pass = sched_.pass_through();
     // Pass-through keeps the source frame's own times and flags unchanged.
-    BYTE* dst_ptr = nullptr;
-    BYTE* src_ptr = nullptr;
-    if (FAILED(src.sample->GetPointer(&src_ptr))) return;
-    IMediaSample* out = NewOutput(slot, src.seq, pass ? src.start : slot.start, pass ? src.stop : slot.stop, &dst_ptr);
+    FrameTarget dst;
+    FrameSource picture;
+    if (!Picture(src, &picture)) {
+        delivery_hr_ = E_FAIL;
+        return;
+    }
+    IMediaSample* out = NewOutput(slot, src.seq, pass ? src.start : slot.start, pass ? src.stop : slot.stop, &dst);
     if (!out) return;
     const double t0 = NowMs();
-    CopyFrame(src_ptr, src.fmt, dst_ptr, out_fmt_);
+    // Nothing to draw into the picture: straight from the decoder's buffer or texture to the texture.
+    const bool overlay = !pass && OverlayDue();
+    const bool direct = dst.texture && !overlay && src.fmt.subtype == out_fmt_.subtype && src.fmt.width == out_fmt_.width &&
+                        src.fmt.height == out_fmt_.height;
+    try {
+        bool copied = false;
+        if (direct && picture.texture && reader_.direct()) {
+            try {
+                // Tests: FILMFI_TEST_FAIL_COPY=n makes the n-th copy fail.
+                static int copies = 0;
+                wchar_t buf[32];
+                if (GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_COPY", buf, 32) && ++copies == _wtol(buf))
+                    throw TextureError("test failure (FILMFI_TEST_FAIL_COPY)");
+                reader_.CopyTo(picture.texture.Get(), picture.slice, dst.texture);
+                copied = true;
+            } catch (const TextureError& e) {
+                Log("%s; the decoder's frames go to the output textures through memory from here on", e.what());
+                reader_.DisableDirect();
+            }
+        }
+        if (!copied) {
+            const uint8_t* data = picture.texture ? reader_.ReadBack(picture.texture.Get(), picture.slice) : picture.data;
+            if (!direct) CopyFrame(data, src.fmt, dst.data, out_fmt_);
+            if (overlay) DrawOverlay(dst.data);
+            if (dst.texture) dst.writer->Upload(direct ? data : dst.data, direct ? src.fmt.stride : dst.stride, dst.texture);
+        }
+    } catch (const TextureError& e) {
+        Log("%s", e.what());
+        out->Release();
+        delivery_hr_ = E_FAIL;
+        return;
+    }
     t_copy_.Add(NowMs() - t0);
-    if (!pass) DrawOverlay(dst_ptr);
     CopySideData(src.sample, out);
     if (pass) {
-        out->SetSyncPoint(src.sample->IsSyncPoint() == S_OK ? TRUE : FALSE);
+        // LAV leaves the flag out on samples with textures; every decoded frame is a complete picture.
+        out->SetSyncPoint(picture.texture || src.sample->IsSyncPoint() == S_OK ? TRUE : FALSE);
         out->SetDiscontinuity(src.sample->IsDiscontinuity() == S_OK ? TRUE : FALSE);
     } else {
         out->SetSyncPoint(TRUE);  // every output frame is a complete picture
@@ -1298,8 +1483,8 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
 
 bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair, double interp_t,
                                bool blend) {
-    BYTE* dst_ptr = nullptr;
-    IMediaSample* out = NewOutput(slot, src.seq, slot.start, slot.stop, &dst_ptr);
+    FrameTarget dst;
+    IMediaSample* out = NewOutput(slot, src.seq, slot.start, slot.stop, &dst);
     if (!out) return false;
     const double t0 = NowMs();
     bool ok = false;
@@ -1312,18 +1497,18 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int
     const bool fits = OutputFits(cf.width, cf.height, bpp);
     if (fits && blend) {
         const Curve curve = transfer_ == Transfer::PQ ? Curve::PQ : transfer_ == Transfer::HLG ? Curve::HLG : Curve::Gamma;
-        ok = interp_.RenderBlend(pair, interp_t, curve, dst_ptr, out_fmt_.stride);
+        ok = interp_.RenderBlend(pair, interp_t, curve, dst);
         if (ok) {
             ++blended_;
             t_render_.Add(NowMs() - t0);
         }
     }
     if (ok) {
-    } else if (fits && !blend && interp_t >= 0 && interp_.Render(pair, interp_t, dst_ptr, out_fmt_.stride)) {
+    } else if (fits && !blend && interp_t >= 0 && interp_.Render(pair, interp_t, dst)) {
         ++interpolated_;
         t_render_.Add(NowMs() - t0);
         ok = true;
-    } else if (fits && interp_.RenderSource(src.seq, dst_ptr, out_fmt_.stride)) {
+    } else if (fits && interp_.RenderSource(src.seq, dst)) {
         t_source_.Add(NowMs() - t0);
         ok = true;
     }

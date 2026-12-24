@@ -26,6 +26,8 @@ struct FilmFIStatus {
     double fast_res = 0;                                // network resolution for very fast motion, 0: off
     unsigned long long pairs = 0, fast_pairs = 0;       // analysed pairs, of these at fast_res
     unsigned long long blended = 0;                     // output frames blended from two film frames
+    int native_output = 0;                              // 1: D3D11 textures to the renderer, 0: memory
+    int native_input = 0;                               // 1: D3D11 textures from the decoder, 0: memory
 };
 
 DECLARE_INTERFACE_(IFilmFIStatus, IUnknown) {
