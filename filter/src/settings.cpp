@@ -88,6 +88,8 @@ Settings Settings::LoadStored() {
     if (ReadDword(key, L"DoubleFhdNetwork", &d)) s.double_fhd = d != 0;
     if (ReadDword(key, L"CameraFit", &d)) s.camera = d != 0;
     if (ReadDword(key, L"FastBlend", &d)) s.fast_blend = d != 0;
+    if (ReadDword(key, L"NativeInput", &d)) s.native_input = d != 0;
+    if (ReadDword(key, L"NativeOutput", &d)) s.native_output = d != 0;
     if (ReadString(key, L"CustomStrength", &v)) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
     if (medium) s.custom = 0.6;   // Medium (until 21 Dec 2026) is Custom 0.6
     RegCloseKey(key);
@@ -109,6 +111,8 @@ Settings Settings::Load() {
     if (std::wstring v = Env(L"FILMFI_DOUBLE_FHD"); !v.empty()) s.double_fhd = v != L"0";
     if (std::wstring v = Env(L"FILMFI_CAMERA"); !v.empty()) s.camera = v != L"0";
     if (std::wstring v = Env(L"FILMFI_FAST_BLEND"); !v.empty()) s.fast_blend = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_NATIVE_INPUT"); !v.empty()) s.native_input = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_NATIVE_OUTPUT"); !v.empty()) s.native_output = v != L"0";
     if (medium) s.custom = 0.6;
     if (std::wstring v = Env(L"FILMFI_CUSTOM"); !v.empty()) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
     return s;
@@ -136,6 +140,8 @@ bool Settings::Save() const {
     ok &= put_d(L"DoubleFhdNetwork", double_fhd ? 1 : 0);
     ok &= put_d(L"CameraFit", camera ? 1 : 0);
     ok &= put_d(L"FastBlend", fast_blend ? 1 : 0);
+    ok &= put_d(L"NativeInput", native_input ? 1 : 0);
+    ok &= put_d(L"NativeOutput", native_output ? 1 : 0);
     ok &= put_s(L"CustomStrength", Format(custom));
     // values of earlier versions (per-shot modes, choice of motion network, static check, split mode)
     for (const wchar_t* old : {L"FullStrengthSlow", L"CustomFast", L"CustomSlow", L"CustomAllShots", L"Model", L"StillObjects", L"MotionNetwork",

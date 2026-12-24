@@ -52,13 +52,17 @@ add_library(filmfi_core STATIC
     core/film_core.cpp core/film_core.h
     core/frame_download.cpp core/frame_download.h
     core/kernels.cu core/kernels.h
+    core/plane_device.cpp core/plane_device.h
+    core/texture_reader.cpp core/texture_reader.h
+    core/texture_writer.cpp core/texture_writer.h
     core/trt_engine.cpp core/trt_engine.h
     core/cuda_util.h)
 set_target_properties(filmfi_core PROPERTIES CUDA_RUNTIME_LIBRARY Static)
 target_include_directories(filmfi_core PUBLIC core)
 target_include_directories(filmfi_core SYSTEM PUBLIC ${TENSORRT_ROOT}/include)
 target_compile_options(filmfi_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
-target_link_libraries(filmfi_core PUBLIC CUDA::cudart_static
+target_compile_definitions(filmfi_core PRIVATE NOMINMAX)
+target_link_libraries(filmfi_core PUBLIC CUDA::cudart_static d3d11 d3dcompiler dxgi dxguid
     ${TENSORRT_ROOT}/lib/tensorrt_rtx_1_8.lib ${TENSORRT_ROOT}/lib/tensorrt_onnxparser_rtx_1_8.lib)
 
 # Binaries that may load TensorRT: delay loading, so they start without TensorRT (the filter then
@@ -79,6 +83,7 @@ configure_file(src/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/version.h)
 add_library(filmfi_filter STATIC
     src/filmfi_filter.cpp src/filmfi_filter.h
     src/side_data.cpp src/side_data.h
+    src/native_output.cpp src/native_output.h
     src/build_overlay.cpp src/build_overlay.h
     src/display_rate.cpp src/display_rate.h
     src/gpu_check.cpp src/gpu_check.h

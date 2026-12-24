@@ -29,7 +29,12 @@
 #include <string>
 #include <vector>
 
+struct ID3D11Texture2D;
+
 namespace filmfi {
+
+class TextureReader;
+class TextureWriter;
 
 struct CoreConfig {
     int width = 0, height = 0;    // source frame size (even)
@@ -107,6 +112,9 @@ public:
     // Copies a host frame (pitches in bytes) into a slot. From page-locked memory (PinHostMemory) the
     // copy still runs afterwards: the frame must stay valid until WaitUpload.
     void Upload(int slot, const void* y, size_t y_pitch, const void* uv, size_t uv_pitch);
+    // The same from a decoder texture that the reader is prepared for; throws TextureError if only the
+    // texture path failed. The decoder's texture is free at once, WaitUpload is needed all the same.
+    void UploadTexture(int slot, TextureReader& reader, ID3D11Texture2D* texture, unsigned slice);
     void WaitUpload(int slot);
     // Waits until the analysis stream is done, also after an error.
     void Drain() noexcept;
@@ -138,6 +146,8 @@ public:
     // Copies the output buffer, or a source frame, to the host and waits for the render stream.
     void Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch);
     void DownloadFrame(int slot, void* y, size_t y_pitch, void* uv, size_t uv_pitch);
+    // The same into a texture; throws TextureError if only the texture path failed. slot -1: the output buffer.
+    void WriteTexture(int slot, TextureWriter& writer, ID3D11Texture2D* target);
     void Sync();  // both streams
 
     // Device buffers for tests: network input of a prepared slot (3 x ph x pw), flows + mask of a pair (5 x ph x pw).
@@ -171,6 +181,7 @@ private:
     const NetSlot& Net(int slot, int level) const;
     void InitLevel(Level& lv, double res,
                    const BuildOptions& enc_build, const BuildOptions& flow_build, const LogFn& log);
+    void BeginUpload(int slot);
     void PairDone(int a, int b, int pair);
     void DownloadPlanes(const DevicePlane& py, const DevicePlane& puv, void* y, size_t y_pitch, void* uv, size_t uv_pitch);
 

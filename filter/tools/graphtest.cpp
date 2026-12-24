@@ -156,9 +156,74 @@ struct StreamInfo {
     }
 };
 
-class SinkPin : public CRendererInputPin {
+// --native: the sink takes D3D11 textures like madVR and reads them back for the checks.
+bool g_native = false;
+std::atomic<int> g_native_frames{0};
+
+class SinkPin : public CRendererInputPin, public ID3D11DecoderConfiguration {
 public:
     SinkPin(CBaseRenderer* r, HRESULT* hr) : CRendererInputPin(r, hr, L"In") {}
+    DECLARE_IUNKNOWN
+    STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv) override {
+        if (g_native && offer_native && riid == __uuidof(ID3D11DecoderConfiguration))
+            return GetInterface(static_cast<ID3D11DecoderConfiguration*>(this), ppv);
+        return CRendererInputPin::NonDelegatingQueryInterface(riid, ppv);
+    }
+    HRESULT STDMETHODCALLTYPE ActivateD3D11Decoding(ID3D11Device* device, ID3D11DeviceContext* context, HANDLE mutex,
+                                                    UINT) override {
+        device_ = device;
+        context_ = context;
+        mutex_ = mutex;
+        return S_OK;
+    }
+    UINT STDMETHODCALLTYPE GetD3D11AdapterIndex() override { return 0; }
+    HRESULT BreakConnect() override {
+        device_.Reset();
+        context_.Reset();
+        mutex_ = nullptr;
+        return CRendererInputPin::BreakConnect();
+    }
+    bool offer_native = true;  // not to LAV Video, which would decode into textures itself
+
+    // The texture's picture in host memory, rows without padding.
+    bool Read(IMediaSample* s, std::vector<BYTE>* out, int* w, int* h) {
+        Microsoft::WRL::ComPtr<IMediaSampleD3D11> native;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex, copy;
+        UINT slice = 0;
+        if (!device_ || FAILED(s->QueryInterface(__uuidof(IMediaSampleD3D11), &native)) ||
+            FAILED(native->GetD3D11Texture(0, &tex, &slice)))
+            return false;
+        D3D11_TEXTURE2D_DESC d{};
+        tex->GetDesc(&d);
+        const int bpp = d.Format == DXGI_FORMAT_P010 ? 2 : 1;
+        *w = static_cast<int>(d.Width);
+        *h = static_cast<int>(d.Height);
+        d.Usage = D3D11_USAGE_STAGING;
+        d.BindFlags = d.MiscFlags = 0;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(device_->CreateTexture2D(&d, nullptr, &copy))) return false;
+        WaitForSingleObject(mutex_, INFINITE);
+        context_->CopyResource(copy.Get(), tex.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const bool ok = SUCCEEDED(context_->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &m));
+        if (ok) {
+            const size_t row = static_cast<size_t>(d.Width) * bpp, rows = d.Height * 3 / 2;
+            out->resize(row * rows);
+            for (size_t y = 0; y < rows; ++y)
+                memcpy(out->data() + y * row, static_cast<const BYTE*>(m.pData) + y * m.RowPitch, row);
+            context_->Unmap(copy.Get(), 0);
+        }
+        ReleaseMutex(mutex_);
+        ++g_native_frames;
+        return ok;
+    }
+
+private:
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    HANDLE mutex_ = nullptr;
+
+public:
     STDMETHODIMP GetAllocator(IMemAllocator** allocator) override {
         if (!allocator) return E_POINTER;
         CAutoLock lock(m_pLock);
@@ -264,7 +329,16 @@ public:
         r.time_valid = s->GetTime(&r.start, &r.stop) == S_OK;
         r.flags = (s->IsSyncPoint() == S_OK ? 1 : 0) | (s->IsDiscontinuity() == S_OK ? 2 : 0);
         BYTE* p = nullptr;
-        s->GetPointer(&p);
+        std::vector<BYTE> from_texture;
+        int tex_w = 0, tex_h = 0;
+        if (FAILED(s->GetPointer(&p)) && static_cast<SinkPin*>(m_pInputPin)->Read(s, &from_texture, &tex_w, &tex_h) &&
+            from_texture.size() == static_cast<size_t>(filmfi::FrameSize(fmt_)) && tex_h == fmt_.height) {
+            p = from_texture.data();
+        }
+        if (!p) {
+            wprintf(L"  frame %zu: no picture (texture %dx%d, type %dx%d)\n", frames.size(), tex_w, tex_h, fmt_.width, fmt_.height);
+            ExitProcess(4);
+        }
         // Checksum over the visible area only, so different strides compare equal.
         const size_t row = static_cast<size_t>(visible_w_) * fmt_.bytes_per_px;
         uint32_t crc = 0;
@@ -381,6 +455,7 @@ struct Options {
     double change = 0;                 // typeseek: time of the frame size change in the file
     bool lose = false;                 // typeseek: the renderer refuses the first sample of the new size
     bool reject = false;               // typeseek: the renderer refuses the new size
+    std::wstring shot;                 // madvr: file for the picture at the end (BMP)
     double apply_at = 0;               // soak: at n s switch the stored network resolution and apply it (as the property page)
 };
 
@@ -405,6 +480,7 @@ void BuildChain(const Options& o, Graph& g, IBaseFilter* renderer, bool with_fil
     dec_in.p = FindPin(g.decoder, PINDIR_INPUT, false);
     dec_out.p = FindPin(g.decoder, PINDIR_OUTPUT, false);
     rend_in.p = FindPin(renderer, PINDIR_INPUT, false);
+    if (auto* check = dynamic_cast<CheckSink*>(renderer)) static_cast<SinkPin*>(check->GetPin(0))->offer_native = with_filmfi;
     if (!src_out || !dec_in || !dec_out || !rend_in) {
         fwprintf(stderr, L"pins not found\n");
         exit(2);
@@ -544,7 +620,7 @@ int Compare(const Options& o) {
     for (size_t i = 0; i < std::min(a.frames.size(), b.frames.size()); ++i) {
         const FrameRecord &x = a.frames[i], &y = b.frames[i];
         if (x.time_valid != y.time_valid || x.start != y.start || x.stop != y.stop) fail(i, L"timestamp");
-        if (x.flags != y.flags) fail(i, L"sample flags");
+        if (x.flags != y.flags) fail(i, (L"sample flags (" + std::to_wstring(x.flags) + L", FilmFI " + std::to_wstring(y.flags) + L")").c_str());
         if (x.crc != y.crc) fail(i, L"pixel checksum");
         if (x.hdr != y.hdr || x.cll != y.cll || x.hdr10p != y.hdr10p || x.dovi_rpu != y.dovi_rpu ||
             x.dovi_meta != y.dovi_meta || x.side_crc != y.side_crc)
@@ -1129,6 +1205,14 @@ int SoakTest(const Options& o) {
     return errors ? 1 : 0;
 }
 
+// Processor time of this process so far.
+double ProcessorSeconds() {
+    FILETIME created, ended, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(), &created, &ended, &kernel, &user);
+    const auto s = [](const FILETIME& t) { return ((static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 1e7; };
+    return s(kernel) + s(user);
+}
+
 int PlayMadVR(const Options& o) {
     if (!o.fps.empty() && o.fps != L"display") SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
     ComPtr<IBaseFilter> madvr;
@@ -1156,9 +1240,43 @@ int PlayMadVR(const Options& o) {
     // Renderer statistics after a warm-up of 5 s (loading the engines, filling madVR's queues).
     ComPtr<IQualProp> qual;
     madvr->QueryInterface(IID_IQualProp, reinterpret_cast<void**>(&qual));
+    double cpu0 = 0;
     int drawn0 = 0, dropped0 = 0;
     DWORD warm = 0;
+    // --seek-every: seeks while running, seeks while stopped, stop/run and pause/run in turn; the
+    // renderer must draw new frames after each of them.
+    ComPtr<IMediaSeeking> seek;
+    CHECK(g.graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void**>(&seek)));
+    REFERENCE_TIME duration = 0;
+    seek->GetDuration(&duration);
+    std::mt19937 rng(12345);
+    int seeks = 0, errors = 0, drawn_last = 0;
+    DWORD last_seek = begin;
     while (GetTickCount() < end) {
+        if (o.seek_every > 0 && qual && GetTickCount() - last_seek > o.seek_every * 1000) {
+            int drawn = 0;
+            qual->get_FramesDrawn(&drawn);
+            // The counter starts again at 0 with every run.
+            const int since = drawn >= drawn_last ? drawn - drawn_last : drawn;
+            if (since < 5) {
+                wprintf(L"  %.1f s: only %d frames drawn since step %d\n", (GetTickCount() - begin) / 1000.0, since, seeks);
+                ++errors;
+            }
+            REFERENCE_TIME pos = static_cast<REFERENCE_TIME>(
+                std::uniform_real_distribution<double>(0, std::max(0.0, duration / 1e7 - o.seek_every - 1))(rng) * 1e7);
+            const int step = seeks++ % 4;
+            const DWORD s0 = GetTickCount();
+            if (step == 1 || step == 2) CHECK(ctl->Stop());
+            if (step == 3) CHECK(ctl->Pause());
+            if (step <= 1) CHECK(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning));
+            if (step != 0) CHECK(ctl->Run());
+            if (GetTickCount() - s0 > 3000) {
+                wprintf(L"  step %d took %lu ms\n", seeks, GetTickCount() - s0);
+                ++errors;
+            }
+            qual->get_FramesDrawn(&drawn_last);
+            last_seek = GetTickCount();
+        }
         MSG msg;
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
@@ -1166,6 +1284,7 @@ int PlayMadVR(const Options& o) {
         }
         if (qual && !warm && GetTickCount() - begin > 5000) {
             warm = GetTickCount();
+            cpu0 = ProcessorSeconds();
             qual->get_FramesDrawn(&drawn0);
             qual->get_FramesDroppedInRenderer(&dropped0);
         }
@@ -1177,12 +1296,44 @@ int PlayMadVR(const Options& o) {
         const double sec = (GetTickCount() - warm) / 1000.0;
         wprintf(L"renderer: %.2f frames/s drawn (0x%08lx), %d dropped (0x%08lx) in %.1f s\n", (drawn - drawn0) / sec,
                 static_cast<unsigned long>(h1), dropped - dropped0, static_cast<unsigned long>(h2), sec);
+        wprintf(L"processor time: %.2f cores\n", (ProcessorSeconds() - cpu0) / sec);
     } else {
         wprintf(L"no renderer statistics\n");
     }
+    if (o.seek_every > 0) wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
+    ComPtr<filmfi::IFilmFIStatus> status;
+    if (g.filmfi && SUCCEEDED(g.filmfi->QueryInterface(filmfi::IID_IFilmFIStatus, reinterpret_cast<void**>(&status)))) {
+        filmfi::FilmFIStatus st;
+        status->GetStatus(&st);
+        wprintf(L"FilmFI: output %s, %llu frames, %llu interpolated, %dx%d; per frame: analysis %.2f ms, rendered %.2f ms, source %.2f ms\n",
+                st.native_output ? L"D3D11 textures" : L"memory", st.delivered, st.interpolated, st.width, st.height, st.ms_push,
+                st.ms_render, st.ms_source);
+    }
+    // --shot: the picture at the end as BMP.
+    if (!o.shot.empty()) {
+        ctl->Pause();
+        Sleep(500);
+        ComPtr<IBasicVideo> video;
+        long size = 0;
+        if (SUCCEEDED(madvr->QueryInterface(IID_IBasicVideo, reinterpret_cast<void**>(&video))) &&
+            SUCCEEDED(video->GetCurrentImage(&size, nullptr)) && size > 0) {
+            std::vector<BYTE> dib(size);
+            FILE* f = nullptr;
+            if (SUCCEEDED(video->GetCurrentImage(&size, reinterpret_cast<long*>(dib.data()))) &&
+                _wfopen_s(&f, o.shot.c_str(), L"wb") == 0 && f) {
+                BITMAPFILEHEADER h{0x4D42, static_cast<DWORD>(sizeof(h) + dib.size()), 0, 0,
+                                   sizeof(h) + reinterpret_cast<const BITMAPINFOHEADER*>(dib.data())->biSize};
+                fwrite(&h, sizeof(h), 1, f);
+                fwrite(dib.data(), 1, dib.size(), f);
+                fclose(f);
+            }
+        } else {
+            wprintf(L"no picture from the renderer\n");
+        }
+    }
     ctl->Stop();
     if (vw) vw->put_Visible(OAFALSE);
-    return 0;
+    return errors ? 1 : 0;
 }
 
 }  // namespace
@@ -1233,6 +1384,7 @@ int wmain(int argc, wchar_t** argv) {
                  L"       filmfi_graphtest speed <file> [--start s] [--frames n] [--fps 60000/1001]\n"
                  L"       filmfi_graphtest seek <file> [--start s] [--fps 60000/1001]\n"
                  L"       filmfi_graphtest switch <file> [--start s]\n"
+                 L"       --native: the checking renderer takes D3D11 textures\n"
                  L"       filmfi_graphtest typeseek <file> --change s [--reject|--lose]\n"
                  L"       filmfi_graphtest copytest\n"
                  L"       filmfi_graphtest soak <file> [--start s] [--seconds n|0] [--seek-every s] [--fail-after n] [--without]\n"
@@ -1277,11 +1429,13 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--seconds" && i + 1 < argc) o.seconds = _wtof(argv[++i]);
         else if (a == L"--lav" && i + 1 < argc) o.lav_dir = argv[++i];
         else if (a == L"--without") o.without = true;
+        else if (a == L"--native") g_native = true;
         else if (a == L"--fullscreen") o.fullscreen = true;
         else if (a == L"--reject") o.reject = true;
         else if (a == L"--lose") o.lose = true;
         else if (a == L"--change" && i + 1 < argc) o.change = _wtof(argv[++i]);
         else if (a == L"--fps" && i + 1 < argc) { o.fps = argv[++i]; fps_given = true; }
+        else if (a == L"--shot" && i + 1 < argc) o.shot = argv[++i];
         else if (a == L"--mode" && i + 1 < argc) o.filmfi_mode = argv[++i];
         else if (a == L"--seek-every" && i + 1 < argc) o.seek_every = _wtof(argv[++i]);
         else if (a == L"--fail-after" && i + 1 < argc) o.fail_after = _wtol(argv[++i]);
@@ -1304,6 +1458,7 @@ int wmain(int argc, wchar_t** argv) {
              : o.mode == L"typeseek" ? TypeSeekTest(o)
              : o.mode == L"soak" ? SoakTest(o)
                                  : Compare(o);
+    if (g_native) wprintf(L"  %d frames read from textures\n", g_native_frames.load());
     CoUninitialize();
     return rc;
 }

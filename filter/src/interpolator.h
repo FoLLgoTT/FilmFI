@@ -34,6 +34,8 @@ namespace filmfi {
 
 class FilmCore;
 struct CoreConfig;
+struct FrameSource;
+struct FrameTarget;
 
 struct StreamFormat {
     int width = 0, height = 0;  // allocated frame size in pixels
@@ -116,17 +118,17 @@ public:
     // Upload + analysis of the next source frame. Layout: Y plane with `stride` bytes per row,
     // CbCr plane right after it at the same stride. Returns the index of the new pair (previous
     // pushed frame, this frame), -1 if the frame starts a new sequence, -2 on failure.
-    int64_t Push(uint64_t seq, const uint8_t* frame, int width, int height, int stride);
+    int64_t Push(uint64_t seq, const FrameSource& frame, int width, int height);
     // End of the stream: all pushed pairs can be decided.
     void Finish();
     // Decision for a pair, once it is known.
     bool Decided(int64_t pair, Decision* d);
     // Intermediate frame at time t (0 < t < 1) of a pair, same layout as Push.
-    bool Render(int64_t pair, double t, uint8_t* dst, int stride);
+    bool Render(int64_t pair, double t, const FrameTarget& dst);
     // The pair's two source frames blended without motion, w = share of the later one.
-    bool RenderBlend(int64_t pair, double w, Curve curve, uint8_t* dst, int stride);
+    bool RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst);
     // A pushed source frame from the GPU copy.
-    bool RenderSource(uint64_t seq, uint8_t* dst, int stride);
+    bool RenderSource(uint64_t seq, const FrameTarget& dst);
     // The filter has output every frame of pairs <= pair.
     void Done(int64_t pair);
 
@@ -142,7 +144,10 @@ private:
         int pair_slot = -1;  // -1: no pair (first frame of a sequence)
     };
     // Upload, encoder and (with a previous frame) analysis of a frame into the next slots; throws.
-    Uploaded UploadFrame(const uint8_t* frame, int height, int stride);
+    Uploaded UploadFrame(const FrameSource& frame);
+    void Upload(int slot, const FrameSource& frame);
+    // The frame in a slot (-1: the one just rendered) to its target; throws.
+    void Output(int slot, const FrameTarget& dst);
 
     std::thread loader_;
     std::atomic<bool> cancel_{false};

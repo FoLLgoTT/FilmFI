@@ -97,6 +97,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | Stable pans | on (default) / off |
 | Fewer smears | on (default) / off |
 | No artifacts in fast scenes | on (default) / off |
+| D3D11 native: input, output | on (default) / off, each: decoded frames come from LAV Video, and finished frames go to madVR, as textures on the GPU instead of through memory, which costs less time per frame. The input needs LAV's hardware decoder "D3D11" with the device "Automatic (Native)". Where the other side does not support it, the frames go through memory. Counts from the next video on |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
 
 "Apply" takes effect at once. The page also shows the live status: source and output rate,
