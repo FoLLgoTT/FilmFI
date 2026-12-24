@@ -16,7 +16,7 @@
 //   filmfi_graphtest seek <file> [--start s] [--fps r]
 //       Seeks while running and cycles stop/run; checks that nothing hangs and the output
 //       restarts at the new position.
-//   filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|r]
+//   filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|r] [--renderer ax]
 //       Plays into madVR in a window so the OSD (Ctrl+J) can be checked by eye. The output rate
 //       follows the display unless --fps forces one. --fullscreen covers the primary display.
 //       Prints the renderer's drawn and dropped frames.
@@ -51,6 +51,8 @@ DEFINE_GUID(CLSID_LAVSplitterSource, 0xb98d13e7, 0x55db, 0x4385, 0xa3, 0x3d, 0x0
 DEFINE_GUID(CLSID_LAVVideo, 0xee30215d, 0x164f, 0x4a92, 0xa4, 0xeb, 0x9d, 0x4c, 0x13, 0x39, 0x0f, 0x9f);
 // {E1A8B82A-32CE-4B0D-BE0D-AA68C772E423}
 DEFINE_GUID(CLSID_madVR, 0xe1a8b82a, 0x32ce, 0x4b0d, 0xbe, 0x0d, 0xaa, 0x68, 0xc7, 0x72, 0xe4, 0x23);
+// {71F080AA-8661-4093-B15E-4F6903E77D0A}
+DEFINE_GUID(CLSID_MPCVR, 0x71f080aa, 0x8661, 0x4093, 0xb1, 0x5e, 0x4f, 0x69, 0x03, 0xe7, 0x7d, 0x0a);
 
 // BaseClasses expects these when linked into an executable.
 CFactoryTemplate g_Templates[1] = {};
@@ -456,6 +458,7 @@ struct Options {
     bool lose = false;                 // typeseek: the renderer refuses the first sample of the new size
     bool reject = false;               // typeseek: the renderer refuses the new size
     std::wstring shot;                 // madvr: file for the picture at the end (BMP)
+    std::wstring renderer;             // madvr: path of MpcVideoRenderer64.ax to play into MPC Video Renderer instead
     double apply_at = 0;               // soak: at n s switch the stored network resolution and apply it (as the property page)
 };
 
@@ -1216,7 +1219,16 @@ double ProcessorSeconds() {
 int PlayMadVR(const Options& o) {
     if (!o.fps.empty() && o.fps != L"display") SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
     ComPtr<IBaseFilter> madvr;
-    CHECK(CoCreateInstance(CLSID_madVR, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, reinterpret_cast<void**>(&madvr)));
+    if (o.renderer.empty()) {
+        CHECK(CoCreateInstance(CLSID_madVR, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, reinterpret_cast<void**>(&madvr)));
+    } else {  // from the file, as MPC-HC does: it need not be registered
+        const HMODULE dll = LoadLibraryExW(o.renderer.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        const auto get = dll ? reinterpret_cast<LPFNGETCLASSOBJECT>(GetProcAddress(dll, "DllGetClassObject")) : nullptr;
+        if (!get) throw std::runtime_error("the renderer cannot be loaded");
+        ComPtr<IClassFactory> factory;
+        CHECK(get(CLSID_MPCVR, IID_IClassFactory, reinterpret_cast<void**>(&factory)));
+        CHECK(factory->CreateInstance(nullptr, IID_IBaseFilter, reinterpret_cast<void**>(&madvr)));
+    }
     Graph g;
     BuildChain(o, g, madvr, !o.without);
     ComPtr<IVideoWindow> vw;
@@ -1258,7 +1270,7 @@ int PlayMadVR(const Options& o) {
             qual->get_FramesDrawn(&drawn);
             // The counter starts again at 0 with every run.
             const int since = drawn >= drawn_last ? drawn - drawn_last : drawn;
-            if (since < 5) {
+            if (since < 5 && o.renderer.empty()) {  // MPC Video Renderer always reports 0 frames
                 wprintf(L"  %.1f s: only %d frames drawn since step %d\n", (GetTickCount() - begin) / 1000.0, since, seeks);
                 ++errors;
             }
@@ -1436,6 +1448,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--change" && i + 1 < argc) o.change = _wtof(argv[++i]);
         else if (a == L"--fps" && i + 1 < argc) { o.fps = argv[++i]; fps_given = true; }
         else if (a == L"--shot" && i + 1 < argc) o.shot = argv[++i];
+        else if (a == L"--renderer" && i + 1 < argc) o.renderer = argv[++i];
         else if (a == L"--mode" && i + 1 < argc) o.filmfi_mode = argv[++i];
         else if (a == L"--seek-every" && i + 1 < argc) o.seek_every = _wtof(argv[++i]);
         else if (a == L"--fail-after" && i + 1 < argc) o.fail_after = _wtol(argv[++i]);

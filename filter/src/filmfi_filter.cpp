@@ -595,10 +595,16 @@ HRESULT FilmFIFilter::DecideBufferSize(IMemAllocator* allocator, ALLOCATOR_PROPE
     if (!m_pInput->IsConnected()) return E_UNEXPECTED;
     LONG size = std::max<LONG>(FrameSize(out_fmt_), static_cast<LONG>(m_pOutput->CurrentMediaType().GetSampleSize()));
     props->cbBuffer = std::max(props->cbBuffer, size);
-    props->cBuffers = std::max<long>(props->cBuffers, 4);
+    // More than the renderer asks for, so that finished frames can wait for it.
+    const long least = std::max<long>(props->cBuffers, 4);
+    props->cBuffers = std::max(least, std::min(least + kFramesAhead, kMaxOutputBuffers));
     if (props->cbAlign < 1) props->cbAlign = 1;
     ALLOCATOR_PROPERTIES actual{};
     HRESULT hr = allocator->SetProperties(props, &actual);
+    if (FAILED(hr) && props->cBuffers > least) {
+        props->cBuffers = least;
+        hr = allocator->SetProperties(props, &actual);
+    }
     if (FAILED(hr)) return hr;
     if (actual.cbBuffer < size || actual.cBuffers < 1) return E_FAIL;
     Log("output buffers: %ld", actual.cBuffers);
@@ -816,6 +822,7 @@ HRESULT FilmFIFilter::BeginFlush() {
         cv_.notify_all();
     }
     ClearQueue();
+    ClearOutbox();
     Log("flush");
     // Unblocks the output thread if it waits in the renderer.
     return m_pOutput->DeliverBeginFlush();
@@ -887,6 +894,11 @@ HRESULT FilmFIFilter::StartStreaming() {
         rate_stop_ = false;
     }
     if (!refresh_forced_) rate_thread_ = std::thread(&FilmFIFilter::RateLoop, this);
+    {
+        std::lock_guard<std::mutex> lock(send_mu_);
+        send_stop_ = false;
+    }
+    sender_ = std::thread(&FilmFIFilter::SendLoop, this);
     worker_ = std::thread(&FilmFIFilter::WorkerLoop, this);
     return S_OK;
 }
@@ -907,8 +919,15 @@ HRESULT FilmFIFilter::StopStreaming() {
         stopping_ = true;
         cv_.notify_all();
     }
+    {
+        std::lock_guard<std::mutex> lock(send_mu_);
+        send_stop_ = true;
+        send_cv_.notify_all();
+    }
     StopRateThread();
     if (worker_.joinable()) worker_.join();
+    if (sender_.joinable()) sender_.join();
+    ClearOutbox();
     ClearQueue();
     prev_.reset();
     reader_.Release();
@@ -947,6 +966,7 @@ void FilmFIFilter::WorkerLoop() {
                 // A flush started: drop the held frame and start over at the next frame.
                 lock.unlock();
                 ResetStream();
+                WaitSent();  // no old frame may reach the renderer after EndFlush
                 lock.lock();
                 worker_gen_ = flush_gen_.load();
                 cv_.notify_all();
@@ -1268,6 +1288,7 @@ void FilmFIFilter::ProcessEndOfStream() {
         }
     }
     ResetStream();
+    WaitSent();
     if (flush_gen_.load() == worker_gen_.load()) m_pOutput->DeliverEndOfStream();
 }
 
@@ -1282,6 +1303,7 @@ void FilmFIFilter::ProcessNewSegment(const QueueItem& item) {
     Rational rate = ChooseOutputRate(&pass, item.seg_type.get(), &refresh);
     sched_.Configure(rate, pass);
     if (!pass) ConfigureInterpolator(*item.seg_type, item.seg_fmt);
+    WaitSent();
     m_pOutput->DeliverNewSegment(item.seg_start, item.seg_stop, item.seg_rate);
 }
 
@@ -1298,6 +1320,7 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
     // A media type change from the decoder goes to the renderer with the first output frame
     // that shows a source frame of the new type.
     if (pending_type_ && src_seq >= pending_type_seq_) {
+        WaitSent();  // the frames before it still have the old type and the old buffers
         CMediaType mt(*pending_type_);
         if (!pass) {
             if (REFERENCE_TIME* avg = AvgTimePerFrame(&mt)) *avg = sched_.period();
@@ -1382,17 +1405,65 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
 }
 
 void FilmFIFilter::SendOutput(IMediaSample* out) {
-    const double t1 = NowMs();
-    HRESULT hr = Out(m_pOutput)->downstream_input()->Receive(out);
-    t_receive_.Add(NowMs() - t1);
-    out->Release();
-    ++delivered_;
-    if (hr == S_OK && type_attached_) pending_type_.reset();
-    if (hr != S_OK) {
-        // S_FALSE: the renderer wants no more data until the next flush; errors stop the stream.
-        delivery_hr_ = hr;
-        if (FAILED(hr)) Log("renderer returned 0x%08lx", static_cast<unsigned long>(hr));
+    {
+        std::lock_guard<std::mutex> lock(send_mu_);
+        sent_hr_ = S_FALSE;
+        if (!send_stop_) {
+            outbox_.push_back({out, worker_gen_.load()});
+            out = nullptr;
+            send_cv_.notify_all();
+        }
     }
+    if (out) out->Release();
+    if (!type_attached_) return;
+    // The next frame must know whether the renderer has the new type.
+    WaitSent();
+    std::lock_guard<std::mutex> lock(send_mu_);
+    if (sent_hr_ == S_OK) pending_type_.reset();
+}
+
+void FilmFIFilter::SendLoop() {
+    std::unique_lock<std::mutex> lock(send_mu_);
+    for (;;) {
+        send_cv_.wait(lock, [&] { return send_stop_ || !outbox_.empty(); });
+        if (send_stop_) return;  // StopStreaming releases the rest
+        const Finished f = outbox_.front();
+        outbox_.pop_front();
+        sending_ = true;
+        lock.unlock();
+        HRESULT hr = S_FALSE;
+        if (f.gen == flush_gen_.load() && delivery_hr_.load() == S_OK) {
+            const double t = NowMs();
+            hr = Out(m_pOutput)->downstream_input()->Receive(f.sample);
+            t_receive_.Add(NowMs() - t);
+            ++delivered_;
+            if (hr != S_OK) {
+                // S_FALSE: the renderer wants no more data until the next flush; errors stop the stream.
+                delivery_hr_ = hr;
+                if (FAILED(hr)) Log("renderer returned 0x%08lx", static_cast<unsigned long>(hr));
+            }
+        }
+        f.sample->Release();
+        lock.lock();
+        sending_ = false;
+        sent_hr_ = hr;
+        send_cv_.notify_all();
+    }
+}
+
+void FilmFIFilter::WaitSent() {
+    std::unique_lock<std::mutex> lock(send_mu_);
+    send_cv_.wait(lock, [&] { return !sending_ && (outbox_.empty() || send_stop_); });
+}
+
+void FilmFIFilter::ClearOutbox() {
+    std::deque<Finished> old;
+    {
+        std::lock_guard<std::mutex> lock(send_mu_);
+        old.swap(outbox_);
+        send_cv_.notify_all();
+    }
+    for (const Finished& f : old) f.sample->Release();  // outside the lock: calls into the allocator
 }
 
 bool FilmFIFilter::OverlayDue() const {
