@@ -16,7 +16,7 @@
 //   filmfi_graphtest seek <file> [--start s] [--fps r]
 //       Seeks while running and cycles stop/run; checks that nothing hangs and the output
 //       restarts at the new position.
-//   filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|r] [--renderer ax]
+//   filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|r] [--renderer ax] [--audio]
 //       Plays into madVR in a window so the OSD (Ctrl+J) can be checked by eye. The output rate
 //       follows the display unless --fps forces one. --fullscreen covers the primary display.
 //       Prints the renderer's drawn and dropped frames.
@@ -458,6 +458,7 @@ struct Options {
     bool lose = false;                 // typeseek: the renderer refuses the first sample of the new size
     bool reject = false;               // typeseek: the renderer refuses the new size
     std::wstring shot;                 // madvr: file for the picture at the end (BMP)
+    bool audio = false;                // madvr: plays the sound as well, on the default device
     std::wstring renderer;             // madvr: path of MpcVideoRenderer64.ax to play into MPC Video Renderer instead
     double apply_at = 0;               // soak: at n s switch the stored network resolution and apply it (as the property page)
 };
@@ -1216,6 +1217,45 @@ double ProcessorSeconds() {
     return s(kernel) + s(user);
 }
 
+// LAV Audio with its default settings (no bitstreaming) and the default sound device.
+struct __declspec(uuid("4158A22B-6553-45D0-8069-24716F8FF171")) ILAVAudioSettings : public IUnknown {
+    STDMETHOD(SetRuntimeConfig)(BOOL runtime) = 0;  // the first method; the others are not used
+};
+
+void AddAudio(const Options& o, Graph& g) {
+    static const GUID kLavAudio = {0xe8e73b6b, 0x4cb3, 0x44a4, {0xbe, 0x99, 0x4f, 0x7b, 0xcb, 0x96, 0xe4, 0x91}};
+    ComPtr<IBaseFilter> decoder, sound;
+    CHECK(LoadFromDll(o.lav_dir + L"\\LAVAudio.ax", kLavAudio, &decoder));
+    ComPtr<ILAVAudioSettings> settings;
+    CHECK(decoder->QueryInterface(__uuidof(ILAVAudioSettings), reinterpret_cast<void**>(&settings)));
+    CHECK(settings->SetRuntimeConfig(TRUE));
+    CHECK(CoCreateInstance(CLSID_DSoundRender, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, reinterpret_cast<void**>(&sound)));
+    CHECK(g.graph->AddFilter(decoder, L"LAV Audio Decoder"));
+    CHECK(g.graph->AddFilter(sound, L"Sound"));
+    ComPtr<IEnumPins> pins;
+    CHECK(g.source->EnumPins(&pins));
+    ComPtr<IPin> from;
+    for (IPin* p = nullptr; !from && pins->Next(1, &p, nullptr) == S_OK; p->Release()) {
+        IPin* other = nullptr;
+        if (SUCCEEDED(p->ConnectedTo(&other))) { other->Release(); continue; }
+        IEnumMediaTypes* types = nullptr;
+        AM_MEDIA_TYPE* mt = nullptr;
+        if (FAILED(p->EnumMediaTypes(&types))) continue;
+        if (types->Next(1, &mt, nullptr) == S_OK) {
+            if (mt->majortype == MEDIATYPE_Audio) { from.p = p; p->AddRef(); }
+            DeleteMediaType(mt);
+        }
+        types->Release();
+    }
+    if (!from) throw std::runtime_error("the file has no sound");
+    ComPtr<IPin> in, out, play;
+    in.p = FindPin(decoder, PINDIR_INPUT, false);
+    CHECK(g.graph->ConnectDirect(from, in, nullptr));
+    out.p = FindPin(decoder, PINDIR_OUTPUT, false);
+    play.p = FindPin(sound, PINDIR_INPUT, false);
+    CHECK(g.graph->ConnectDirect(out, play, nullptr));
+}
+
 int PlayMadVR(const Options& o) {
     if (!o.fps.empty() && o.fps != L"display") SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
     ComPtr<IBaseFilter> madvr;
@@ -1231,6 +1271,7 @@ int PlayMadVR(const Options& o) {
     }
     Graph g;
     BuildChain(o, g, madvr, !o.without);
+    if (o.audio) AddAudio(o, g);
     ComPtr<IVideoWindow> vw;
     if (SUCCEEDED(g.graph->QueryInterface(IID_IVideoWindow, reinterpret_cast<void**>(&vw)))) {
         vw->put_Caption(const_cast<BSTR>(o.without ? L"graphtest: LAV -> madVR" : L"graphtest: LAV -> FilmFI -> madVR"));
@@ -1240,6 +1281,25 @@ int PlayMadVR(const Options& o) {
             vw->SetWindowPosition(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         } else {
             vw->SetWindowPosition(40, 40, 1600, 900);
+            if (o.audio) vw->put_WindowStyleEx(WS_EX_TOPMOST);  // measured from the screen: nothing may cover it
+        }
+        if (!o.renderer.empty()) {  // MPC Video Renderer shows nothing without a window of the player
+            const int w = o.fullscreen ? GetSystemMetrics(SM_CXSCREEN) : 1600, h = o.fullscreen ? GetSystemMetrics(SM_CYSCREEN) : 900;
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"filmfi_graphtest";
+            RegisterClassW(&wc);
+            HWND host = CreateWindowExW(o.audio || o.fullscreen ? WS_EX_TOPMOST : 0, wc.lpszClassName,
+                                        o.without ? L"graphtest: LAV -> renderer" : L"graphtest: LAV -> FilmFI -> renderer",
+                                        WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN, o.fullscreen ? 0 : 40, o.fullscreen ? 0 : 40, w, h,
+                                        nullptr, nullptr, wc.hInstance, nullptr);
+            CHECK(vw->put_Owner(reinterpret_cast<OAHWND>(host)));
+            vw->put_WindowStyle(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+            vw->SetWindowPosition(0, 0, w, h);
+            ComPtr<IBasicVideo> video;
+            if (SUCCEEDED(g.graph->QueryInterface(IID_IBasicVideo, reinterpret_cast<void**>(&video))))
+                video->SetDestinationPosition(0, 0, w, h);
         }
     }
     ComPtr<IMediaControl> ctl;
@@ -1255,7 +1315,7 @@ int PlayMadVR(const Options& o) {
     double cpu0 = 0;
     int drawn0 = 0, dropped0 = 0;
     DWORD warm = 0;
-    // --seek-every: seeks while running, seeks while stopped, stop/run and pause/run in turn; the
+    // --seek-every: seeks while running, seeks while stopped, stop/run, pause/run and seeks while paused in turn; the
     // renderer must draw new frames after each of them.
     ComPtr<IMediaSeeking> seek;
     CHECK(g.graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void**>(&seek)));
@@ -1270,16 +1330,27 @@ int PlayMadVR(const Options& o) {
             qual->get_FramesDrawn(&drawn);
             // The counter starts again at 0 with every run.
             const int since = drawn >= drawn_last ? drawn - drawn_last : drawn;
-            if (since < 5 && o.renderer.empty()) {  // MPC Video Renderer always reports 0 frames
+            if (since < 5 && o.renderer.empty()) {  // MPC Video Renderer resets its counter at other times, too
                 wprintf(L"  %.1f s: only %d frames drawn since step %d\n", (GetTickCount() - begin) / 1000.0, since, seeks);
                 ++errors;
             }
             REFERENCE_TIME pos = static_cast<REFERENCE_TIME>(
                 std::uniform_real_distribution<double>(0, std::max(0.0, duration / 1e7 - o.seek_every - 1))(rng) * 1e7);
-            const int step = seeks++ % 4;
+            const int step = seeks++ % 5;
             const DWORD s0 = GetTickCount();
             if (step == 1 || step == 2) CHECK(ctl->Stop());
-            if (step == 3) CHECK(ctl->Pause());
+            if (step >= 3) CHECK(ctl->Pause());
+            // Seeks while paused: the renderer holds a frame, all buffers are full.
+            for (int i = 0; step == 4 && i < 3; ++i) {
+                OAFilterState state = 0;
+                ctl->GetState(2000, &state);
+                Sleep(300);
+                const DWORD p0 = GetTickCount();
+                CHECK(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning));
+                const HRESULT shr = ctl->GetState(2000, &state);
+                wprintf(L"  seek while paused: %lu ms, state 0x%08lx\n", GetTickCount() - p0, shr);
+                pos = pos / 2;
+            }
             if (step <= 1) CHECK(seek->SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning));
             if (step != 0) CHECK(ctl->Run());
             if (GetTickCount() - s0 > 3000) {
@@ -1344,7 +1415,10 @@ int PlayMadVR(const Options& o) {
         }
     }
     ctl->Stop();
-    if (vw) vw->put_Visible(OAFALSE);
+    if (vw) {
+        vw->put_Visible(OAFALSE);
+        if (!o.renderer.empty()) vw->put_Owner(0);
+    }
     return errors ? 1 : 0;
 }
 
@@ -1448,6 +1522,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--change" && i + 1 < argc) o.change = _wtof(argv[++i]);
         else if (a == L"--fps" && i + 1 < argc) { o.fps = argv[++i]; fps_given = true; }
         else if (a == L"--shot" && i + 1 < argc) o.shot = argv[++i];
+        else if (a == L"--audio") o.audio = true;
         else if (a == L"--renderer" && i + 1 < argc) o.renderer = argv[++i];
         else if (a == L"--mode" && i + 1 < argc) o.filmfi_mode = argv[++i];
         else if (a == L"--seek-every" && i + 1 < argc) o.seek_every = _wtof(argv[++i]);
