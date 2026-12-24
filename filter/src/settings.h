@@ -46,8 +46,7 @@ struct Settings {
     static std::wstring DataDir();
 };
 
-// Order of the dialog's list. 0.375 and 0.5 need a faster GPU than an RTX 3060 Ti at 4K
-// (there: 28 and 19 source fps, real time needs 24). 0.125 is only the fast level of the
+// Order of the dialog's list. 0.375 and 0.5 need a strong GPU at 4K. 0.125 is only the fast level of the
 // adaptive resolution (21 Dec 2026: no longer a setting of its own; a stored 0.125 becomes 0.1875).
 constexpr double kNetworkResolutions[] = {0.5, 0.375, 0.25, 0.1875};
 constexpr int kNetworkResolutionCount = 4;

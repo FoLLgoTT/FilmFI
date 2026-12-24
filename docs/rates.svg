@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 316" width="860" height="316" role="img">
+<title>Doubling the output rate adds little GPU work, doubling the input rate adds much</title>
+<style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
+.t{font-size:16px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}.l{font-size:14px;font-weight:600;fill:#16282d}
+.c{fill:#fff;stroke:#d3dcdd}.g{stroke:#9aa9ac;stroke-dasharray:4 4}.u{fill:#257de0}.f{fill:#f47230}
+@media (prefers-color-scheme:dark){.t,.l{fill:#eef5f5}.s{fill:#b3c5c8}.c{fill:#0d1317;stroke:#26343a}.g{stroke:#56666c}.u{fill:#338ced}.f{fill:#e76624}}</style>
+<rect class="c" x=".5" y=".5" width="859" height="315" rx="14"/>
+<text class="t" x="28" y="36">Doubling the output rate costs little, doubling the input rate costs much</text>
+<text class="s" x="28" y="57">GPU work per second (schematic: one network run counts as much as ten output frames)</text>
+<text class="l" x="28" y="101">Starting point</text>
+<text class="s" x="28" y="119">24 fps to 60 fps</text>
+<rect class="u" x="196" y="84" width="239" height="40"/>
+<path class="f" d="M437 84H492a4 4 0 0 1 4 4v32a4 4 0 0 1-4 4H437z"/>
+<text class="l" x="28" y="159">Output rate doubled</text>
+<text class="s" x="28" y="177">24 fps to 120 fps</text>
+<rect class="u" x="196" y="142" width="239" height="40"/>
+<path class="f" d="M437 142H552a4 4 0 0 1 4 4v32a4 4 0 0 1-4 4H437z"/>
+<text class="l" x="568" y="167">+20%</text>
+<text class="l" x="28" y="217">Input rate doubled</text>
+<text class="s" x="28" y="235">48 fps to 60 fps</text>
+<rect class="u" x="196" y="200" width="479" height="40"/>
+<path class="f" d="M677 200H732a4 4 0 0 1 4 4v32a4 4 0 0 1-4 4H677z"/>
+<text class="l" x="748" y="225">+80%</text>
+<line class="g" x1="496.5" y1="76" x2="496.5" y2="248"/>
+<rect class="u" x="196" y="274" width="14" height="14" rx="3"/>
+<text class="s" x="218" y="286">Motion network, once per input frame</text>
+<rect class="f" x="470" y="274" width="14" height="14" rx="3"/>
+<text class="s" x="492" y="286">Warping and blending, once per output frame</text>
+</svg>

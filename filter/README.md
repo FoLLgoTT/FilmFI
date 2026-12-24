@@ -194,8 +194,6 @@ size and bit depth.
 - When the frame size changes in the middle of a file, LAV flushes everything behind it to get its
   textures back; about five source frames that wait in the filter are lost each time. Over memory
   they are not, so `compare` on such a file only succeeds with `FILMFI_NATIVE_INPUT=0`.
-- Measured as below, with texture output: upload + analysis 29 instead of 31 ms per source frame, 0.7
-  instead of 0.8 processor cores, no dropped frames either way.
 
 ### Output as textures
 
@@ -216,11 +214,7 @@ size and bit depth.
   connection itself cannot be changed during playback: if the D3D11 device is lost (driver reset),
   the video has to be opened again.
 - A new frame size replaces all textures; those the renderer still holds are freed when they come back.
-- Measured with `filmfi_graphtest madvr` (RTX 3060 Ti, 2160p24 → 60 fps in a window, mode 5, 20 s,
-  two runs each): no dropped frames and 0.8 processor cores with textures, about 300 dropped frames
-  and 1.3 cores over memory; upload + analysis takes 31 instead of 35 ms per source frame. Full
-  screen this GPU is overloaded either way at network resolution 0.25 (about 22 fps drawn); at
-  0.1875 both ways play without drops.
+- To compare textures and memory on a GPU: `filmfi_graphtest madvr` with the setting on and off.
 
 ### GPU core (`core/`)
 
