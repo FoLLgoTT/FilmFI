@@ -49,9 +49,9 @@ files with everything the filter needs; you can also build it and export the net
 - Windows 10 or 11, x64, and a 64-bit DirectShow player, for example MPC-HC with LAV Filters.
 - An NVIDIA RTX GPU (RTX 20 or newer) with driver 580 or newer. The GTX 16 series is untested. Older
   cards such as the GTX 10 series do not work; FilmFI then shows the reason in the picture for the
-  first 15 seconds and repeats the source frames. 4K needs a strong GPU: an RTX 3060 Ti handles it in
-  real time at the default network resolution, and the renderer needs GPU time as well. 1080p uses
-  the same network by default and is only a little faster; a smaller one can be set.
+  first 15 seconds and repeats the source frames. 4K needs a strong GPU, and
+  the renderer needs GPU time as well. 1080p uses the same network as 4K by default. If playback is
+  not smooth, set a smaller network resolution.
 - Interpolated formats: P010 and P016 (10-bit, HDR), NV12 (8-bit). Other formats pass through
   with repeated frames.
 
