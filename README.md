@@ -84,6 +84,19 @@ default) so that every output frame is shown for the same number of refreshes:
 If the display is not faster than the source, or playback runs at another speed than 1×, frames
 pass through unchanged.
 
+### Input rate, output rate and GPU load
+
+<p align="center"><img src="docs/rates.svg" alt="Schematic bars of the GPU work per second: from 24 fps to 60 fps as the starting point; with the output rate doubled to 120 fps about 20% more; with the input rate doubled to 48 fps about 80% more" width="860"></p>
+
+A higher output rate raises the GPU load far less than a higher input rate:
+
+- **The motion network is the expensive part and depends only on the input rate.** It runs once per
+  pair of source frames, however many frames are made from the pair.
+- **Warping and blending is cheap and depends only on the output rate.** It is done once per output frame.
+
+The bars are a schematic with a rounded weight for the network, not a measurement. The real ratio depends on
+the video size, the network resolution and the GPU.
+
 ## Settings
 
 Open the filter's property page in the player (MPC-HC: Play → Filters → FilmFI).

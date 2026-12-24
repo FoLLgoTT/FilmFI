@@ -89,8 +89,8 @@ def decode(n, fa, fb, embt):
 #   enc:  img (1,3,ph,pw) in [0,1] -> out (1,K,ph/16,pw/16): the four encoder levels one after the
 #         other, fp16. Not a picture with K channels, only a shape the decoder can read the size from.
 #   flow: t (1,1,1,1), f0, f1 (out of enc) -> out (1,5,ph,pw)
-# Inputs and outputs are fp32 except the features: the networks run in fp16, and fp32 I/O cost a
-# conversion of every feature set per pair (flow network 7.8 -> 6.9 ms at 960x400). The precision
+# Inputs and outputs are fp32 except the features: the networks run in fp16, and fp32 I/O would
+# cost a conversion of every feature set per pair. The precision
 # of the network passed in decides that of the engine: TensorRT for RTX uses the types in the ONNX file.
 LEVELS = ((64, 8), (96, 4), (144, 2), (192, 1))  # channels and size (in 1/16 of the picture) of the encoder levels
 
