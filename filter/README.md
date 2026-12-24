@@ -173,6 +173,10 @@ size and bit depth.
 
 - `FilmCore` keeps 5 source frames and 3 pairs on the GPU. The decoder's sample is released right
   after the upload (a copy of its side data is kept).
+- Copies: the filter's own input buffers are page-locked at their first use, which makes the upload
+  faster. The renderer's buffers are not touched, because it may free them at any time: a finished frame
+  goes into a page-locked buffer of the filter in slices, and four threads copy the slices on while
+  the next ones arrive (`FrameDownload`). If memory cannot be page-locked, the copies are only slower.
 - Per source frame: upload, conversion to network resolution (box average, limited-range YCbCr →
   RGB with the stream's matrix, in the signal domain, i.e. PQ for HDR, zero-padded to the engine
   size) and the encoder. The encoder output is reused for both pairs the frame belongs to (a fixed

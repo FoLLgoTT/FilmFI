@@ -22,6 +22,7 @@
 #include "kernels.h"
 #include "trt_engine.h"
 #include "cuda_util.h"
+#include "frame_download.h"
 
 #include <cstdint>
 #include <memory>
@@ -82,6 +83,11 @@ struct PairStats {
 };
 PairStats FinishPairStats(const PairStatsRaw& raw);
 
+// Page-locks ordinary host memory for faster copies; the memory must not share a page with other data
+// and must be unlocked before it is freed. false: not possible (no CUDA, too little memory), copies still work.
+bool PinHostMemory(void* p, size_t bytes);
+void UnpinHostMemory(void* p);
+
 class FilmCore {
 public:
     FilmCore() = default;
@@ -98,8 +104,12 @@ public:
     void SetMatrix(Matrix m) { coeffs_ = MatrixCoeffs(m); }
     cudaStream_t stream() const { return stream_; }  // analysis stream
 
-    // Copies a host frame (pitches in bytes) into a slot.
+    // Copies a host frame (pitches in bytes) into a slot. From page-locked memory (PinHostMemory) the
+    // copy still runs afterwards: the frame must stay valid until WaitUpload.
     void Upload(int slot, const void* y, size_t y_pitch, const void* uv, size_t uv_pitch);
+    void WaitUpload(int slot);
+    // Waits until the analysis stream is done, also after an error.
+    void Drain() noexcept;
     // Network input + encoder features for the frame in the slot (at every loaded level).
     void Prepare(int slot);
     // the flow network at t = 0.5 for frame slots (a, b) into a pair slot, plus the pair statistics. Both
@@ -162,7 +172,7 @@ private:
     void InitLevel(Level& lv, double res,
                    const BuildOptions& enc_build, const BuildOptions& flow_build, const LogFn& log);
     void PairDone(int a, int b, int pair);
-    void FinishRender();
+    void DownloadPlanes(const DevicePlane& py, const DevicePlane& puv, void* y, size_t y_pitch, void* uv, size_t uv_pitch);
 
     // Engine file of a model at network resolution res.
     std::string EnginePath(const std::string& onnx, double res) const;
@@ -191,6 +201,7 @@ private:
     std::vector<bool> cam_done_;
     PinnedBuffer stats_host_;      // one PairStatsRaw per pair slot
     DevicePlane out_y_, out_uv_;
+    FrameDownload download_;
 };
 
 }  // namespace filmfi

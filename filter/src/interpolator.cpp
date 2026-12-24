@@ -537,11 +537,17 @@ Interpolator::Uploaded Interpolator::UploadFrame(const uint8_t* frame, int heigh
     }
     next_frame_ = (next_frame_ + 1) % kFrameSlots;
     frame_valid_[slot] = false;
-    core_->Upload(slot, frame, stride, frame + static_cast<size_t>(stride) * height, stride);
-    core_->Prepare(slot);
-    if (ps >= 0) {
-        next_pair_slot_ = (next_pair_slot_ + 1) % kPairSlots;
-        core_->Analyze(last_frame_, slot, ps, core_->has_fast() && switch_.fast() ? 1 : 0);
+    try {
+        core_->Upload(slot, frame, stride, frame + static_cast<size_t>(stride) * height, stride);
+        core_->Prepare(slot);
+        if (ps >= 0) {
+            next_pair_slot_ = (next_pair_slot_ + 1) % kPairSlots;
+            core_->Analyze(last_frame_, slot, ps, core_->has_fast() && switch_.fast() ? 1 : 0);
+        }
+        core_->WaitUpload(slot);  // the decoder gets its buffer back after this
+    } catch (...) {
+        core_->Drain();
+        throw;
     }
     return {slot, ps};
 }

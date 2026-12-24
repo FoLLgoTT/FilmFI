@@ -998,6 +998,7 @@ int64_t FilmFIFilter::PushToCore(const SourceFrame& frame) {
     BYTE* data = nullptr;
     const double t0 = NowMs();
     if (FAILED(frame.sample->GetPointer(&data))) return -2;
+    if (interp_.Ready()) PinSample(frame.sample);
     const int64_t pair = interp_.Push(frame.seq, data, frame.fmt.width, frame.fmt.height, frame.fmt.stride);
     if (pair < -1) return pair;
     t_push_.Add(NowMs() - t0);

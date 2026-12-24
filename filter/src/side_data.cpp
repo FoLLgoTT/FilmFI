@@ -4,7 +4,7 @@
 
 #include "filmfi_filter.h"  // Log
 
-#include <malloc.h>
+#include "film_core.h"  // PinHostMemory
 
 namespace filmfi {
 
@@ -14,8 +14,36 @@ namespace filmfi {
 SideDataSample::SideDataSample(CBaseAllocator* allocator, HRESULT* hr, BYTE* buffer, LONG size)
     : CMediaSample(NAME("FilmFI side data sample"), allocator, hr, buffer, size) {}
 
+SideDataSample::~SideDataSample() {
+    if (pinned_) UnpinHostMemory(m_pBuffer);
+}
+
+void SideDataSample::Pin() {
+    if (pin_tried_) return;
+    pin_tried_ = true;
+    pinned_ = PinHostMemory(m_pBuffer, static_cast<size_t>(m_cbBuffer));
+    if (!pinned_) Log("input buffer not page-locked, copies to the GPU are slower");
+}
+
+// Answered by SideDataSample only: tells our samples from those of other allocators.
+// {6E0C6C3B-5B0B-4C57-9A3E-2F1D7B8A4C90}
+static const GUID kOwnSample = {0x6e0c6c3b, 0x5b0b, 0x4c57, {0x9a, 0x3e, 0x2f, 0x1d, 0x7b, 0x8a, 0x4c, 0x90}};
+
+void PinSample(IMediaSample* sample) {
+    void* own = nullptr;
+    if (FAILED(sample->QueryInterface(kOwnSample, &own)) || !own) return;
+    auto* s = static_cast<SideDataSample*>(own);
+    s->Pin();
+    s->Release();
+}
+
 STDMETHODIMP SideDataSample::QueryInterface(REFIID riid, void** ppv) {
     if (!ppv) return E_POINTER;
+    if (riid == kOwnSample) {
+        *ppv = this;
+        AddRef();
+        return S_OK;
+    }
     if (riid == __uuidof(IMediaSideData)) {
         *ppv = static_cast<IMediaSideData*>(this);
         AddRef();
@@ -107,16 +135,17 @@ HRESULT SideDataAllocator::Alloc() {
     ReallyFree();
     if (m_lSize <= 0 || m_lCount <= 0 || m_lPrefix < 0) return E_OUTOFMEMORY;
 
-    // Buffers start on 64-byte boundaries regardless of the requested alignment (useful for SIMD and pinned copies).
-    const size_t align = m_lAlignment > 64 ? static_cast<size_t>(m_lAlignment) : 64;
+    // Whole pages per buffer: they can be page-locked one by one. VirtualAlloc starts at multiples of 64 KB.
+    if (m_lAlignment > 65536) return VFW_E_BADALIGN;
     for (; m_lAllocated < m_lCount; m_lAllocated++) {
-        BYTE* mem = static_cast<BYTE*>(_aligned_malloc(static_cast<size_t>(m_lSize) + m_lPrefix + align, align));
+        BYTE* mem = static_cast<BYTE*>(
+            VirtualAlloc(nullptr, static_cast<size_t>(m_lSize) + m_lPrefix, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!mem) return E_OUTOFMEMORY;
         HRESULT shr = S_OK;
         auto* sample = new SideDataSample(this, &shr, mem + m_lPrefix, m_lSize);
         if (FAILED(shr)) {
             delete sample;
-            _aligned_free(mem);
+            VirtualFree(mem, 0, MEM_RELEASE);
             return shr;
         }
         mem_[sample] = mem;
@@ -131,7 +160,7 @@ void SideDataAllocator::Delete(CMediaSample* s) {
     BYTE* mem = it != mem_.end() ? it->second : nullptr;
     if (it != mem_.end()) mem_.erase(it);
     delete s;
-    if (mem) _aligned_free(mem);
+    if (mem) VirtualFree(mem, 0, MEM_RELEASE);
 }
 
 void SideDataAllocator::ReallyFree() {
