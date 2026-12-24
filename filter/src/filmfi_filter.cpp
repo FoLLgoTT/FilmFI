@@ -870,6 +870,8 @@ HRESULT FilmFIFilter::StartStreaming() {
     source_rate_.Seek();
     last_stop_ = 0;
     delivered_ = 0;
+    start_wait_ = true;
+    start_ms_ = NowMs();
     interpolated_ = 0;
     blended_ = 0;
     held_back_ = 0;
@@ -1081,7 +1083,9 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
         // Tests: FILMFI_WAIT_ENGINES=1 waits for the engines instead of repeating frames meanwhile.
         static const bool wait = GetEnvironmentVariableW(L"FILMFI_WAIT_ENGINES", nullptr, 0) > 0;
         if (wait) interp_.WaitReady(15 * 60 * 1000);
+        else if (start_wait_ && !WaitForStart()) return;
     }
+    start_wait_ = false;
 
     // Look-ahead path: the frame goes to the GPU core, its output frames wait for the decision.
     // Not if the renderer refused the frames' format: the direct path adapts the frames.
@@ -1222,6 +1226,45 @@ void FilmFIFilter::CheckSourceRate() {
     ConfigureInterpolator(*worker_type_, worker_fmt_);
 }
 
+bool FilmFIFilter::LoadingAtStart() const {
+    // Not while engines are built: that takes long, and the picture shows the progress.
+    return m_State == State_Paused && interp_.state() == Interpolator::State::Loading && interp_.BuildProgress() < 0 &&
+           NowMs() - start_ms_.load() < kStartWaitMs;
+}
+
+STDMETHODIMP FilmFIFilter::Pause() {
+    const HRESULT hr = CTransformFilter::Pause();
+    return hr == S_OK && LoadingAtStart() ? S_FALSE : hr;  // S_FALSE: not finished, see GetState
+}
+
+STDMETHODIMP FilmFIFilter::GetState(DWORD timeout_ms, FILTER_STATE* state) {
+    const HRESULT hr = CTransformFilter::GetState(timeout_ms, state);
+    if (hr != S_OK) return hr;
+    const double t0 = NowMs();
+    while (LoadingAtStart()) {
+        if (NowMs() - t0 >= timeout_ms) return VFW_S_STATE_INTERMEDIATE;
+        Sleep(5);
+    }
+    return hr;
+}
+
+bool FilmFIFilter::WaitForStart() {
+    const double t0 = NowMs();
+    bool waited = false;
+    while (LoadingAtStart()) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopping_) return false;
+        }
+        if (Aborted()) return false;
+        waited = true;
+        Sleep(5);
+    }
+    if (waited) Log("start: first frame held for %.0f ms until the network was loaded%s", NowMs() - t0,
+                    interp_.Ready() ? "" : " (not ready)");
+    return true;
+}
+
 void FilmFIFilter::EmitPending(bool final) {
     constexpr double kExact = 1e-3;  // phases this close to a source frame show the source frame
     constexpr double kNear = 0.01;   // intermediate frames this close to a source frame show it (as the prototype)
@@ -1307,6 +1350,23 @@ void FilmFIFilter::ProcessNewSegment(const QueueItem& item) {
     m_pOutput->DeliverNewSegment(item.seg_start, item.seg_stop, item.seg_rate);
 }
 
+HRESULT FilmFIFilter::GetOutputBuffer(IMediaSample** out, REFERENCE_TIME* start, REFERENCE_TIME* stop) {
+    // The usual answer for "none free" is VFW_E_TIMEOUT, but the allocator may be the renderer's own and
+    // answer otherwise: any failure is tried again until the filter is stopped or flushed.
+    HRESULT logged = VFW_E_TIMEOUT;
+    for (;;) {
+        const HRESULT hr = Out(m_pOutput)->allocator()->GetBuffer(out, start, stop, AM_GBF_NOWAIT);
+        if (SUCCEEDED(hr) || hr == VFW_E_NOT_COMMITTED || Aborted()) return hr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopping_) return hr;
+        }
+        if (hr != logged) Log("no output buffer: 0x%08lx, trying again", static_cast<unsigned long>(hr));
+        logged = hr;
+        Sleep(1);
+    }
+}
+
 IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start,
                                      REFERENCE_TIME stop, FrameTarget* dst) {
     (void)slot;
@@ -1314,8 +1374,8 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
     const bool pass = sched_.pass_through();
     NativeOutput* const native = Out(m_pOutput)->native();
     IMediaSample* out = nullptr;
-    HRESULT hr = Out(m_pOutput)->allocator()->GetBuffer(&out, &start, &stop, 0);
-    if (FAILED(hr) || !out) return nullptr;  // allocator decommitted: stopping
+    HRESULT hr = GetOutputBuffer(&out, &start, &stop);
+    if (FAILED(hr) || !out) return nullptr;  // allocator decommitted: stopping; or a flush
 
     // A media type change from the decoder goes to the renderer with the first output frame
     // that shows a source frame of the new type.
@@ -1343,7 +1403,7 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
                         return nullptr;
                     }
                     Log("output textures now %dx%d, made in %.0f ms", fmt.width, fmt.height, NowMs() - t0);
-                    hr = alloc->GetBuffer(&out, &start, &stop, 0);
+                    hr = GetOutputBuffer(&out, &start, &stop);
                     if (FAILED(hr) || !out) return nullptr;
                 }
             } else if (SUCCEEDED(alloc->GetProperties(&props)) && props.cbBuffer < need) {
@@ -1360,7 +1420,7 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
                     delivery_hr_ = E_FAIL;
                     return nullptr;
                 }
-                hr = alloc->GetBuffer(&out, &start, &stop, 0);
+                hr = GetOutputBuffer(&out, &start, &stop);
                 if (FAILED(hr) || !out) return nullptr;
             }
             if (SUCCEEDED(out->SetMediaType(&mt))) {

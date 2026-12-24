@@ -157,6 +157,8 @@ public:
     HRESULT StartStreaming() override;
     HRESULT StopStreaming() override;
     STDMETHODIMP Stop() override;
+    STDMETHODIMP Pause() override;
+    STDMETHODIMP GetState(DWORD timeout_ms, FILTER_STATE* state) override;
 
 private:
     FilmFIFilter(LPUNKNOWN outer, HRESULT* hr);
@@ -189,6 +191,13 @@ private:
     // Output thread
     void WorkerLoop();
     void ProcessFrame(SourceFrame&& frame);
+    // After a start the filter holds the first frame and reports the pause as unfinished until the
+    // network is loaded, so that the film is interpolated from the start. Only while the clock stands:
+    // later, every frame would be late.
+    bool LoadingAtStart() const;
+    bool WaitForStart();  // false: flush or stop
+    std::atomic<double> start_ms_{0};
+    static constexpr double kStartWaitMs = 3000;
     void ProcessEndOfStream();
     void ProcessNewSegment(const QueueItem& item);
     void ResetStream();
@@ -208,6 +217,9 @@ private:
     // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer or texture.
     IMediaSample* NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start, REFERENCE_TIME stop,
                             FrameTarget* dst);
+    // Waits for a free output buffer, but not beyond a flush: a paused renderer (madVR) may hold all of
+    // them, also while it is flushed, and EndFlush waits for the output thread.
+    HRESULT GetOutputBuffer(IMediaSample** out, REFERENCE_TIME* start, REFERENCE_TIME* stop);
     // Hands a finished output frame to the sending thread (takes over the reference).
     void SendOutput(IMediaSample* out);
     void SendLoop();   // sending thread
@@ -258,6 +270,7 @@ private:
     std::thread sender_;
 
     // Output thread state
+    bool start_wait_ = false;  // no frame processed since the start
     Scheduler sched_;
     std::optional<SourceFrame> prev_;
     std::shared_ptr<CMediaType> pending_type_;  // not yet sent to the renderer; survives flush and stop

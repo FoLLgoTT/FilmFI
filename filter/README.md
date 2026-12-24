@@ -127,7 +127,7 @@ filmfi_graphtest copytest         # frame copy between formats (no file, no GPU)
 filmfi_graphtest soak <file> [--seconds n|0] [--seek-every s] [--fail-after n] [--apply-at s]
 filmfi_graphtest madvr <file> [--seconds n] [--fps display|rate] [--fullscreen]  # plays into madVR, prints drawn and dropped frames
                  [--seek-every s] [--shot <bmp>]  # seeks, stop/run and pause in turn; picture at the end
-# --renderer <path of MpcVideoRenderer64.ax>: plays into MPC Video Renderer instead (it reports no frame counts)
+# --renderer <path of MpcVideoRenderer64.ax>: plays into MPC Video Renderer instead; --audio: with sound, on the default device
 # --native (all modes but madvr and speed): the test's renderer takes D3D11 textures and reads them
 # back, so the same checks cover the output as textures. seek needs a file of more than 10 minutes
 ```
