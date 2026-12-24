@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 490" width="860" height="490" role="img">
+<title>What the strength does: 24 fps to 48 Hz at strength 50%</title>
+<style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
+.t{font-size:15px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}.l{font-size:13.5px;font-weight:600;fill:#2b666f}.w{font-size:15px;font-weight:600;fill:#a8590f}
+.c{fill:#fff;stroke:#d3dcdd}.g{fill:#eef5f5;stroke:#c3d8da}
+.f{fill:none;stroke:#9ab6ba;stroke-width:2}.v{fill:none;stroke:#9ab6ba;stroke-dasharray:4 4}.e{fill:none;stroke:#9ab6ba}
+.a{fill:none;stroke:#3a9a4c;stroke-width:2}.h{fill:#3a9a4c}.d{fill:none;stroke:#dd8a35;stroke-width:2}.i{fill:#dd8a35}
+.o{fill:#2f8791}.n{fill:#ffe9d1;stroke:#dd8a35;stroke-width:3}.r{fill:#dcf2df;stroke:#3a9a4c;stroke-width:3}.m{font-size:15px;font-weight:600;fill:#25743a}
+@media (prefers-color-scheme:dark){.t{fill:#eef5f5}.s{fill:#b3c5c8}.l{fill:#7cc3cb}.w{fill:#f0ad66}
+.c{fill:#0d1317;stroke:#26343a}.g{fill:#12222a;stroke:#24424b}.v,.e,.f{stroke:#456a74}
+.a{stroke:#62c274}.h{fill:#62c274}.d{stroke:#e0913c}.i{fill:#e0913c}.o{fill:#4cb3bf}.n{fill:#4d3014;stroke:#e0913c}.r{fill:#17401f;stroke:#62c274}.m{fill:#7fd08e}}</style>
+<defs><marker id="h" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="h" d="M0 0L8 4L0 8z"/></marker>
+<marker id="i" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="i" d="M0 0L8 4L0 8z"/></marker></defs>
+<rect class="c" x=".5" y=".5" width="859" height="489" rx="14"/>
+<text class="l" x="36" y="36">24 fps → 48 Hz</text>
+<text class="w" x="36" y="57">Strength 50%</text>
+<text class="t" x="260" y="36" text-anchor="middle">Source frame A</text>
+<text class="t" x="520" y="36" text-anchor="middle">Source frame B</text>
+<text class="t" x="780" y="36" text-anchor="middle">Source frame C</text>
+<text class="s" x="260" y="54" text-anchor="middle">position of the object</text>
+<text class="s" x="520" y="54" text-anchor="middle">position of the object</text>
+<text class="s" x="780" y="54" text-anchor="middle">position of the object</text>
+<rect class="g" x="20" y="76" width="820" height="48" rx="10"/>
+<rect class="g" x="20" y="220" width="820" height="48" rx="10"/>
+<rect class="g" x="20" y="364" width="820" height="48" rx="10"/>
+<path class="v" d="M260 64V408M520 64V408M780 64V408"/>
+<path class="f" d="M260 100L780 388"/>
+<text class="t" x="36" y="97">Output frame 1</text><text class="s" x="36" y="115">source frame A</text>
+<circle class="o" cx="260" cy="100" r="11"/>
+<text class="t" x="36" y="169">Output frame 2</text><text class="s" x="36" y="187">intermediate frame</text>
+<path class="e" d="M390 161V141M325 183V203"/>
+<path class="a" d="M261 146H389" marker-start="url(#h)" marker-end="url(#h)"/><text class="m" x="284" y="140" text-anchor="middle">100%</text>
+<path class="d" d="M261 198H324" marker-start="url(#i)" marker-end="url(#i)"/><text class="w" x="292.5" y="215" text-anchor="middle">50%</text>
+<circle class="n" cx="325" cy="172" r="10"/><circle class="r" cx="390" cy="172" r="10"/>
+<text class="t" x="36" y="241">Output frame 3</text><text class="s" x="36" y="259">source frame B</text>
+<circle class="o" cx="520" cy="244" r="11"/>
+<text class="t" x="36" y="313">Output frame 4</text><text class="s" x="36" y="331">intermediate frame</text>
+<circle class="n" cx="585" cy="316" r="10"/><circle class="r" cx="650" cy="316" r="10"/>
+<text class="t" x="36" y="385">Output frame 5</text><text class="s" x="36" y="403">source frame C</text>
+<circle class="o" cx="780" cy="388" r="11"/>
+<path class="e" d="M20 422H840"/>
+<circle class="o" cx="47" cy="456" r="11"/>
+<text class="t" x="68" y="452">Source frame</text><text class="s" x="68" y="470">shown unchanged</text>
+<circle class="n" cx="237" cy="456" r="10"/>
+<text class="t" x="258" y="452">Intermediate frame at 50%</text><text class="s" x="258" y="470">halfway from the source frame to the 100% position</text>
+<circle class="r" cx="589" cy="456" r="10"/>
+<text class="t" x="614" y="452">Intermediate frame at 100%</text><text class="s" x="614" y="470">on the straight line: fluid motion</text>
+</svg>

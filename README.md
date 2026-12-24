@@ -24,7 +24,7 @@ interpolation whose strength could be set freely. FilmFI closes that gap:
   smoothness: any value from 5% to 100% in steps of 5%. At
   low strengths more of the film's motion character and judder is kept. At full
   strength motion is completely fluid. The strength is fixed for the whole film,
-  so nothing switches between scenes.
+  so nothing switches between scenes (see [What the strength does](#what-the-strength-does)).
 - **As few artefacts as possible.** The motion network is IFRNet-L, which handles real footage
   with grain, motion blur and large motion far better than classic block matching. Around it,
   FilmFI avoids the typical failures:
@@ -38,6 +38,26 @@ interpolation whose strength could be set freely. FilmFI closes that gap:
 - **The picture stays intact.** HDR10, HDR10+ and Dolby Vision metadata and the colour
   information pass through to the renderer. Output frames that fall on a source frame show it
   unchanged.
+
+## What the strength does
+
+The strength sets how far each intermediate frame moves away from the earlier source frame. The diagrams show
+an object that moves evenly across the picture, one row per output frame, at a strength of 50%.
+
+### 24 fps to 48 Hz
+
+<p align="center"><img src="docs/strength-48hz.svg" alt="Strength 50% from 24 fps to 48 Hz: one intermediate frame lies between two source frames; it shows a moving object at 50% of the way from its position in the earlier source frame to its position at full strength, which lies on a straight line; source frames are unchanged" width="860"></p>
+
+0% would repeat the earlier source frame, 100% is the position of completely fluid motion. At 50% the object takes
+steps of 25% and 75% of the way between two source frames instead of two equal ones; the difference is the
+judder that remains.
+
+### 24 fps to 60 Hz
+
+<p align="center"><img src="docs/strength-60hz.svg" alt="Strength 50% from 24 fps to 60 Hz: four intermediate frames lie between source frames A and C, none falls on source frame B; each shows the object at 50% of the way from the earlier source frame to its position at full strength" width="860"></p>
+
+The ratio is 2.5, so only every second source frame is shown itself. The steps are 20%, 20%, 70%, 20% and
+70% instead of 40% each.
 
 ## Status
 
