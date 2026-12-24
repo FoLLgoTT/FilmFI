@@ -127,6 +127,7 @@ filmfi_graphtest copytest         # frame copy between formats (no file, no GPU)
 filmfi_graphtest soak <file> [--seconds n|0] [--seek-every s] [--fail-after n] [--apply-at s]
 filmfi_graphtest madvr <file> [--seconds n] [--fps display|rate] [--fullscreen]  # plays into madVR, prints drawn and dropped frames
                  [--seek-every s] [--shot <bmp>]  # seeks, stop/run and pause in turn; picture at the end
+# --renderer <path of MpcVideoRenderer64.ax>: plays into MPC Video Renderer instead (it reports no frame counts)
 # --native (all modes but madvr and speed): the test's renderer takes D3D11 textures and reads them
 # back, so the same checks cover the output as textures. seek needs a file of more than 10 minutes
 ```
@@ -153,6 +154,7 @@ Diagnostic variables:
 | `FILMFI_TEST_FAIL_TEXTURE` | makes writing the n-th output texture from CUDA fail |
 | `FILMFI_TEST_FAIL_INPUT` | makes reading the n-th texture of the decoder into CUDA fail |
 | `FILMFI_TEST_FAIL_COPY` | makes the n-th direct copy from a decoder texture into an output texture fail |
+| `FILMFI_TEST_MAX_TEXTURES` | lets only n output textures be made after a change of the frame size, as if video memory ran out |
 | `GRAPHTEST_DUMP` | `filmfi_graphtest` writes output frames 20–24 as raw files to this folder |
 
 ## Design
@@ -161,9 +163,15 @@ Diagnostic variables:
 
 - `Receive()` only queues the source frame (at most 4 waiting) and returns, so GPU work never
   blocks the decoder. An output thread takes the frames from the queue, drives the GPU core and
-  delivers the output frames straight into the renderer's buffers. A third thread polls the
-  display rate.
-- Flush (seek): `BeginFlush` empties the queue; `EndFlush` waits until the output thread has
+  writes the output frames straight into the renderer's buffers.
+- A sending thread passes the finished frames on to the renderer. Some renderers (MPC Video Renderer)
+  hold `Receive` until the frame is due, and the analysis of a pair can take longer than an output frame
+  lasts; on one thread, frames then came too late although the GPU had time left. The filter asks
+  for 8 buffers more than the renderer wants (at most 16 in all), so that finished frames can wait.
+  Before a format change, a new segment and the end of the stream the output thread waits until all
+  frames are sent.
+- Another thread polls the display rate.
+- Flush (seek): `BeginFlush` empties both queues; `EndFlush` waits until the output thread has
   dropped everything from before the seek.
 - A media type change from the decoder travels with its frame and is attached to the first output
   frame that shows it.

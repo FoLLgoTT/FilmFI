@@ -37,6 +37,10 @@ namespace filmfi {
 
 struct FrameFormat;
 
+// Finished frames that may wait for the renderer, in buffers beyond those it asks for, and the most
+// buffers in all (25 MB each in 4K).
+constexpr long kFramesAhead = 8, kMaxOutputBuffers = 16;
+
 // Index of the first NVIDIA adapter for IDXGIFactory1::EnumAdapters1, -1: none.
 int NvidiaAdapterIndex();
 
@@ -100,7 +104,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     HANDLE mutex_ = nullptr;                       // guards the context, for the renderer; closed with the device
     UINT bind_flags_ = 0, misc_flags_ = 0;
-    static constexpr long kMinBuffers = 4, kMaxBuffers = 16;
+    static constexpr long kMinBuffers = 4;
     long count_ = 0;
     int width_ = 0, height_ = 0, bytes_per_px_ = 0;
     NativeAllocator* allocator_ = nullptr;

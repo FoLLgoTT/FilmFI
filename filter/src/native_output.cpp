@@ -216,7 +216,7 @@ std::unique_ptr<NativeOutput> NativeOutput::Create(IMemInputPin* renderer, const
     // madVR tells only now how many buffers it wants (16). With fewer it works, too.
     ALLOCATOR_PROPERTIES wanted{};
     renderer->GetAllocatorRequirements(&wanted);
-    if (const long n = std::min(wanted.cBuffers, kMaxBuffers); n > out->count_) {
+    if (const long n = std::min(std::max(wanted.cBuffers, kMinBuffers) + kFramesAhead, kMaxOutputBuffers); n > out->count_) {
         const long before = std::exchange(out->count_, n);
         try {
             out->MakeTextures(f);
@@ -245,10 +245,13 @@ void NativeOutput::MakeTextures(const FrameFormat& f) {
     d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = bind_flags_;
     d.MiscFlags = misc_flags_;
+    // Tests: FILMFI_TEST_MAX_TEXTURES=n lets only n textures be made after a change of the frame size.
+    wchar_t buf[32];
+    const long most = width_ && !Fits(f) && GetEnvironmentVariableW(L"FILMFI_TEST_MAX_TEXTURES", buf, 32) ? _wtol(buf) : count_;
     std::vector<ComPtr<ID3D11Texture2D>> textures;
     for (long i = 0; i < count_; ++i) {
         ComPtr<ID3D11Texture2D> t;
-        const HRESULT hr = device_->CreateTexture2D(&d, nullptr, &t);
+        const HRESULT hr = i < most ? device_->CreateTexture2D(&d, nullptr, &t) : E_OUTOFMEMORY;
         if (FAILED(hr)) {
             char text[80];
             sprintf_s(text, "texture %ld of %ld failed: 0x%08lx", i + 1, count_, static_cast<unsigned long>(hr));
@@ -272,13 +275,28 @@ bool NativeOutput::Fits(const FrameFormat& f) const {
 bool NativeOutput::SetFormat(const FrameFormat& f) {
     if (Fits(f)) return true;
     if (!Supports(f)) return false;
-    try {
-        MakeTextures(f);
-        return true;
-    } catch (const std::exception& e) {
-        Log("output textures %dx%d: %s", f.width, f.height, e.what());
-        return false;
-    }
+    const auto make = [&](long count) {
+        const long before = std::exchange(count_, count);
+        bool ok = true;
+        try {
+            MakeTextures(f);
+        } catch (const std::exception& e) {
+            Log("output: %ld textures %dx%d: %s", count, f.width, f.height, e.what());
+            ok = false;
+        }
+        count_ = before;  // the next size tries the full number again
+        return ok;
+    };
+    if (make(count_)) return true;
+    // Not enough video memory for the frames that wait for the renderer: better few than none.
+    if (count_ <= kMinBuffers) return false;
+    // D3D11 frees the textures of the failed attempt only at a flush. The renderer uses the context, too.
+    WaitForSingleObject(mutex_, INFINITE);
+    context_->Flush();
+    ReleaseMutex(mutex_);
+    if (!make(kMinBuffers)) return false;
+    Log("output: only %ld textures for this size", kMinBuffers);
+    return true;
 }
 
 FrameTarget NativeOutput::Target(IMediaSample* sample) {

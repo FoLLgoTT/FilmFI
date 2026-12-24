@@ -208,7 +208,11 @@ private:
     // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer or texture.
     IMediaSample* NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start, REFERENCE_TIME stop,
                             FrameTarget* dst);
+    // Hands a finished output frame to the sending thread (takes over the reference).
     void SendOutput(IMediaSample* out);
+    void SendLoop();   // sending thread
+    void WaitSent();   // until every finished frame is with the renderer or dropped
+    void ClearOutbox();
     // The picture of a decoder's sample; false: it cannot be read.
     bool Picture(const SourceFrame& frame, FrameSource* src);
     // The renderer's buffers can hold the core's frames of this format.
@@ -236,6 +240,22 @@ private:
     std::atomic<uint64_t> worker_gen_{0};  // flush generation the output thread has reset for
     std::atomic<HRESULT> delivery_hr_{S_OK};
     std::thread worker_;
+
+    // Finished frames on their way to the renderer. A thread of its own delivers them: a renderer may
+    // hold Receive until the frame is due (MPC Video Renderer), and the analysis of a pair can take longer
+    // than an output frame lasts. On one thread the next frame was then late. The number of output
+    // buffers limits the queue.
+    struct Finished {
+        IMediaSample* sample;
+        uint64_t gen;  // worker_gen_; frames from before a flush are dropped
+    };
+    std::mutex send_mu_;
+    std::condition_variable send_cv_;
+    std::deque<Finished> outbox_;
+    bool sending_ = false;       // a frame is in the renderer's Receive
+    bool send_stop_ = true;
+    HRESULT sent_hr_ = S_FALSE;  // the renderer's answer to the last frame, S_FALSE if it was dropped
+    std::thread sender_;
 
     // Output thread state
     Scheduler sched_;
@@ -269,7 +289,7 @@ private:
     std::vector<OutputSlot> slots_;
     FrameRateMeter source_rate_;     // output thread (else only while it is idle)
     bool fit_released_ = false;      // mode off: no core because the film frames fit
-    uint64_t delivered_ = 0;
+    std::atomic<uint64_t> delivered_{0};  // sending thread
     uint64_t interpolated_ = 0;
     uint64_t blended_ = 0;     // output frames blended from two film frames (very fast motion)
     uint64_t held_back_ = 0;   // output frames between source frames shown as a source frame (mode, cuts)
@@ -302,7 +322,8 @@ private:
         void Add(double v) { ms += v; ++n; }
         double avg() const { return n ? ms / n : 0; }
     };
-    StepTime t_push_, t_render_, t_copy_, t_source_, t_receive_;
+    StepTime t_push_, t_render_, t_copy_, t_source_;
+    StepTime t_receive_;  // sending thread
 
     // Snapshot for IFilmFIStatus (property page), written by the streaming and output threads.
     void PublishStatus();
