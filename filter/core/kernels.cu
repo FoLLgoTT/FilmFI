@@ -234,7 +234,8 @@ __global__ void DeriveKernel(const float* fm, const float* v, int pw, int ph, Sa
     float m = Bilinear(fm + 4 * plane, pw, tp);
     const float w0 = m * p.omt;
     const float w1 = (1.0f - m) * p.t;
-    m = w0 / fmaxf(w0 + w1, 1e-6f);
+    // t > 1 continues the motion past the second frame: only that one is used.
+    m = p.t > 1.0f ? 0.0f : w0 / fmaxf(w0 + w1, 1e-6f);
     out[i] = 2.0f * p.t * Bilinear(fm, pw, tp);
     out[i + plane] = 2.0f * p.t * Bilinear(fm + plane, pw, tp);
     out[i + 2 * plane] = 2.0f * p.omt * Bilinear(fm + 2 * plane, pw, tp);
@@ -380,6 +381,65 @@ __global__ void PairStatsKernel(const float* a, const float* b, const float* fm,
         if (hm[i]) atomicAdd(&out->motion[i], hm[i]);
 }
 
+// Structure of a pair, one thread per window.
+__global__ void PairStructureKernel(const float* a, const float* b, const float* fm, NetGeometry g, int spacing,
+                                    Sampler sx, Sampler sy, PairStatsRaw* out) {
+    const int half = kStructSize / 2 * spacing;
+    const int cx = half + (blockIdx.x * blockDim.x + threadIdx.x) * kStructStep;
+    const int cy = half + (blockIdx.y * blockDim.y + threadIdx.y) * kStructStep;
+    if (cx + half >= g.nw || cy + half >= g.nh) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    float sa = 0.0f, sb = 0.0f, saa = 0.0f, sbb = 0.0f, sab = 0.0f, diff = 0.0f;
+    for (int y = cy - half; y <= cy + half; y += spacing) {
+        for (int x = cx - half; x <= cx + half; x += spacing) {
+            const size_t i = static_cast<size_t>(y) * g.pw + x;
+            const Taps t0 = MakeTaps(SampleCoord(x, fm[i], sx), SampleCoord(y, fm[i + plane], sy), g.nw, g.nh);
+            const Taps t1 = MakeTaps(SampleCoord(x, fm[i + 2 * plane], sx), SampleCoord(y, fm[i + 3 * plane], sy), g.nw, g.nh);
+            const float la = 0.2126f * Bilinear(a, g.pw, t0) + 0.7152f * Bilinear(a + plane, g.pw, t0) +
+                             0.0722f * Bilinear(a + 2 * plane, g.pw, t0);
+            const float lb = 0.2126f * Bilinear(b, g.pw, t1) + 0.7152f * Bilinear(b + plane, g.pw, t1) +
+                             0.0722f * Bilinear(b + 2 * plane, g.pw, t1);
+            sa += la;
+            sb += lb;
+            saa += la * la;
+            sbb += lb * lb;
+            sab += la * lb;
+            diff += fabsf(la - lb);
+        }
+    }
+    constexpr float n = static_cast<float>(kStructSize * kStructSize);
+    constexpr float flat = kStructFlat * kStructFlat;
+    const float va = fmaxf(saa / n - sa / n * (sa / n), 0.0f), vb = fmaxf(sbb / n - sb / n * (sb / n), 0.0f);
+    atomicAdd(&out->windows, 1u);
+    if (fmaxf(va, vb) < flat) return;
+    const float cov = sab / n - sa / n * (sb / n);
+    const float corr = cov / sqrtf((va + 0.25f * flat) * (vb + 0.25f * flat));
+    atomicAdd(&out->struct_sum, static_cast<double>(diff / n * fmaxf(corr, 0.0f)));
+    atomicAdd(&out->diff_sum, static_cast<double>(diff / n));
+    atomicAdd(&out->struct_n, 1u);
+}
+
+// Luma averages of both frames, one thread per sample.
+__global__ void SmallLumaKernel(const float* a, const float* b, NetGeometry g, int rows, PairStatsRaw* out) {
+    const int cx = blockIdx.x * blockDim.x + threadIdx.x, cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= kAnchorWidth || cy >= rows) return;
+    if (cx == 0 && cy == 0) out->thumb_rows = rows;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    const int x0 = cx * g.nw / kAnchorWidth, x1 = max(x0 + 1, (cx + 1) * g.nw / kAnchorWidth);
+    const int y0 = cy * g.nh / rows, y1 = max(y0 + 1, (cy + 1) * g.nh / rows);
+    float sa = 0.0f, sb = 0.0f;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const size_t i = static_cast<size_t>(y) * g.pw + x;
+            sa += 0.2126f * a[i] + 0.7152f * a[i + plane] + 0.0722f * a[i + 2 * plane];
+            sb += 0.2126f * b[i] + 0.7152f * b[i + plane] + 0.0722f * b[i + 2 * plane];
+        }
+    }
+    const float n = static_cast<float>((x1 - x0) * (y1 - y0));
+    out->thumb[0][cy * kAnchorWidth + cx] = sa / n;
+    out->thumb[1][cy * kAnchorWidth + cx] = sb / n;
+}
+
 Sampler MakeSampler(int size) {
     return {static_cast<float>(2.0 / (size > 1 ? size - 1 : 1)), static_cast<float>(size - 1)};
 }
@@ -399,6 +459,12 @@ void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, 
     const int bh = std::max(2, static_cast<int>(0.02 * g.nh)), bw = std::max(2, static_cast<int>(0.02 * g.nw));
     PairStatsKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, fm05, g, bw, bh,
                                                                         MakeSampler(g.nw), MakeSampler(g.nh), out);
+    const int spacing = std::max(1, (g.nw + 160) / 320);  // window about 4 % of the width
+    PairStructureKernel<<<Grid(g.nw / kStructStep + 1, g.nh / kStructStep + 1), dim3(kBlockX, kBlockY), 0, s>>>(
+        net_a, net_b, fm05, g, spacing, MakeSampler(g.nw), MakeSampler(g.nh), out);
+    FILMFI_CUDA(cudaGetLastError());
+    const int rows = std::min(kAnchorRows, std::max(1, (g.nh * kAnchorWidth + g.nw / 2) / g.nw));
+    SmallLumaKernel<<<Grid(kAnchorWidth, rows), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, rows, out);
     FILMFI_CUDA(cudaGetLastError());
 }
 
@@ -434,6 +500,34 @@ void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const 
                  static_cast<float>(0.5 * inv_res)};
     WarpChromaKernel<<<Grid(cw, chh), dim3(kBlockX, kBlockY), 0, s>>>(a, b, fm, g, uc, MakeSampler(cw),
                                                                        MakeSampler(chh), out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------- tint
+namespace kdetail {
+
+// Mixes a plane with fixed code values (10 bit), c1 for every second sample.
+__global__ void TintKernel(const void* src, size_t src_pitch, int w, int h, bool nv12, float c0, float c1, float share,
+                           void* out, size_t out_pitch) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const float v = Load10(static_cast<const char*>(src) + y * src_pitch, x, nv12);
+    const float r = v + (((x & 1) ? c1 : c0) - v) * share;
+    char* o = static_cast<char*>(out) + y * out_pitch;
+    if (nv12) reinterpret_cast<uint8_t*>(o)[x] = static_cast<uint8_t>(r / 4.0f + 0.5f);
+    else reinterpret_cast<uint16_t*>(o)[x] = static_cast<uint16_t>(static_cast<uint16_t>(r + 0.5f) << 6);
+}
+
+}  // namespace kdetail
+
+void LaunchTintYuv(const YuvFrame& src, const NetGeometry& g, const YuvFrame& out, cudaStream_t s) {
+    TintKernel<<<Grid(g.width, g.height), dim3(kBlockX, kBlockY), 0, s>>>(src.y, src.y_pitch, g.width, g.height, g.nv12,
+                                                                          400.0f, 400.0f, 0.3f, out.y, out.y_pitch);
+    FILMFI_CUDA(cudaGetLastError());
+    const int w = g.width / 2 * 2, h = g.height / 2;
+    TintKernel<<<Grid(w, h), dim3(kBlockX, kBlockY), 0, s>>>(src.uv, src.uv_pitch, w, h, g.nv12, 420.0f, 800.0f, 0.7f,
+                                                             out.uv, out.uv_pitch);
     FILMFI_CUDA(cudaGetLastError());
 }
 

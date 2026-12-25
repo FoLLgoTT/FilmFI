@@ -4,7 +4,7 @@ Generates sequences of pair statistics that exercise every branch (all cut rules
 and large motion) and writes them with the expected decisions per mode as plain text:
 
   <mode> <lookahead> <pairs>                 (mode: off, 1-5, custom:<strength>; "+fast": blend on fast motion)
-  <raw_err> <warp_err> <warp_ratio> <hist_corr> <motion_p50> <motion_p95> <cut> <level> <strength> <reason>
+  <raw_err> <warp_err> <warp_ratio> <hist_corr> <structure> <anchor> <black_b> <motion_p50> <motion_p95> <cut> <level> <strength> <reason> <black>
   ...
 
 Usage: python python/export_policy_ref.py [--out build/policy_ref.txt] [--pairs 3000] [--seed 1]
@@ -44,7 +44,10 @@ def scenes(n: int, rng: random.Random):
                 st.warp_ratio = max(0.0, ratio + rng.gauss(0, 0.12))
                 if rng.random() < 0.03:
                     st.warp_ratio = 0.95 + rng.random() * 0.3      # veto candidate
-                st.hist_corr = 0.95 + rng.random() * 0.05
+                st.hist_corr = 0.95 + rng.random() * 0.05 if rng.random() < 0.9 else rng.random()
+            st.structure = 0.44 + rng.random() * 0.5 if rng.random() < 0.2 else rng.choice([-1.0, rng.random() * 0.42])
+            st.anchor = rng.random() * 0.4 if rng.random() < 0.2 else -1.0
+            st.black_b = 1.0 if rng.random() < 0.2 else rng.random() * 0.99
             st.warp_err = st.warp_ratio * st.raw_err
             st.motion_p95 = max(0.0, motion * (0.6 + rng.random() * 0.8))
             st.motion_p50 = st.motion_p95 * (rng.random() * 0.5 if rng.random() < 0.3 else 0.5 + rng.random() * 0.45)
@@ -53,6 +56,7 @@ def scenes(n: int, rng: random.Random):
     det = CutDetector()
     for st in out:
         st.cut = det.push(st)
+        st.jump = det.jump
     return out
 
 
@@ -78,8 +82,8 @@ def main():
                 name = (f"custom:{custom}" if mode == "custom" else mode) + ("+fast" if fast else "")
                 f.write(f"{name} {lookahead} {len(stats)}\n")
                 for st, d in zip(stats, pol.decisions):
-                    f.write(f"{st.raw_err!r} {st.warp_err!r} {st.warp_ratio!r} {st.hist_corr!r} {st.motion_p50!r} "
-                            f"{st.motion_p95!r} {int(st.cut)} {d.level!r} {d.strength!r} {d.reason}\n")
+                    f.write(f"{st.raw_err!r} {st.warp_err!r} {st.warp_ratio!r} {st.hist_corr!r} {st.structure!r} {st.anchor!r} {st.black_b!r} {st.motion_p50!r} "
+                            f"{st.motion_p95!r} {int(st.cut)} {d.level!r} {d.strength!r} {d.reason} {int(d.black)}\n")
     print(f"{a.out}: {len(runs) * 2} runs of {len(stats)} pairs")
 
 

@@ -64,11 +64,25 @@ enum class Curve { Gamma, PQ, HLG };
 void LaunchBlendYuv(const YuvFrame& a, const YuvFrame& b, float w, YuvCoeffs c, Curve curve, const NetGeometry& g,
                     const YuvFrame& out, cudaStream_t s);
 
+// The frame tinted red (marks cuts, for debugging); src and out may be the same.
+void LaunchTintYuv(const YuvFrame& src, const NetGeometry& g, const YuvFrame& out, cudaStream_t s);
+
 // Raw statistics of a pair at network resolution (see filmvfi/realtime.py, RealtimeVFI.analyze):
 // sums over the inner area (2 % border left out) of |a - b| and |warped a - warped b| over the
 // three channels, 32-bin luma histograms of both frames over the whole crop, and a histogram of
 // the motion |F_0.5->1 - F_0.5->0| as a fraction of the network width (kMotionBins bins up to
 // kMotionMax, larger values in the last bin).
+// Structure: correlation of the warped lumas in windows of kStructSize x kStructSize samples, each
+// frame without its local mean and contrast, averaged with the windows' differences |a - b| as the
+// weight: is the picture still the same where it changed? High for a flash that only changes the
+// light, low for a cut and also where an object jumps in front of an unchanged background. Windows
+// that are flat in both frames (deviation below kStructFlat) are left out.
+constexpr int kStructStep = 8;  // distance of the windows, network pixels
+constexpr int kStructSize = 13;
+constexpr float kStructFlat = 0.008f;
+// Both frames' lumas averaged to kAnchorWidth samples across, for the anchor (film_core.h).
+constexpr int kAnchorWidth = 80;
+constexpr int kAnchorRows = 80;
 constexpr int kHistBins = 32;
 constexpr int kMotionBins = 1024;
 constexpr float kMotionMax = 0.25f;
@@ -77,6 +91,12 @@ struct PairStatsRaw {
     unsigned int inner;  // pixels in the inner area
     unsigned int hist_a[kHistBins], hist_b[kHistBins];
     unsigned int motion[kMotionBins];
+    double struct_sum;       // structure: sum of window difference x window correlation
+    double diff_sum;         // sum of the window differences
+    unsigned int struct_n;   // windows with texture
+    unsigned int windows;    // all windows
+    float thumb[2][kAnchorRows * kAnchorWidth];  // first and second frame, 0..1
+    int thumb_rows;                              // rows in use
 };
 // Zeroes `out` (device memory) and accumulates the statistics of the pair into it.
 void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,

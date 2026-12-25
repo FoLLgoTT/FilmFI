@@ -16,6 +16,8 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | No artifacts in fast scenes | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | on by default; see "Decisions per pair" |
 | D3D11 native: input | `NativeInput` | `FILMFI_NATIVE_INPUT` (`0`/`1`) | on by default, read when the decoder is connected to the filter; see "Input as textures" |
 | D3D11 native: output | `NativeOutput` | `FILMFI_NATIVE_OUTPUT` (`0`/`1`) | on by default, read when the filter is connected to the renderer; see "Output as textures" |
+| Show the kind of every frame | `ShowFrameKind` | `FILMFI_SHOW_KIND` (`0`/`1`) | debugging, off by default: at the top right of the picture, see "Kinds of frames" |
+| Colour cuts red | `TintCuts` | `FILMFI_TINT_CUTS` (`0`/`1`) | debugging, off by default: at every detected cut the output frames from the last film frame of the shot to the cut are tinted red. Not where nothing is analysed: output at the film's own rate, or strength off at a whole ratio |
 | Log file | `Log`, `LogPairs` | `FILMFI_LOG` (path), `FILMFI_LOG_PAIRS` | `%LOCALAPPDATA%\FilmFI\filmfi.log`, restarted above 20 MB (the old one is kept as `.old`) |
 
 The registry values are in `HKCU\Software\FilmFI`. The page names any environment override that
@@ -25,6 +27,30 @@ within about half a second.
 
 Strength s places the intermediate frame at t · s instead of t (measured from the earlier source
 frame).
+
+### Kinds of frames
+
+With `ShowFrameKind` every output frame names what it shows. The second line is the film frame
+(counted since the start of the playback) and, for a new picture, how far it is on the way to the next one.
+"(repeated)" follows if the output frame before showed the same film frame.
+
+| Text | Picture |
+|---|---|
+| Original | film frame |
+| Original: first after cut | film frame that begins a shot |
+| Interpolated | intermediate frame |
+| Held before cut | last film frame of a shot, stands until the cut because the motion of the pair before is not known either |
+| Continued before cut | the same, moved on: the usual case at a cut |
+| Held: flash or jump | film frame before an abrupt change within a shot: lightning, a new pose in drawn animation |
+| Black, early at cut | the black picture after a cut, before its time |
+| Held: motion unclear | film frame, because the flow explains almost nothing (veto) |
+| Continued: flash or jump, Continued: motion unclear | the same two, moved on |
+| Original: fast scene, Blend: fast scene | even blend on very fast motion (`FastBlend`): film frame, or two of them blended |
+| Original: mode off, Blend: mode off | the same with the strength off |
+| Original: start, end of the film, format change | film frame without a neighbour |
+| Original: not interpolating | engines loading or building, or an error |
+| Original: not converted | the output rate is the film's own |
+| Original: rendering failed | film frame instead of an intermediate frame that failed |
 
 ## Output rate
 
@@ -249,14 +275,40 @@ size and bit depth.
 
 The core computes pair statistics on the GPU: mean difference of the two frames, difference after
 warping both to t = 0.5 (warp ratio: how much of the difference the flow fails to explain), luma
-histogram correlation, median and 95th percentile of the motion.
+histogram correlation, structure (is the picture still the same where it changed, whatever the
+brightness: correlation in small windows after warping, weighted by their difference), median and
+95th percentile of the motion.
 
 - **Cut** (`CutDetector`): warp ratio > 0.6 with a mean difference > 0.12; or histogram
   correlation < 0.6; or warp ratio > 0.6 with a mean difference > 0.04 that is more than 3× the
   median of the previous 6 pairs; or warp ratio > 0.6 with a warped difference > 0.03 that is
-  more than 5× its median of the previous 6 pairs. Cuts show source frames and are never blended.
+  more than 5× its median of the previous 6 pairs (both medians only within the shot); or, whatever the
+  difference, structure below 0.25 with a warp ratio > 0.75 and a median motion of at least 3 % of the
+  width (cuts between dark shots or out of a fast scene). The two frames of a cut are never blended.
+  A structure of at least 0.43 is never a cut: a flash, an explosion or muzzle fire changes the
+  brightness as much as a cut, but not the picture. In 17 excerpts (films, series, animation) real
+  cuts reached at most 0.30 and large jumps in drawn animation 0.40; most flashes are at 0.45-0.99.
+  Nor is it a cut if the structure is at least 0.25 (0.39 with a warp ratio above 0.9), the histogram correlation below 0.85 and the
+  median motion below 2.5 % of the width: a strong flash, or a flame towards the camera. Across a real
+  cut the flow finds motion everywhere or the structure is lower; jumps in drawn animation (structure up
+  to 0.41) keep the light, with a correlation of at least 0.92.
+  A pair that looks like a cut by these rules can still be a jump within the shot: lightning, for which the
+  network finds wrong motion, or a new pose in drawn animation. Therefore the two frames are also compared
+  without motion estimation (`Anchor`: 80 samples wide, without local mean and contrast, for every shift of
+  the whole picture up to 10 % of the width; the upper 60 % have to confirm the match, because subtitles in
+  the picture stay across a cut; not for pictures narrower than 50 samples). In one shot a single shift stands out, by 0.065 or
+  more, or by 0.04 or more if the structure is at least 0.3; of about 450 cuts in 24 excerpts none reached
+  0.056, and none with that much structure 0.02. Such a pair (reason "jump") does not begin a new shot. It is not
+  interpolated either, as the intermediate frame would be blotchy.
+  At a cut the last film frame of the shot moves on until the next one begins, with the motion of the
+  pair before and the same strength; at the picture edges and behind moving objects that has to invent
+  content. It stands still only if the pair before was not interpolated either. The same goes for every other
+  pair without usable motion (veto, jump). Before a black picture it is shown
+  only once and black starts early: that is not visible, the standing picture is.
 - **`ShotPolicy`** decides each pair on its own: cut → source frame; warp ratio > 0.9 with motion
-  of at least 0.5 % of the width (flashes, fire) → source frame; very fast
+  of at least 0.5 % of the width → source frame, unless most of the picture moves (median motion at least 1 %) and
+  the structure is at least 0.3 (water, smoke), or the structure is kept as above (explosions and
+  sparks, where single held frames between interpolated ones would stutter) or nearly all is flat; very fast
   motion → even blend (below); otherwise the mode's strength.
 - **Even blend on very fast motion** (`FastBlend`): on when the median motion reaches 3 % of the
   width in the first pair of a shot (or after a seek), or 5 % in two pairs in a row within a

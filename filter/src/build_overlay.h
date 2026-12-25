@@ -1,6 +1,7 @@
 // Message drawn into the output frames: a darkened panel near the bottom with one or more lines of
 // text and an optional progress bar. Shown while an engine is being built (the filter shows the
-// source frames meanwhile) and after an error that switches interpolation off.
+// source frames meanwhile) and after an error that switches interpolation off. In the corner variant the
+// panel is small and at the top right (kind of each frame, Settings::show_kind).
 // Draws into NV12, P010 and P016 frames; other formats are left unchanged.
 #pragma once
 
@@ -20,8 +21,9 @@ enum class Transfer { SDR, PQ, HLG };
 class BuildOverlay {
 public:
     // text: lines separated by \n; progress 0..1, below 0: no bar.
-    void Draw(BYTE* frame, const FrameFormat& f, int visible_height, Transfer transfer, const std::wstring& text,
-              double progress);
+    // Returns the panel's rectangle, empty if nothing was drawn. opaque: does not read the frame.
+    RECT Draw(BYTE* frame, const FrameFormat& f, int visible_height, Transfer transfer, const std::wstring& text,
+              double progress, bool corner = false, bool opaque = false);
 
 private:
     void RenderText(const std::wstring& text, int width, int height, int lines);

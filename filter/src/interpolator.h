@@ -123,12 +123,15 @@ public:
     void Finish();
     // Decision for a pair, once it is known.
     bool Decided(int64_t pair, Decision* d);
-    // Intermediate frame at time t (0 < t < 1) of a pair, same layout as Push.
+    // Intermediate frame at time t (0 < t < 1) of a pair, same layout as Push. t > 1: the pair is a
+    // cut; its earlier frame, moved on by t - 1 with the motion of the pair before (false if there is none).
     bool Render(int64_t pair, double t, const FrameTarget& dst);
     // The pair's two source frames blended without motion, w = share of the later one.
     bool RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst);
     // A pushed source frame from the GPU copy.
     bool RenderSource(uint64_t seq, const FrameTarget& dst);
+    // Debugging: the frames rendered from here on are tinted red.
+    void SetTint(bool on) { tint_ = on; }
     // The filter has output every frame of pairs <= pair.
     void Done(int64_t pair);
 
@@ -167,6 +170,7 @@ private:
     std::atomic<uint64_t> pair_count_{0}, fast_count_{0};
     bool log_pairs_ = false;          // FILMFI_LOG_PAIRS: statistics and decision of every pair
     bool camera_ = true;              // camera-motion fit per pair (Settings::camera)
+    bool tint_ = false;
     bool final_ = false;              // Finish() called
     mutable std::mutex err_mu_;
     std::string last_error_;
@@ -195,7 +199,8 @@ private:
         uint64_t a_seq = 0, b_seq = 0;
         int a = -1, b = -1, slot = -1;
         PairStats st;
-        bool cut = false;
+        bool cut = false, jump = false;
+        int prev_slot = -1;           // slot of the pair before, if that is in one shot and not yet reused
         int level = 0;                // network set (1: fast motion)
         bool logged = false;
     };
@@ -207,6 +212,7 @@ private:
     uint64_t last_seq_ = 0;
     int64_t next_pair_ = 0;           // index of the next pair (policy numbering)
     int next_pair_slot_ = 0;
+    int last_pair_slot_ = -1;         // slot of the last pushed pair (-1: none, or a cut)
 };
 
 }  // namespace filmfi

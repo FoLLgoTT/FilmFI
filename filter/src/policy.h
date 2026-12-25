@@ -6,7 +6,9 @@
 // residual judder is the same in every shot, so nothing switches visibly. Only two cases show the
 // source frame instead: a cut (CutDetector, from the GPU core's pair statistics) and a single pair
 // where the flow explains almost nothing (warp ratio > kVetoRatio with motion of at least
-// kMinMotion). With `fast` (setting "No artifacts in fast scenes") scenes where most of the picture
+// kMinMotion), unless enough of the picture's structure is kept (SamePicture; less is enough if the
+// whole picture moves, see kMovingStructure) or nearly all is flat.
+// With `fast` (setting "No artifacts in fast scenes") scenes where most of the picture
 // moves very fast (motion_p50 >= kFastOn) are not interpolated at all: from the first pair of a shot,
 // or within a shot the second pair in a row >= kFastMid, until kFastHold pairs in a row are below
 // kFastOff, or a cut. They show the film frames evenly (BlendWeight): every film frame stands equally
@@ -33,6 +35,26 @@ bool ParseMode(const std::wstring& s, Mode* m, bool* legacy_medium = nullptr);
 
 constexpr double kCustomMin = 0.05, kCustomMax = 1.0;
 constexpr double kVetoRatio = 0.9;   // single pair: flow explains almost nothing -> show the source frame
+constexpr double kSameStructure = 0.43; // the light changed, not the picture (flash, explosion, sparks, muzzle fire)
+// Strong flash, or a flame towards the camera: only part of the structure is left, but the light changes and the
+// flow finds a mostly still picture. Across a cut it finds motion everywhere; a jump in drawn animation keeps
+// the light. If the flow explains almost nothing (warp ratio > kVetoRatio), more has to be left: at 0.29 and
+// 0.38 the intermediate frames fell apart.
+constexpr double kFlashStructure = 0.25, kFlashStructureVeto = 0.39, kFlashHist = 0.85, kFlashMotion = 0.025;
+// Jump within a shot: lightning, or a new pose in drawn animation. The pair looks like a cut, but both frames match
+// clearly better at one shift of the whole picture than at others (Anchor()). It is not interpolated either: the
+// network finds wrong motion and the intermediate frame gets blotchy.
+// No cut in 24 excerpts reached 0.056, and none with a structure of at least 0.3 reached 0.02.
+constexpr double kJumpAnchor = 0.065, kJumpAnchorKept = 0.04, kJumpStructure = 0.3;
+// kSameStructure or the flash rule: the same picture in other light. Neither a cut nor held (veto).
+bool SamePicture(const PairStats& s);
+// Another shot whatever the difference: hardly any structure is left, and the flow finds motion everywhere but
+// explains little. Catches cuts between dark shots, or out of a fast scene, whose difference does not stand out.
+constexpr double kCutStructure = 0.25, kCutRatio = 0.75, kCutMotion = 0.03;
+// Not held (veto) from this structure on if most of the picture moves (water, smoke filling the picture): the
+// intermediate frames are usable. With a small motion (wiper in front of a face) they fall apart.
+constexpr double kMovingStructure = 0.3, kMovingMotion = 0.01;
+constexpr double kBlackShare = 0.995;     // share of darkest pixels in a black picture
 constexpr double kMinMotion = 0.005; // below 0.5 % of the width per frame the warp ratio is not meaningful
 // Fast: median motion as a fraction of the width per frame. Within a shot the threshold is higher: at
 // 0.03 well matched scenes changed to the blend and back within half a second.
@@ -77,10 +99,16 @@ double ModeStrength(Mode m, double custom);
 // the warped difference jumps: warp_err > 0.03 and more than 5 times the median warp_err of the
 // previous 6 pairs (at least 0.004). Within a shot the warped difference stays small even with fast
 // camera motion, so this catches cuts between shots of similar brightness that both move.
+// The medians only cover the current shot. Or hardly any structure is left in a picture that moves
+// everywhere (kCut...).
+// None of them counts if the local structure is kept (structure >= kSameStructure): a flash,
+// explosion or muzzle fire changes the brightness as much as a cut, but not the picture. Nor if part
+// of it is kept, the light changes and the picture hardly moves (kFlash...). A jump (kJumpAnchor) is no cut either.
 class CutDetector {
 public:
     bool Push(const PairStats& s);
-    void Reset() { prev_.clear(); prev_warp_.clear(); }
+    bool jump() const { return jump_; }  // the last pair would have been a cut, but is a jump within the shot
+    void Reset() { prev_.clear(); prev_warp_.clear(); jump_ = false; }
 
     double warp_ratio = 0.6;  // 0.8 until 19 Dec 2026; IFRNet explains cuts with 0.77-0.80
     double raw_err = 0.12;
@@ -94,6 +122,7 @@ public:
 private:
     std::deque<double> prev_;       // raw_err of the previous pairs
     std::deque<double> prev_warp_;  // warp_err of the previous pairs
+    bool jump_ = false;
 };
 
 // Motion-adaptive network resolution (identical to filmvfi.realtime.AdaptiveVFI): which network
@@ -136,7 +165,10 @@ private:
 struct Decision {
     double level = 0;     // 0 = show the source frame, 1 = interpolate (times strength)
     double strength = 0;  // effective factor applied to t
-    const char* reason = "";  // off, cut, veto, fast, on
+    const char* reason = "";  // off, cut, veto, jump, fast, on
+    bool cut = false;         // the frames belong to different shots
+    bool jump = false;        // abrupt change within a shot
+    bool black = false;       // cut to a black picture: the earlier frame once, then already the black one
     bool blend = false;       // fast, off: film frames by BlendWeight (else strength 0 shows the earlier one)
 };
 
@@ -146,8 +178,8 @@ public:
     void Reset();
 
     int lookahead() const { return lookahead_; }
-    // Statistics of the next pair (in order); `cut` from the cut rule.
-    void Push(const PairStats& st, bool cut);
+    // Statistics of the next pair (in order); `cut` and `jump` from the cut rule.
+    void Push(const PairStats& st, bool cut, bool jump = false);
     // Number of pairs that can be decided now (all of them at the end of the stream).
     // Decisions are numbered from the first pair after the last Reset.
     int64_t Ready(bool final = false);
@@ -158,7 +190,7 @@ public:
 private:
     struct Entry {
         PairStats st;
-        bool cut;
+        bool cut, jump;
     };
     Decision Decide(const Entry& e);
     bool FastState(const Entry& e);  // state of the fast rule after this pair

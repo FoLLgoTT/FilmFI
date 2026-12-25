@@ -510,6 +510,7 @@ void Interpolator::Reset() {
     for (bool& v : frame_valid_) v = false;
     pairs_.clear();
     last_frame_ = -1;
+    last_pair_slot_ = -1;
     last_seq_ = 0;
     next_pair_ = 0;
     final_ = false;
@@ -534,6 +535,8 @@ Interpolator::Uploaded Interpolator::UploadFrame(const FrameSource& frame) {
         ps = next_pair_slot_;
         for (const PairInfo& p : pairs_)
             if (p.slot == ps) throw LookaheadFull("look-ahead buffer full (pairs)");
+        for (PairInfo& p : pairs_)
+            if (p.prev_slot == ps) p.prev_slot = -1;
     }
     next_frame_ = (next_frame_ + 1) % kFrameSlots;
     frame_valid_[slot] = false;
@@ -576,7 +579,10 @@ int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, in
             p.slot = ps;
             p.st = core_->Stats(ps);
             p.cut = cuts_.Push(p.st);
-            if (core_->has_fast()) {
+            p.jump = cuts_.jump();
+            p.prev_slot = last_pair_slot_;
+            last_pair_slot_ = p.cut ? -1 : ps;
+            if (core_->has_fast() && !p.jump) {
                 // Very fast motion begins with this pair: analyse it again with the fast set. The cut
                 // decision stays (the cut rule sees every pair once).
                 if (switch_.Retry(p.st, p.cut)) {
@@ -588,8 +594,8 @@ int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, in
             p.level = core_->PairLevel(ps);
             ++pair_count_;
             if (p.level) ++fast_count_;
-            if (camera_ && !p.cut) core_->CameraFit(ps);
-            policy_.Push(p.st, p.cut);
+            if (camera_ && !p.cut && !p.jump) core_->CameraFit(ps);
+            policy_.Push(p.st, p.cut, p.jump);
             pairs_.push_back(p);
         }
         last_frame_ = slot;
@@ -627,11 +633,11 @@ bool Interpolator::Decided(int64_t pair, Decision* d) {
             Fail("render", e);
             return false;
         }
-        Log("pair %lld%s: raw %.4f warp %.4f ratio %.3f hist %.4f motion p50 %.5f p95 %.5f%s camera %.2f -> "
+        Log("pair %lld%s: raw %.4f warp %.4f ratio %.3f hist %.4f struct %.3f anchor %.3f motion p50 %.5f p95 %.5f%s camera %.2f -> "
             "strength %.3f %s%s",
-            static_cast<long long>(pair), p->level ? " (fast)" : "", p->st.raw_err, p->st.warp_err, p->st.warp_ratio, p->st.hist_corr,
-            p->st.motion_p50, p->st.motion_p95, p->cut ? " CUT" : "", cam.used, d->strength, d->reason,
-            camera_ && !p->cut && !cam.valid ? " (no camera fit)" : "");
+            static_cast<long long>(pair), p->level ? " (fast)" : "", p->st.raw_err, p->st.warp_err, p->st.warp_ratio, p->st.hist_corr, p->st.structure, p->st.anchor,
+            p->st.motion_p50, p->st.motion_p95, p->cut ? " CUT" : p->jump ? " JUMP" : "", cam.used, d->strength, d->reason,
+            camera_ && !p->cut && !p->jump && !cam.valid ? " (no camera fit)" : "");
     }
     return true;
 }
@@ -659,6 +665,10 @@ void Interpolator::Upload(int slot, const FrameSource& frame) {
 }
 
 void Interpolator::Output(int slot, const FrameTarget& dst) {
+    if (tint_) {
+        core_->Tint(slot);
+        slot = -1;
+    }
     if (dst.texture && dst.writer->Takes(fmt_.width, fmt_.height, fmt_.nv12)) {
         try {
             // Tests: FILMFI_TEST_FAIL_TEXTURE=n makes the n-th texture fail.
@@ -681,9 +691,9 @@ void Interpolator::Output(int slot, const FrameTarget& dst) {
 
 bool Interpolator::Render(int64_t pair, double t, const FrameTarget& dst) {
     const PairInfo* p = FindPair(pair);
-    if (!Ready() || !p) return false;
+    if (!Ready() || !p || (t > 1.0 && p->prev_slot < 0)) return false;
     try {
-        core_->Synthesize(p->slot, t);
+        core_->Synthesize(t > 1.0 ? p->prev_slot : p->slot, t);
         Output(-1, dst);
         return true;
     } catch (const std::exception& e) {

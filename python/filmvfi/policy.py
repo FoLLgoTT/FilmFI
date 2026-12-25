@@ -6,7 +6,9 @@ stays the same in every shot, so nothing switches visibly. Only two cases show t
 instead (strength 0):
   - a cut (CutDetector): the two frames belong to different shots and are never blended,
   - a single pair where the flow explains almost nothing (warp ratio > veto_ratio with motion of at
-    least min_motion; below that grain dominates the difference and the ratio means nothing).
+    least min_motion; below that grain dominates the difference and the ratio means nothing),
+    unless the local structure is kept (flashes, explosions, sparks) or nearly all is flat.
+A cut to a black picture shows the earlier frame once and then already the black one (Decision.black).
 With `fast` (setting "No artifacts in fast scenes", 22 Dec 2026) scenes where most of the picture
 moves very fast (motion_p50 >= FAST_ON) are not interpolated (reason "fast"). They show the film
 frames evenly (blend_weight): every film frame stands equally long and the output frame in which it
@@ -27,6 +29,19 @@ MODES: dict[str, float | None] = {"off": None, "1": 0.2, "2": 0.4, "3": 0.6, "4"
 CUSTOM_MIN, CUSTOM_MAX = 0.05, 1.0
 VETO_RATIO = 0.9    # single pair: flow explains almost nothing -> show the source frame
 MIN_MOTION = 0.005  # below 0.5 % of the width per frame the warp ratio is not meaningful
+SAME_STRUCTURE = 0.43  # the light changed, not the picture (flash, explosion, sparks, muzzle fire)
+# Strong flash: only part of the structure is left, but the light changes and the picture hardly moves.
+# More has to be left if the flow explains almost nothing (warp ratio > VETO_RATIO).
+FLASH_STRUCTURE, FLASH_STRUCTURE_VETO, FLASH_HIST, FLASH_MOTION = 0.25, 0.39, 0.85, 0.025
+# Jump within a shot (lightning, new pose in drawn animation): looks like a cut, but one shift of the whole picture
+# matches clearly better than others (realtime.anchor). Not interpolated either.
+# No cut in 24 excerpts reached 0.056, and none with a structure of at least 0.3 reached 0.02.
+JUMP_ANCHOR, JUMP_ANCHOR_KEPT, JUMP_STRUCTURE = 0.065, 0.04, 0.3
+# Another shot whatever the difference: hardly any structure left, motion everywhere, badly explained.
+CUT_STRUCTURE, CUT_RATIO, CUT_MOTION = 0.25, 0.75, 0.03
+# Not held (veto) from this structure on if most of the picture moves (water, smoke).
+MOVING_STRUCTURE, MOVING_MOTION = 0.3, 0.01
+BLACK = 0.995       # share of darkest pixels in a black picture
 FAST_ON = 0.03      # fast: median motion of at least 3 % of the width per frame in a shot's first pair,
 FAST_MID = 0.05     # or 5 % in two pairs in a row within a shot (no short switches in well matched scenes) ...
 FAST_OFF = 0.02     # ... until it stays below 2 % ...
@@ -54,7 +69,8 @@ def mode_strength(mode: str, custom: float = 0.6) -> float | None:
 class Decision:
     level: float     # 0 = show the source frame, 1 = interpolate (times strength)
     strength: float  # effective factor applied to t
-    reason: str      # cut, veto, off and fast (film frames, evenly blended), on
+    reason: str      # cut, veto, jump (abrupt change within a shot), off and fast (film frames, evenly blended), on
+    black: bool = False  # cut to a black picture
 
 
 class ShotPolicy:
@@ -82,6 +98,8 @@ class ShotPolicy:
         if st.cut:
             self._first, self._fast_on, self._high, self._calm = True, False, 0, 0
             return False
+        if st.jump:
+            return self._fast_on
         if self._fast_on:
             self._calm = self._calm + 1 if st.motion_p50 < FAST_OFF else 0
             if self._calm >= FAST_HOLD:
@@ -96,14 +114,26 @@ class ShotPolicy:
     def _decide(self, st) -> Decision:
         fast = self._fast(st)
         if st.cut:
-            return Decision(0.0, 0.0, "cut")
+            return Decision(0.0, 0.0, "cut", st.black_b >= BLACK)
         if self.strength is None:
             return Decision(0.0, 0.0, "off")
-        if st.warp_ratio > VETO_RATIO and st.motion_p95 >= MIN_MOTION:
+        if st.jump:
+            return Decision(0.0, 0.0, "jump")
+        moving = st.structure >= MOVING_STRUCTURE and st.motion_p50 >= MOVING_MOTION
+        if (st.warp_ratio > VETO_RATIO and st.motion_p95 >= MIN_MOTION and st.structure >= 0
+                and not same_picture(st) and not moving):
             return Decision(0.0, 0.0, "veto")
         if self.fast and fast:
             return Decision(0.0, 0.0, "fast")
         return Decision(1.0, self.strength, "on")
+
+
+def same_picture(st) -> bool:
+    """The same picture in other light: neither a cut nor held (veto)."""
+    if st.structure >= SAME_STRUCTURE:
+        return True
+    need = FLASH_STRUCTURE_VETO if st.warp_ratio > VETO_RATIO else FLASH_STRUCTURE
+    return st.hist_corr < FLASH_HIST and st.motion_p50 < FLASH_MOTION and st.structure >= need
 
 
 class CutDetector:
@@ -114,7 +144,11 @@ class CutDetector:
     for HDR material and shots that look alike, where the mean difference stays small - the flow
     explains it badly and its difference jumps: raw_err > 0.04 and more than 3 times the median of
     the previous 6 pairs (at least 0.004), or the warped difference jumps: warp_err > 0.03 and more
-    than 5 times the median warp_err of the previous 6 pairs (at least 0.004).
+    than 5 times the median warp_err of the previous 6 pairs (at least 0.004). The medians only
+    cover the current shot. Or hardly any structure is left in a picture that moves everywhere
+    (CUT_...). Never a cut: pairs
+    whose local structure is kept (structure >= SAME_STRUCTURE), as with a flash or an explosion,
+    or partly kept while the light changes and the picture hardly moves (FLASH_...).
     """
 
     def __init__(self, warp_ratio=0.6, raw_err=0.12, hist=0.6, jump_raw=0.04, jump_factor=3.0, history=6,
@@ -124,6 +158,7 @@ class CutDetector:
         self.jump_warp, self.warp_factor = jump_warp, warp_factor
         self.prev: list[float] = []
         self.prev_warp: list[float] = []
+        self.jump = False   # the last pair would have been a cut, but is a jump within the shot
 
     def reset(self):
         self.prev = []
@@ -141,6 +176,14 @@ class CutDetector:
             cut = st.raw_err > self.jump_factor * max(self._median(self.prev), 0.004)
         if not cut and st.warp_ratio > self.warp_ratio and st.warp_err > self.jump_warp and self.prev_warp:
             cut = st.warp_err > self.warp_factor * max(self._median(self.prev_warp), 0.004)
+        if 0 <= st.structure < CUT_STRUCTURE and st.warp_ratio > CUT_RATIO and st.motion_p50 >= CUT_MOTION:
+            cut = True
+        if same_picture(st):
+            cut = False
+        self.jump = cut and st.anchor >= (JUMP_ANCHOR_KEPT if st.structure >= JUMP_STRUCTURE else JUMP_ANCHOR)
+        if cut:  # the pairs before belong to another shot, or say nothing about the ones after the jump
+            self.prev, self.prev_warp = [], []
+            return not self.jump
         self.prev.append(st.raw_err)
         self.prev_warp.append(st.warp_err)
         if len(self.prev) > self.history:

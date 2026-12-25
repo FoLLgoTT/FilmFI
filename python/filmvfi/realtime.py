@@ -23,9 +23,13 @@ class PairStats:
     warp_err: float = 0.0     # mean |W0 - W1| after warping both to t = 0.5
     warp_ratio: float = 0.0   # warp_err / raw_err: how much of the difference the flow explains
     hist_corr: float = 1.0    # luma histogram correlation of the two frames
+    structure: float = 0.0    # local structure kept where the warped frames differ (1 = only the light changed), -1: nearly all flat
+    anchor: float = -1.0      # one shift of the whole picture stands out as the match (see anchor()), -1: not measured
+    black_b: float = 0.0      # share of the second frame in the darkest histogram bin (1 = black)
     motion_p50: float = 0.0   # median motion per source frame, fraction of the image width
     motion_p95: float = 0.0   # 95th percentile of the motion, fraction of the image width
     cut: bool = False
+    jump: bool = False        # abrupt change within a shot (CutDetector.jump)
 
     def as_dict(self):
         return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in self.__dict__.items()}
@@ -215,6 +219,76 @@ def _hist(y: torch.Tensor) -> torch.Tensor:
     return h / h.sum()
 
 
+STRUCT_STEP, STRUCT_SIZE, STRUCT_FLAT = 8, 13, 0.008   # as in filter/core/kernels.h
+
+
+def _shift_match(a, b, far: int = 4) -> float:
+    """As ShiftMatch() in filter/core/film_core.cpp."""
+    import numpy as np
+    on = np.maximum(a, b) > 20 / 255
+    r, c = np.where(on.sum(1) >= 2)[0], np.where(on.sum(0) >= 2)[0]
+    if not len(r) or not len(c) or r[-1] - r[0] - 1 < 12 or c[-1] - c[0] - 1 < 50:
+        return -1.0
+    a, b = (v[r[0] + 1:r[-1], c[0] + 1:c[-1]].astype(np.float64) for v in (a, b))
+    h, w = a.shape
+    g = np.exp(-0.5 * np.arange(-4, 5) ** 2)
+    g /= g.sum()
+
+    def blur(v):
+        v = np.pad(v, 4, mode="reflect")
+        v = sum(g[i] * v[:, i:i + w] for i in range(9))
+        return sum(g[i] * v[i:i + h] for i in range(9))
+
+    def detail(v):
+        m = blur(v)
+        return (v - m) / np.sqrt(np.maximum(blur(v * v) - m * m, 0) + (2 / 255) ** 2)
+
+    a, b = detail(a), detail(b)
+    rx = w // 10
+    ry = min(rx, h // 2)
+    score = np.zeros((2 * ry + 1, 2 * rx + 1))
+    for dy in range(-ry, ry + 1):
+        for dx in range(-rx, rx + 1):
+            u = a[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)]
+            v = b[max(0, -dy):h - max(0, dy), max(0, -dx):w - max(0, dx)]
+            score[dy + ry, dx + rx] = (u * v).sum() / np.sqrt(max((u * u).sum() * (v * v).sum(), 1e-12))
+    iy, ix = np.unravel_index(score.argmax(), score.shape)
+    yy, xx = np.mgrid[:score.shape[0], :score.shape[1]]
+    return float(score.max() - score[np.maximum(abs(yy - iy), abs(xx - ix)) >= far].max())
+
+
+def anchor(a, b) -> float:
+    """As Anchor() in filter/core/film_core.cpp: a, b = lumas (0..1, numpy) averaged to 80 samples across."""
+    import numpy as np
+    whole = _shift_match(a, b)
+    if whole <= 0:
+        return whole
+    # Subtitles in the picture stay across a cut and match alone: the upper part has to confirm it.
+    r = np.where((np.maximum(a, b) > 20 / 255).sum(1) >= 2)[0]
+    rows = slice(r[0], r[0] + (r[-1] - r[0] + 1) * 6 // 10 + 1)
+    upper = _shift_match(a[rows], b[rows])
+    return whole if upper < 0 else min(whole, 1.6 * upper)
+
+
+def structure(w0: torch.Tensor, w1: torch.Tensor) -> float:
+    """Correlation of the warped lumas in windows, without their local mean and contrast, weighted by
+    the windows' difference. A flash changes only the light and keeps it high; a cut does not."""
+    nh, nw = w0.shape[-2:]
+    sp = max(1, (nw + 160) // 320)
+    ya, yb = luma(w0).reshape(1, 1, nh, nw), luma(w1).reshape(1, 1, nh, nw)
+    k = torch.ones(1, 1, STRUCT_SIZE, STRUCT_SIZE, device=w0.device, dtype=w0.dtype) / STRUCT_SIZE ** 2
+    mean = lambda v: F.conv2d(v, k, stride=STRUCT_STEP, dilation=sp)
+    ma, mb = mean(ya), mean(yb)
+    va, vb = (mean(ya * ya) - ma * ma).clamp_min(0), (mean(yb * yb) - mb * mb).clamp_min(0)
+    flat = STRUCT_FLAT ** 2
+    corr = (mean(ya * yb) - ma * mb) / ((va + 0.25 * flat) * (vb + 0.25 * flat)).sqrt()
+    use = torch.maximum(va, vb) >= flat
+    if int(use.sum()) * 20 < use.numel() or not bool(use.any()):
+        return -1.0
+    d = mean((ya - yb).abs())[use]
+    return float((d * corr[use].clamp_min(0)).sum() / d.sum().clamp_min(1e-9))
+
+
 def pair_stats(x0: torch.Tensor, x1: torch.Tensor, fmc: torch.Tensor, hist_a: torch.Tensor, hist_b: torch.Tensor,
                sample: bool = True) -> PairStats:
     """Statistics of a pair from the network inputs (cropped to nw x nh) and the t = 0.5 flows + mask
@@ -230,6 +304,12 @@ def pair_stats(x0: torch.Tensor, x1: torch.Tensor, fmc: torch.Tensor, hist_a: to
     st.warp_ratio = st.warp_err / max(st.raw_err, 1e-4)
     ha, hb = hist_a - hist_a.mean(), hist_b - hist_b.mean()
     st.hist_corr = float((ha * hb).sum() / (ha.norm() * hb.norm()).clamp_min(1e-12))
+    st.structure = structure(w0, w1)
+    if (st.raw_err > 0.03 or st.hist_corr < 0.6) and st.structure < 0.43:   # kAnchorRaw, kAnchorHist, kAnchorStructure
+        rows = min(80, max(1, (nh * 80 + nw // 2) // nw))
+        thumb = lambda x: F.adaptive_avg_pool2d(luma(x).reshape(1, 1, nh, nw), (rows, 80))[0, 0].cpu().numpy()
+        st.anchor = anchor(thumb(x0), thumb(x1))
+    st.black_b = float(hist_b[0])
     mag = (fmc[:, 2:4] - fmc[:, 0:2]).norm(dim=1)[0][inner[2:]].flatten() / nw
     if sample and mag.numel() > 200_000:
         mag = mag[torch.randperm(mag.numel(), device=mag.device)[:200_000]]
@@ -285,12 +365,13 @@ class RealtimeVFI:
         fmc = fm[:, :, : self.nh, : self.nw]
         st = pair_stats(x0, x1, fmc, a[3], b[3])
         st.cut = self.cuts.push(st) if cut is None else cut
+        st.jump = cut is None and self.cuts.jump
         if st.cut:
             self.tstate["v"] = None
         elif self.temporal and self.tstate["v"] is not None:
             fm, info = temporal_check(fm, x0, x1, self.tstate["v"], self.nw, self.nh)
             self.tstate["log"].append(info)
-        if self.camera and not st.cut:
+        if self.camera and not st.cut and not st.jump:
             fm, self.camera_info = camera_fit(fm, x0, x1, self.nw, self.nh)
             self.camera_info.pop("vg", None)
             self.camera_log.append(self.camera_info)
@@ -364,16 +445,18 @@ class AdaptiveVFI:
         fast = self.use_fast
         rt = self.fast if fast else self.base
         p = rt.analyze(a[1 if fast else 0], b[1 if fast else 0])
-        if self.instant and not fast and not p.stats.cut and p.stats.motion_p95 > self.up \
+        if self.instant and not fast and not p.stats.cut and not p.stats.jump and p.stats.motion_p95 > self.up \
                 and p.stats.motion_p50 >= self.share * p.stats.motion_p95:
             fast, rt = True, self.fast
             p = rt.analyze(a[1], b[1], cut=False)
             self.use_fast, self.calm = True, 0
             self.instant_count += 1
         p.rt = rt
+        self.log.append(fast)
+        if p.stats.jump:                         # its motion means nothing
+            return p
         if fast and self.fuse and not p.stats.cut:
             p = self._fused(a[0], b[0], p)
-        self.log.append(fast)
         m = p.stats.motion_p95
         if p.stats.motion_p50 < self.share * m:
             m = 0.0                              # mostly still picture: not "very fast"

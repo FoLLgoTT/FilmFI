@@ -56,9 +56,9 @@ void BuildOverlay::RenderText(const std::wstring& text, int width, int height, i
     DeleteDC(dc);
 }
 
-void BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, Transfer transfer,
-                        const std::wstring& text, double progress) {
-    if (!frame || !f.valid || f.planar_420_vu || f.width < 320 || visible_height < 240) return;
+RECT BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, Transfer transfer,
+                        const std::wstring& text, double progress, bool corner, bool opaque) {
+    if (!frame || !f.valid || f.planar_420_vu || f.width < 320 || visible_height < 240) return {};
     const bool wide = f.bytes_per_px == 2;  // P010/P016: 16-bit samples, 10-bit values in the top bits
     // Levels as 10-bit limited-range codes: black 64, text and bar white, panel darkening.
     double white = 0;
@@ -67,20 +67,21 @@ void BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, T
         case Transfer::HLG: white = 64 + 0.60 * 876; break;  // below reference white
         default: white = 64 + 0.80 * 876; break;
     }
-    const double kBlack = 64, kNeutral = 512, kDim = 0.3;
+    const double kBlack = 64, kNeutral = 512, kDim = opaque ? 0.0 : 0.3;
 
     const int W = f.width, H = visible_height;
     const bool bar = progress >= 0;
     const int lines = 1 + static_cast<int>(std::count(text.begin(), text.end(), L'\n'));
-    const int text_h = ((std::max)(20, W / 60) & ~1) * lines;
+    const int text_h = ((std::max)(20, W / (corner ? 80 : 60)) & ~1) * lines;
     const int bar_h = bar ? (std::max)(6, W / 240) & ~1 : 0;
     const int pad = text_h / lines / 3 & ~1;
     // 60 % of the width; more in small videos, where the text has a minimum size.
-    const int panel_w = (std::min)(W * 95 / 100, (std::max)(W * 6 / 10, text_h / lines * 36)) & ~1;
+    const int panel_w = (corner ? (std::min)(W * 95 / 100, text_h / lines * 15)
+                                : (std::min)(W * 95 / 100, (std::max)(W * 6 / 10, text_h / lines * 36))) & ~1;
     const int panel_h = (text_h + bar_h + (bar ? 3 : 2) * pad) & ~1;
-    const int x0 = ((W - panel_w) / 2) & ~1;
-    const int y0 = (H - H / 12 - panel_h) & ~1;
-    if (y0 < 0) return;
+    const int x0 = (corner ? W - panel_w - W / 60 : (W - panel_w) / 2) & ~1;
+    const int y0 = (corner ? W / 60 : H - H / 12 - panel_h) & ~1;
+    if (x0 < 0 || y0 < 0 || y0 + panel_h > H) return {};
 
     RenderText(text, panel_w - 2 * pad, text_h, lines);
 
@@ -104,6 +105,27 @@ void BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, T
         }
         return out;
     };
+
+    if (opaque && !bar) {
+        // Quick version for a text that changes with every frame.
+        uint16_t level[256];
+        for (int a = 0; a < 256; ++a) level[a] = static_cast<uint16_t>(std::lround(kBlack + (white - kBlack) * a / 255.0));
+        for (int y = 0; y < panel_h; ++y) {
+            BYTE* row = frame + static_cast<size_t>(y0 + y) * f.stride;
+            const uint8_t* m = y >= pad && y - pad < mask_h_ ? &mask_[static_cast<size_t>(y - pad) * mask_w_] : nullptr;
+            for (int x = 0; x < panel_w; ++x) {
+                const uint16_t v = level[m && x >= pad && x - pad < mask_w_ ? m[x - pad] : 0];
+                if (wide) reinterpret_cast<uint16_t*>(row)[x0 + x] = static_cast<uint16_t>(v << 6);
+                else row[x0 + x] = static_cast<BYTE>(v >> 2);
+            }
+        }
+        for (int y = 0; y < panel_h / 2; ++y) {
+            BYTE* row = frame + static_cast<size_t>(f.stride) * (f.height + y0 / 2 + y);
+            if (wide) std::fill_n(reinterpret_cast<uint16_t*>(row) + x0, panel_w, static_cast<uint16_t>(512 << 6));
+            else std::fill_n(row + x0, panel_w, static_cast<BYTE>(128));
+        }
+        return {x0, y0, x0 + panel_w, y0 + panel_h};
+    }
 
     BYTE* luma = frame;
     for (int y = y0; y < y0 + panel_h; ++y) {
@@ -134,6 +156,7 @@ void BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, T
             }
         }
     }
+    return {x0, y0, x0 + panel_w, y0 + panel_h};
 }
 
 }  // namespace filmfi

@@ -92,7 +92,7 @@ void ShotPolicy::Reset() {
     high_ = calm_ = 0;
 }
 
-void ShotPolicy::Push(const PairStats& st, bool cut) { pending_.push_back({st, cut}); }
+void ShotPolicy::Push(const PairStats& st, bool cut, bool jump) { pending_.push_back({st, cut, jump}); }
 
 int64_t ShotPolicy::Ready(bool final) {
     const size_t keep = final ? 0 : static_cast<size_t>(std::max(0, lookahead_));
@@ -118,6 +118,7 @@ bool ShotPolicy::FastState(const Entry& e) {
         high_ = calm_ = 0;
         return false;
     }
+    if (e.jump) return fast_on_;  // its motion means nothing
     if (fast_on_) {
         calm_ = e.st.motion_p50 < kFastOff ? calm_ + 1 : 0;
         if (calm_ >= kFastHold) {
@@ -140,10 +141,16 @@ Decision ShotPolicy::Decide(const Entry& e) {
     Decision d;
     if (e.cut) {
         d.reason = "cut";
+        d.cut = true;
+        d.black = e.st.black_b >= kBlackShare;
     } else if (!active_) {
         d.reason = "off";
         d.blend = true;
-    } else if (e.st.warp_ratio > kVetoRatio && e.st.motion_p95 >= kMinMotion) {
+    } else if (e.jump) {
+        d.reason = "jump";
+        d.jump = true;
+    } else if (e.st.warp_ratio > kVetoRatio && e.st.motion_p95 >= kMinMotion && e.st.structure >= 0 && !SamePicture(e.st) &&
+               !(e.st.structure >= kMovingStructure && e.st.motion_p50 >= kMovingMotion)) {
         d.reason = "veto";
     } else if (fast_ && fast) {
         d.reason = "fast";
@@ -190,17 +197,31 @@ bool ResolutionSwitch::Push(const PairStats& st, bool cut) {
     return fast_;
 }
 
+bool SamePicture(const PairStats& s) {
+    if (s.structure >= kSameStructure) return true;
+    return s.hist_corr < kFlashHist && s.motion_p50 < kFlashMotion &&
+           s.structure >= (s.warp_ratio > kVetoRatio ? kFlashStructureVeto : kFlashStructure);
+}
+
 bool CutDetector::Push(const PairStats& s) {
     bool cut = (s.warp_ratio > warp_ratio && s.raw_err > raw_err) || s.hist_corr < hist;
     if (!cut && s.warp_ratio > warp_ratio && s.raw_err > jump_raw && !prev_.empty())
         cut = s.raw_err > jump_factor * std::max(Median(prev_), 0.004);
     if (!cut && s.warp_ratio > warp_ratio && s.warp_err > jump_warp && !prev_warp_.empty())
         cut = s.warp_err > warp_factor * std::max(Median(prev_warp_), 0.004);
+    if (s.structure >= 0 && s.structure < kCutStructure && s.warp_ratio > kCutRatio && s.motion_p50 >= kCutMotion) cut = true;
+    if (SamePicture(s)) cut = false;
+    jump_ = cut && s.anchor >= (s.structure >= kJumpStructure ? kJumpAnchorKept : kJumpAnchor);
+    if (cut) {  // the pairs before belong to another shot, or say nothing about the ones after the jump
+        prev_.clear();
+        prev_warp_.clear();
+        return !jump_;
+    }
     prev_.push_back(s.raw_err);
     prev_warp_.push_back(s.warp_err);
     if (prev_.size() > history) prev_.pop_front();
     if (prev_warp_.size() > history) prev_warp_.pop_front();
-    return cut;
+    return false;
 }
 
 }  // namespace filmfi
