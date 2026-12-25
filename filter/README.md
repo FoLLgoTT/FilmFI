@@ -39,7 +39,7 @@ With `ShowFrameKind` every output frame names what it shows. The second line is 
 | Original | film frame |
 | Original: first after cut | film frame that begins a shot |
 | Interpolated | intermediate frame |
-| Held before cut | last film frame of a shot, stands until the cut because the motion of the pair before is not known either |
+| Held before cut | last film frame of a shot, stands until the cut because no motion of the shot is known |
 | Continued before cut | the same, moved on: the usual case at a cut |
 | Held: flash or jump | film frame before an abrupt change within a shot: lightning, a new pose in drawn animation |
 | Black, early at cut | the black picture after a cut, before its time |
@@ -302,8 +302,14 @@ brightness: correlation in small windows after warping, weighted by their differ
   interpolated either, as the intermediate frame would be blotchy.
   At a cut the last film frame of the shot moves on until the next one begins, with the motion of the
   pair before and the same strength; at the picture edges and behind moving objects that has to invent
-  content. It stands still only if the pair before was not interpolated either. The same goes for every other
-  pair without usable motion (veto, jump). Before a black picture it is shown
+  content. The same goes for every other pair without usable motion (veto, jump), also for up to three in a
+  row (`Interpolator::kMaxCarry`): each film frame moves on with the motion of the last interpolated pair. It
+  stands still only if there is none in the shot.
+  A flash can pass for a cut into the flash and be followed by another pair without usable motion. Then the
+  frame before the flash is compared with the one after it (`AnchorAcross`, by 0.065 as above; 368 detected cuts
+  in 29 excerpts: of the six followed by such a pair two reached it, a flash and smoke within one shot; the
+  other four stayed below 0.01). If they match, it was no cut: the second pair counts as a jump if it looked like a cut, and the motion
+  from before the flash goes on. Before a black picture it is shown
   only once and black starts early: that is not visible, the standing picture is.
 - **`ShotPolicy`** decides each pair on its own: cut → source frame; warp ratio > 0.9 with motion
   of at least 0.5 % of the width → source frame, unless most of the picture moves (median motion at least 1 %) and

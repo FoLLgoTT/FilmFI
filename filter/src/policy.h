@@ -169,6 +169,7 @@ struct Decision {
     bool cut = false;         // the frames belong to different shots
     bool jump = false;        // abrupt change within a shot
     bool black = false;       // cut to a black picture: the earlier frame once, then already the black one
+    bool back = false;        // the cut one pair before was a flash: the picture from before it is back (Interpolator)
     bool blend = false;       // fast, off: film frames by BlendWeight (else strength 0 shows the earlier one)
 };
 

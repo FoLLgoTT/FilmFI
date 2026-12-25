@@ -211,6 +211,7 @@ struct DeriveParams {
     float nt;   // -t
     float omt;  // 1 - t
     float t;
+    float f1;   // factor of the second frame's flow, 2 * (1 - t) unless t is past another frame
     int iters;
 };
 
@@ -238,8 +239,8 @@ __global__ void DeriveKernel(const float* fm, const float* v, int pw, int ph, Sa
     m = p.t > 1.0f ? 0.0f : w0 / fmaxf(w0 + w1, 1e-6f);
     out[i] = 2.0f * p.t * Bilinear(fm, pw, tp);
     out[i + plane] = 2.0f * p.t * Bilinear(fm + plane, pw, tp);
-    out[i + 2 * plane] = 2.0f * p.omt * Bilinear(fm + 2 * plane, pw, tp);
-    out[i + 3 * plane] = 2.0f * p.omt * Bilinear(fm + 3 * plane, pw, tp);
+    out[i + 2 * plane] = p.f1 * Bilinear(fm + 2 * plane, pw, tp);
+    out[i + 3 * plane] = p.f1 * Bilinear(fm + 3 * plane, pw, tp);
     out[i + 4 * plane] = m;
 }
 
@@ -474,12 +475,13 @@ void LaunchMotion(const float* fm05, const NetGeometry& g, float* v, cudaStream_
 }
 
 void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& g, double t, int iters,
-                          float* out, cudaStream_t s) {
+                          float* out, cudaStream_t s, double from) {
     DeriveParams p;
     p.nd = static_cast<float>(-(t - 0.5));
     p.nt = static_cast<float>(-t);
     p.omt = static_cast<float>(1.0 - t);
     p.t = static_cast<float>(t);
+    p.f1 = static_cast<float>(2.0 * (from - t));
     p.iters = iters;
     DeriveKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(fm05, v, g.pw, g.ph, MakeSampler(g.pw),
                                                                     MakeSampler(g.ph), p, out);

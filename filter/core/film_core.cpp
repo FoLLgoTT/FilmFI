@@ -348,6 +348,13 @@ PairStats FilmCore::Stats(int pair) {
     return FinishPairStats(static_cast<const PairStatsRaw*>(stats_host_.get())[pair]);
 }
 
+double FilmCore::AnchorAcross(int first, int second) {
+    for (int p : {first, second}) FILMFI_CUDA(cudaEventSynchronize(stats_ready_.at(p)));
+    const PairStatsRaw* const raw = static_cast<const PairStatsRaw*>(stats_host_.get());
+    if (raw[first].thumb_rows != raw[second].thumb_rows) return -1.0;
+    return Anchor(raw[first].thumb[0], raw[second].thumb[1], kAnchorWidth, raw[second].thumb_rows);
+}
+
 void FilmCore::CameraFit(int pair, bool apply) {
     Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: CameraFit without Analyze");
@@ -373,7 +380,7 @@ CameraInfo FilmCore::Camera(int pair) {
     return info;
 }
 
-void FilmCore::Synthesize(int pair, double t) {
+void FilmCore::Synthesize(int pair, double t, int frame, int later) {
     const Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: Synthesize without Analyze");
     FILMFI_CUDA(cudaStreamWaitEvent(render_, pair_ready_[pair], 0));
@@ -384,7 +391,7 @@ void FilmCore::Synthesize(int pair, double t) {
     }
     const float* fm = p.fm05.get();
     if (t < 0.5 - 1e-6 || t > 0.5 + 1e-6) {
-        LaunchDeriveFlowMask(p.fm05.get(), motion_.get(), geo, t, cfg_.derive_iters, fm_t_.get(), render_);
+        LaunchDeriveFlowMask(p.fm05.get(), motion_.get(), geo, t, cfg_.derive_iters, fm_t_.get(), render_, 1.0 + later);
         fm = fm_t_.get();
     }
     YuvFrame out;
@@ -392,6 +399,11 @@ void FilmCore::Synthesize(int pair, double t) {
     out.y_pitch = out_y_.pitch();
     out.uv = out_uv_.get();
     out.uv_pitch = out_uv_.pitch();
+    if (later > 0) {  // only the second frame counts past the pair (mask 0), and that is this one
+        FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(frame), 0));
+        LaunchWarpYuv(slots_.at(frame).frame(), slots_.at(frame).frame(), fm, geo, out, render_);
+        return;
+    }
     LaunchWarpYuv(slots_.at(p.a).frame(), slots_.at(p.b).frame(), fm, geo, out, render_);
 }
 

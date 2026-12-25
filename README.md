@@ -73,8 +73,8 @@ Repeating the last source frame of a shot makes every movement stop for a moment
 that frame on instead, with the motion between the two source frames before it and at the set strength. The new
 shot begins exactly on time with its first source frame.
 
-- If the motion before the cut is not known either, for example right after another cut, the last source frame is
-  repeated.
+- The same goes for flashes: over up to three source frames in a row, each one moves on with the last known motion.
+- If no motion of the shot is known yet, for example right after another cut, the last source frame is repeated.
 - Before a cut to black, the black picture begins up to one source frame early. That is not visible; a
   picture standing still is.
 
