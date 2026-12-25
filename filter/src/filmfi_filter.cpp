@@ -1008,6 +1008,8 @@ void FilmFIFilter::ResetStream() {
     prev_.reset();
     sched_.Reset();
     interp_.Reset();
+    after_cut_ = false;
+    shown_seq_ = UINT64_MAX;
 }
 
 void FilmFIFilter::ConfigureInterpolator(const CMediaType& mt, const FrameFormat& f) {
@@ -1055,7 +1057,7 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
                 pushed = true;
                 for (const OutputSlot& slot : slots_) {
                     if (Aborted()) break;
-                    DeliverHeld(slot, *last_held_);
+                    DeliverHeld(slot, *last_held_, L"Original: format change");
                 }
                 slots_.clear();
             }
@@ -1125,7 +1127,7 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
             Deliver(slot, frame);
         } else if (prev_) {
             Deliver(slot, *prev_);
-        } else if (!(last_held_ && DeliverHeld(slot, *last_held_)) && !pass) {
+        } else if (!(last_held_ && DeliverHeld(slot, *last_held_, L"Original: not interpolating")) && !pass) {
             Deliver(slot, frame);  // in pass-through it would come twice: it has its own slot
         }
     }
@@ -1276,12 +1278,18 @@ void FilmFIFilter::EmitPending(bool final) {
         Decision d;
         const bool decided = e.pair >= 0 && interp_.Decided(e.pair, &d);
         if (e.pair >= 0 && !decided && !final && interp_.Ready()) break;  // waits for the look-ahead
+        // Debugging: the last film frame of a shot is red as long as it stands.
+        interp_.SetTint(settings_.tint_cuts && decided && d.cut);
+        bool first = true;  // first output frame of the pair
         for (const OutputSlot& slot : e.slots) {
             if (Aborted()) break;
+            const bool repeat = !first;
+            first = false;
+            const wchar_t* const original = after_cut_ ? L"Original: first after cut" : L"Original";
             if (!e.a) {
-                DeliverHeld(slot, *e.b);
+                DeliverHeld(slot, *e.b, L"Original: start");
             } else if (!decided) {
-                DeliverHeld(slot, slot.phase < 0.5 ? *e.a : *e.b);
+                DeliverHeld(slot, slot.phase < 0.5 ? *e.a : *e.b, L"Original: not interpolating");
             } else {
                 // The intermediate frame moves by t * strength from the earlier frame (Medium:
                 // residual judder); strength 0 (cut, veto) shows the earlier frame.
@@ -1289,24 +1297,39 @@ void FilmFIFilter::EmitPending(bool final) {
                 // they change blended (BlendWeight; no blend at whole ratios such as 24 -> 120).
                 const double t = slot.phase * d.strength;
                 if (slot.phase <= kExact) {
-                    DeliverHeld(slot, *e.a);
+                    DeliverHeld(slot, *e.a, original);
+                } else if (d.black && repeat) {
+                    // Cut to black: nobody sees black start a few milliseconds early, but the picture
+                    // standing still before it.
+                    DeliverHeld(slot, *e.b, L"Black, early at cut");
+                } else if (d.strength < 1e-9 && !d.blend && slot.phase * last_strength_ >= kNear) {
+                    // No usable motion to the next film frame (cut, flash or jump, veto): the last one goes on until then.
+                    DeliverHeld(slot, *e.a, d.cut ? L"Continued before cut" : d.jump ? L"Continued: flash or jump" : L"Continued: motion unclear",
+                                e.pair, 1.0 + slot.phase * last_strength_);
                 } else if (d.blend) {
                     const double w = BlendWeight(slot.phase, static_cast<double>(slot.stop - slot.start) /
                                                                  static_cast<double>(e.b->start - e.a->start), whole);
-                    if (w < kNearBlend) DeliverHeld(slot, *e.a);
-                    else if (w > 1.0 - kNearBlend) DeliverHeld(slot, *e.b);
-                    else DeliverHeld(slot, w < 0.5 ? *e.a : *e.b, e.pair, w, true);
+                    const bool off = settings_.mode == Mode::Off;
+                    const wchar_t* const film = off ? L"Original: mode off" : L"Original: fast scene";
+                    if (w < kNearBlend) DeliverHeld(slot, *e.a, film);
+                    else if (w > 1.0 - kNearBlend) DeliverHeld(slot, *e.b, film);
+                    else DeliverHeld(slot, w < 0.5 ? *e.a : *e.b, off ? L"Blend: mode off" : L"Blend: fast scene", e.pair, w, true);
                 } else if (t < kNear) {
                     if (d.strength < 1e-9) ++held_back_;
-                    DeliverHeld(slot, *e.a);
+                    DeliverHeld(slot, *e.a, d.cut ? L"Held before cut" : d.jump ? L"Held: flash or jump" : d.strength < 1e-9 ? L"Held: motion unclear" : original);
                 } else if (t > 1.0 - kNear) {
-                    DeliverHeld(slot, *e.b);
+                    DeliverHeld(slot, *e.b, L"Original");
                 } else {
-                    DeliverHeld(slot, t < 0.5 ? *e.a : *e.b, e.pair, t);
+                    DeliverHeld(slot, t < 0.5 ? *e.a : *e.b, L"Interpolated", e.pair, t);
                 }
             }
         }
-        if (e.pair >= 0) interp_.Done(e.pair);
+        interp_.SetTint(false);
+        if (e.pair >= 0) {
+            last_strength_ = decided && !d.blend ? d.strength : 0.0;
+            after_cut_ = decided && d.cut;
+            interp_.Done(e.pair);
+        }
         pending_.pop_front();
     }
 }
@@ -1319,7 +1342,7 @@ void FilmFIFilter::ProcessEndOfStream() {
             sched_.Finish(last_held_->stop, slots_);
             for (const OutputSlot& slot : slots_) {
                 if (Aborted()) break;
-                DeliverHeld(slot, *last_held_);
+                DeliverHeld(slot, *last_held_, L"Original: end of the film");
             }
         }
     } else if (prev_) {
@@ -1554,6 +1577,26 @@ void FilmFIFilter::DrawOverlay(BYTE* frame) {
     }
 }
 
+void FilmFIFilter::DrawKind(const FrameTarget& dst, const wchar_t* kind, uint64_t seq, double offset, bool with_next) {
+    const bool source = offset < 0;
+    wchar_t buf[128];
+    if (source) swprintf_s(buf, L"%s%s\nfilm frame %llu", kind, seq == shown_seq_ ? L" (repeated)" : L"", static_cast<unsigned long long>(seq));
+    else swprintf_s(buf, L"%s\nfilm frame %llu + %.2f", kind, static_cast<unsigned long long>(seq), offset);
+    shown_seq_ = source ? seq : UINT64_MAX;
+    const RECT r = kind_overlay_.Draw(dst.data, out_fmt_, out_fmt_.height, transfer_, buf, -1.0, true, true);
+    if (!dst.texture || r.right <= r.left) return;
+    // Only the panel goes to the texture: whole frames through memory take too long in UHD.
+    const size_t bpp = out_fmt_.bytes_per_px, pitch = (r.right - r.left) * bpp;
+    const int rows = r.bottom - r.top;
+    kind_part_.resize(pitch * rows * 3 / 2);
+    for (int y = 0; y < rows * 3 / 2; ++y) {
+        const size_t line = y < rows ? r.top + y : static_cast<size_t>(out_fmt_.height) + r.top / 2 + (y - rows);
+        memcpy(&kind_part_[y * pitch], dst.data + line * dst.stride + r.left * bpp, pitch);
+    }
+    if (with_next) dst.writer->SetPart(kind_part_.data(), pitch, r);
+    else dst.writer->UploadPart(kind_part_.data(), pitch, r, dst.texture);
+}
+
 void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     const bool pass = sched_.pass_through();
     // Pass-through keeps the source frame's own times and flags unchanged.
@@ -1568,6 +1611,7 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     const double t0 = NowMs();
     // Nothing to draw into the picture: straight from the decoder's buffer or texture to the texture.
     const bool overlay = !pass && OverlayDue();
+    const bool show_kind = settings_.show_kind;
     const bool direct = dst.texture && !overlay && src.fmt.subtype == out_fmt_.subtype && src.fmt.width == out_fmt_.width &&
                         src.fmt.height == out_fmt_.height;
     try {
@@ -1592,6 +1636,7 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
             if (overlay) DrawOverlay(dst.data);
             if (dst.texture) dst.writer->Upload(direct ? data : dst.data, direct ? src.fmt.stride : dst.stride, dst.texture);
         }
+        if (show_kind) DrawKind(dst, pass ? L"Original: not converted" : L"Original: not interpolating", src.seq, -1.0);
     } catch (const TextureError& e) {
         Log("%s", e.what());
         out->Release();
@@ -1612,13 +1657,21 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     SendOutput(out);
 }
 
-bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair, double interp_t,
+bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, const wchar_t* kind, int64_t pair, double interp_t,
                                bool blend) {
     FrameTarget dst;
     IMediaSample* out = NewOutput(slot, src.seq, slot.start, slot.stop, &dst);
     if (!out) return false;
     const double t0 = NowMs();
     bool ok = false;
+    // A new picture is named by the pair's earlier frame; src is the nearer one.
+    const auto name = [&](bool source, bool before) {
+        if (!settings_.show_kind || before != (dst.texture != nullptr)) return;
+        const bool later = !source && interp_t >= 0.5 && interp_t <= 1.0;
+        DrawKind(dst, source && interp_t >= 0 ? L"Original: rendering failed" : kind, later ? src.seq - 1 : src.seq,
+                 source ? -1.0 : interp_t > 1.0 ? interp_t - 1.0 : interp_t, before);
+    };
+    if (interp_t >= 0) name(false, true);
     // The output buffer must hold the core's frame: same height, rows at least as long, same bit
     // depth. Before, only the height was compared; after a format change the renderer refused
     // (other width or NV12 <-> P010 at the same height) the core wrote past the buffer's rows
@@ -1632,6 +1685,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int
         if (ok) {
             ++blended_;
             t_render_.Add(NowMs() - t0);
+            name(false, false);
         }
     }
     if (ok) {
@@ -1639,12 +1693,18 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int
         ++interpolated_;
         t_render_.Add(NowMs() - t0);
         ok = true;
-    } else if (fits && interp_.RenderSource(src.seq, dst)) {
-        t_source_.Add(NowMs() - t0);
-        ok = true;
+        name(false, false);
+    } else if (fits) {
+        name(true, true);
+        if (interp_.RenderSource(src.seq, dst)) {
+            t_source_.Add(NowMs() - t0);
+            ok = true;
+            name(true, false);
+        }
     }
     if (!ok) {
         // The picture is gone (core failed): no output frame, the renderer keeps the last one.
+        if (dst.texture) dst.writer->SetPart(nullptr, 0, {});
         out->Release();
         return false;
     }

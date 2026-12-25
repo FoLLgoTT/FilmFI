@@ -12,7 +12,8 @@
 //       off). Mode off: at most one new picture per source frame (the even blend), none if the output
 //       rate is a multiple of the source rate.
 //
-// --mode sets FILMFI_MODE (off, 1-5, custom) for every command; rate defaults to 5.
+// --mode sets FILMFI_MODE (off, 1-5, custom) for every command; rate defaults to 5. The debugging switches
+// (FILMFI_SHOW_KIND, FILMFI_TINT_CUTS) are off unless their variables are set; madvr uses the stored ones.
 //   filmfi_graphtest seek <file> [--start s] [--fps r]
 //       Seeks while running and cycles stop/run; checks that nothing hangs and the output
 //       restarts at the new position.
@@ -1531,6 +1532,10 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (o.filmfi_mode.empty() && o.mode == L"rate") o.filmfi_mode = L"high";
     if (!o.filmfi_mode.empty()) SetEnvironmentVariableW(L"FILMFI_MODE", o.filmfi_mode.c_str());
+    // The debugging switches change the picture: off for the checks, whatever the property page has stored.
+    if (o.mode != L"madvr")
+        for (const wchar_t* name : {L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS"})
+            if (GetEnvironmentVariableW(name, nullptr, 0) == 0) SetEnvironmentVariableW(name, L"0");
     if (o.mode == L"madvr" && !fps_given) o.fps = L"display";  // follow the display by default
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);

@@ -88,6 +88,8 @@ Settings Settings::LoadStored() {
     if (ReadDword(key, L"DoubleFhdNetwork", &d)) s.double_fhd = d != 0;
     if (ReadDword(key, L"CameraFit", &d)) s.camera = d != 0;
     if (ReadDword(key, L"FastBlend", &d)) s.fast_blend = d != 0;
+    if (ReadDword(key, L"ShowFrameKind", &d)) s.show_kind = d != 0;
+    if (ReadDword(key, L"TintCuts", &d)) s.tint_cuts = d != 0;
     if (ReadDword(key, L"NativeInput", &d)) s.native_input = d != 0;
     if (ReadDword(key, L"NativeOutput", &d)) s.native_output = d != 0;
     if (ReadString(key, L"CustomStrength", &v)) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
@@ -111,6 +113,8 @@ Settings Settings::Load() {
     if (std::wstring v = Env(L"FILMFI_DOUBLE_FHD"); !v.empty()) s.double_fhd = v != L"0";
     if (std::wstring v = Env(L"FILMFI_CAMERA"); !v.empty()) s.camera = v != L"0";
     if (std::wstring v = Env(L"FILMFI_FAST_BLEND"); !v.empty()) s.fast_blend = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_SHOW_KIND"); !v.empty()) s.show_kind = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_TINT_CUTS"); !v.empty()) s.tint_cuts = v != L"0";
     if (std::wstring v = Env(L"FILMFI_NATIVE_INPUT"); !v.empty()) s.native_input = v != L"0";
     if (std::wstring v = Env(L"FILMFI_NATIVE_OUTPUT"); !v.empty()) s.native_output = v != L"0";
     if (medium) s.custom = 0.6;
@@ -140,6 +144,8 @@ bool Settings::Save() const {
     ok &= put_d(L"DoubleFhdNetwork", double_fhd ? 1 : 0);
     ok &= put_d(L"CameraFit", camera ? 1 : 0);
     ok &= put_d(L"FastBlend", fast_blend ? 1 : 0);
+    ok &= put_d(L"ShowFrameKind", show_kind ? 1 : 0);
+    ok &= put_d(L"TintCuts", tint_cuts ? 1 : 0);
     ok &= put_d(L"NativeInput", native_input ? 1 : 0);
     ok &= put_d(L"NativeOutput", native_output ? 1 : 0);
     ok &= put_s(L"CustomStrength", Format(custom));

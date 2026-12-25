@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     }
     struct Row {
         PairStats st;
-        int cut;
+        int cut, black;
         double level, strength;
         std::string reason;
     };
@@ -33,8 +33,8 @@ int main(int argc, char** argv) {
     while (in >> mode_name >> lookahead >> n) {
         std::vector<Row> rows(n);
         for (Row& r : rows)
-            in >> r.st.raw_err >> r.st.warp_err >> r.st.warp_ratio >> r.st.hist_corr >> r.st.motion_p50 >>
-                r.st.motion_p95 >> r.cut >> r.level >> r.strength >> r.reason;
+            in >> r.st.raw_err >> r.st.warp_err >> r.st.warp_ratio >> r.st.hist_corr >> r.st.structure >> r.st.anchor >> r.st.black_b >> r.st.motion_p50 >>
+                r.st.motion_p95 >> r.cut >> r.level >> r.strength >> r.reason >> r.black;
         // "custom:<strength>": custom mode; "+fast": even blend
         Mode mode = Mode::Off;
         double custom = 0.6;
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
                 const Row& r = rows[static_cast<size_t>(next)];
                 const std::string reason = d.reason;
                 const bool blend = r.reason == "fast" || r.reason == "off";
-                const bool same = d.blend == blend && std::fabs(d.level - r.level) < 1e-9 && std::fabs(d.strength - r.strength) < 1e-9 &&
+                const bool same = d.blend == blend && d.black == (r.black != 0) && std::fabs(d.level - r.level) < 1e-9 && std::fabs(d.strength - r.strength) < 1e-9 &&
                                   reason == r.reason;
                 if (!same && mismatches++ < 5)
                     std::printf("  pair %lld: C++ level %.4f strength %.4f %s, Python %.4f %.4f %s\n",
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i) {
             const bool cut = cuts.Push(rows[i].st);
             cut_mismatches += cut != (rows[i].cut != 0);
-            pol.Push(rows[i].st, cut);
+            pol.Push(rows[i].st, cut, cuts.jump());
             check(pol.Ready(false));
         }
         check(pol.Ready(true));

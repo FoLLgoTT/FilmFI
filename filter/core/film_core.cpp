@@ -408,6 +408,16 @@ void FilmCore::Blend(int pair, double w, Curve curve) {
                    levels_[p.level].geo, out, render_);
 }
 
+void FilmCore::Tint(int slot) {
+    YuvFrame out;
+    out.y = out_y_.get();
+    out.y_pitch = out_y_.pitch();
+    out.uv = out_uv_.get();
+    out.uv_pitch = out_uv_.pitch();
+    if (slot >= 0) FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(slot), 0));
+    LaunchTintYuv(slot >= 0 ? slots_.at(slot).frame() : out, levels_[0].geo, out, render_);
+}
+
 void FilmCore::Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch) {
     DownloadPlanes(out_y_, out_uv_, y, y_pitch, uv, uv_pitch);
 }
@@ -443,6 +453,120 @@ void FilmCore::Sync() {
     FILMFI_CUDA(cudaStreamSynchronize(render_));
 }
 
+namespace {
+constexpr float kDark = 20.0f / 255.0f;  // up to here black bars
+
+// How clearly the best shift of b against a stands out (see Anchor).
+double ShiftMatch(const float* a, const float* b, int width, int rows) {
+    constexpr int kFar = 4, kBlur = 4;
+    constexpr float kFlat = 2.0f / 255.0f;
+    // The picture without black bars, and without their half covered edge samples.
+    std::vector<int> per_row(rows), per_col(width);
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < width; ++x)
+            if (std::max(a[y * width + x], b[y * width + x]) > kDark) {
+                ++per_row[y];
+                ++per_col[x];
+            }
+    auto range = [](const std::vector<int>& v, int* lo, int* hi) {
+        *lo = 0;
+        *hi = static_cast<int>(v.size()) - 1;
+        while (*lo <= *hi && v[*lo] < 2) ++*lo;
+        while (*hi >= *lo && v[*hi] < 2) --*hi;
+        ++*lo;  // [lo, hi) without the outermost samples
+    };
+    int left, right, top, bottom;
+    range(per_col, &left, &right);
+    range(per_row, &top, &bottom);
+    const int w = right - left, h = bottom - top;
+    if (w < 50 || h < 12) return -1.0;  // narrower, there are too few shifts to compare with
+    // Each sample without its local mean and contrast (Gaussian, sigma 1 sample).
+    float gauss[kBlur + 1], total = 0;
+    for (int i = 0; i <= kBlur; ++i) total += (i ? 2.0f : 1.0f) * (gauss[i] = std::exp(-0.5f * static_cast<float>(i * i)));
+    for (float& g : gauss) g /= total;
+    auto mirror = [](int i, int n) { return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i; };
+    const size_t n = static_cast<size_t>(w) * h;
+    auto blur = [&](const std::vector<float>& in) {
+        std::vector<float> tmp(n), out(n);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                float s = gauss[0] * in[y * w + x];
+                for (int i = 1; i <= kBlur; ++i) s += gauss[i] * (in[y * w + mirror(x - i, w)] + in[y * w + mirror(x + i, w)]);
+                tmp[y * w + x] = s;
+            }
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                float s = gauss[0] * tmp[y * w + x];
+                for (int i = 1; i <= kBlur; ++i) s += gauss[i] * (tmp[mirror(y - i, h) * w + x] + tmp[mirror(y + i, h) * w + x]);
+                out[y * w + x] = s;
+            }
+        return out;
+    };
+    auto detail = [&](const float* in) {
+        std::vector<float> v(n), sq(n);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                v[y * w + x] = in[(y + top) * width + x + left];
+                sq[y * w + x] = v[y * w + x] * v[y * w + x];
+            }
+        const std::vector<float> mean = blur(v), power = blur(sq);
+        for (size_t i = 0; i < n; ++i)
+            v[i] = (v[i] - mean[i]) / std::sqrt(std::max(power[i] - mean[i] * mean[i], 0.0f) + kFlat * kFlat);
+        return v;
+    };
+    const std::vector<float> da = detail(a), db = detail(b);
+    // Correlation at every shift.
+    const int rx = w / 10, ry = std::min(rx, h / 2), cols = 2 * rx + 1;
+    std::vector<double> score(static_cast<size_t>(cols) * (2 * ry + 1));
+    size_t best = 0;
+    for (int dy = -ry; dy <= ry; ++dy) {
+        for (int dx = -rx; dx <= rx; ++dx) {
+            const int ww = w - std::abs(dx), hh = h - std::abs(dy);
+            double ab = 0, aa = 0, bb = 0;
+            for (int y = 0; y < hh; ++y) {
+                const float* pa = &da[(y + std::max(0, dy)) * w + std::max(0, dx)];
+                const float* pb = &db[(y + std::max(0, -dy)) * w + std::max(0, -dx)];
+                float sab = 0, saa = 0, sbb = 0;
+                for (int x = 0; x < ww; ++x) {
+                    sab += pa[x] * pb[x];
+                    saa += pa[x] * pa[x];
+                    sbb += pb[x] * pb[x];
+                }
+                ab += sab;
+                aa += saa;
+                bb += sbb;
+            }
+            const size_t i = static_cast<size_t>(dy + ry) * cols + (dx + rx);
+            score[i] = ab / std::sqrt(std::max(aa * bb, 1e-12));
+            if (score[i] > score[best]) best = i;
+        }
+    }
+    const int bx = static_cast<int>(best % cols), by = static_cast<int>(best / cols);
+    double other = -1.0;
+    for (int y = 0; y <= 2 * ry; ++y)
+        for (int x = 0; x < cols; ++x)
+            if (std::max(std::abs(y - by), std::abs(x - bx)) >= kFar) other = std::max(other, score[y * cols + x]);
+    return score[best] - other;
+}
+}  // namespace
+
+double Anchor(const float* a, const float* b, int width, int rows) {
+    const double all = ShiftMatch(a, b, width, rows);
+    if (all <= 0) return all;
+    // Subtitles in the picture stay across a cut and match alone: the upper part has to confirm it.
+    auto visible = [&](int y) {
+        int n = 0;
+        for (int x = 0; x < width; ++x) n += std::max(a[y * width + x], b[y * width + x]) > kDark;
+        return n >= 2;
+    };
+    int top = 0, bottom = rows - 1;
+    while (top < bottom && !visible(top)) ++top;
+    while (bottom > top && !visible(bottom)) --bottom;
+    const size_t first = static_cast<size_t>(top) * width;
+    const double upper = ShiftMatch(a + first, b + first, width, (bottom - top + 1) * 6 / 10 + 1);
+    return upper < 0 ? all : std::min(all, 1.6 * upper);
+}
+
 PairStats FinishPairStats(const PairStatsRaw& r) {
     PairStats st;
     const double inner = r.inner ? static_cast<double>(r.inner) : 1.0;
@@ -471,7 +595,13 @@ PairStats FinishPairStats(const PairStatsRaw& r) {
         na += a * a;
         nb += b * b;
     }
+    st.black_b = sb > 0 ? r.hist_b[0] / sb : 0.0;
     st.hist_corr = dot / std::max(std::sqrt(na) * std::sqrt(nb), 1e-12);
+    // Too few windows with texture (fades to black, plain areas) say nothing about the structure.
+    st.structure = -1.0;
+    if (r.struct_n > 0 && r.struct_n * 20ull >= r.windows) st.structure = r.struct_sum / std::max(r.diff_sum, 1e-9);
+    if ((st.raw_err > kAnchorRaw || st.hist_corr < kAnchorHist) && st.structure < kAnchorStructure)
+        st.anchor = Anchor(r.thumb[0], r.thumb[1], kAnchorWidth, r.thumb_rows);
     // Quantiles of the motion from its histogram, linear within a bin.
     auto quantile = [&](double q) {
         const double target = q * r.inner;

@@ -32,6 +32,12 @@ public:
                cudaStream_t stream, cudaEvent_t copied);
     // The frame from host memory: Y rows, then UV rows at the same pitch.
     void Upload(const void* frame, size_t pitch, ID3D11Texture2D* target);
+    // Only a part of it (even coordinates): luma rows of the part, then its chroma rows.
+    void UploadPart(const void* part, size_t pitch, const RECT& where, ID3D11Texture2D* target);
+
+    // The same as part of the next Write or Upload, without waiting for the GPU twice; `part` must stay until
+    // then. nullptr: none.
+    void SetPart(const void* part, size_t pitch, const RECT& where) { part_ = part, part_pitch_ = pitch, part_where_ = where; }
 
     // Write can take frames of this size (false after DisableCuda).
     bool Takes(int width, int height, bool nv12) const {
@@ -48,11 +54,16 @@ private:
         ComPtr<ID3D11RenderTargetView> views[2];
     };
     Target& Open(ID3D11Texture2D* target);
+    void CopyPart(Target& t, const void* part, size_t pitch, const RECT& where);
+    void FinishFrame(Target& t);  // with the part, if one is set
 
     PlaneDevice planes_;
     int width_ = 0, height_ = 0;
     bool nv12_ = false;
     bool cuda_ = true;
+    const void* part_ = nullptr;
+    size_t part_pitch_ = 0;
+    RECT part_where_{};
     std::map<ID3D11Texture2D*, Target> targets_;
 };
 

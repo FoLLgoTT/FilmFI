@@ -28,7 +28,8 @@ interpolation whose strength could be set freely. FilmFI closes that gap:
 - **As few artefacts as possible.** The motion network is IFRNet-L, which handles real footage
   with grain, motion blur and large motion far better than classic block matching. Around it,
   FilmFI avoids the typical failures:
-  - cuts are detected and never blended;
+  - cuts are detected and never blended, and lightning is not taken for a cut
+    (see [Cuts and flashes](#cuts-and-flashes));
   - pairs whose motion the network cannot match show a source frame instead of a smeared frame;
   - very fast motion is analysed at a lower network resolution, where large displacements are
     found reliably.
@@ -58,6 +59,48 @@ judder that remains.
 
 The ratio is 2.5, so only every second source frame is shown itself. The steps are 20%, 20%, 70%, 20% and
 70% instead of 40% each.
+
+## Cuts and flashes
+
+At a cut the next source frame shows something else, so there is nothing to interpolate: a blend of both would
+be a ghost image. FilmFI has to find every cut, and it needs something to show until the new shot begins.
+
+### What is shown at a cut
+
+<p align="center"><img src="docs/cut-output.svg" alt="Output at a cut from 24 fps to 48 Hz: repeating the last source frame makes a moving ball stop before the cut; FilmFI moves the last source frame on with the motion of the pair before, so the ball keeps moving until the new shot begins" width="860"></p>
+
+Repeating the last source frame of a shot makes every movement stop for a moment before the cut. FilmFI moves
+that frame on instead, with the motion between the two source frames before it and at the set strength. The new
+shot begins exactly on time with its first source frame.
+
+- If the motion before the cut is not known either, for example right after another cut, the last source frame is
+  repeated.
+- Before a cut to black, the black picture begins up to one source frame early. That is not visible; a
+  picture standing still is.
+
+### Cut or flash?
+
+A flash, an explosion or lightning changes the picture as much as a cut, but the shot goes on. Three
+questions tell them apart, for every pair of source frames:
+
+<p align="center"><img src="docs/cut-decision.svg" alt="Decision for two source frames: if they do not look like a cut, they belong to the same shot and are interpolated; if they do but the fine structure is kept, only the light changed; if it is not kept but one shift of the whole picture fits clearly best, it is a jump within the shot, which is not blended; otherwise it is a cut" width="860"></p>
+
+The third question helps where the light changes so much that the motion network finds wrong motion.
+It does without the network: both pictures are reduced to 80 samples across, local brightness and contrast are
+removed, and one is shifted over the other. Within a shot one shift fits clearly better than all others; across a
+cut none does.
+
+<p align="center"><img src="docs/cut-shift.svg" alt="Schematic match of two frames over the shift of the whole picture: for lightning a sharp peak at one shift, for a cut a flat line without a peak" width="860"></p>
+
+Drawn animation often jumps from one pose to the next in front of a still background. That passes the third
+question as well and is treated the same way.
+
+A few flashes still count as cuts, mainly if one of the frames is almost entirely white or black. The two frames
+are then not interpolated, and the last motion goes on, as at a cut.
+
+To see the decisions while a film plays, open the filter's property page: "Show the kind of every frame" names
+each output frame in the picture, and "Colour cuts red" tints the last frames before every detected cut. The exact rules and
+thresholds are in the [technical notes](filter/README.md#decisions-per-pair).
 
 ## Status
 
@@ -131,6 +174,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | Fewer smears | on (default) / off |
 | No artifacts in fast scenes | on (default) / off |
 | D3D11 native: input, output | on (default) / off, each: decoded frames come from LAV Video, and finished frames go to madVR, as textures on the GPU instead of through memory, which costs less time per frame. The input needs LAV's hardware decoder "D3D11" with the device "Automatic (Native)". Where the other side does not support it, the frames go through memory. Counts from the next video on |
+| Debugging | show the kind of every frame, colour cuts red: both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
 
 "Apply" takes effect at once. The page also shows the live status: source and output rate,

@@ -212,7 +212,8 @@ private:
     // One output frame of a held pair: a source frame from the GPU copy, or (interp_t >= 0) the
     // intermediate frame of `pair` at interp_t; `src` supplies side data and flags.
     // False if nothing was sent (the picture is gone, or stopping).
-    bool DeliverHeld(const OutputSlot& slot, const HeldFrame& src, int64_t pair = -1, double interp_t = -1.0,
+    // kind: name of the picture for DrawKind.
+    bool DeliverHeld(const OutputSlot& slot, const HeldFrame& src, const wchar_t* kind, int64_t pair = -1, double interp_t = -1.0,
                      bool blend = false);  // blend: interp_t is the share of the pair's later frame, no motion
     // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer or texture.
     IMediaSample* NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start, REFERENCE_TIME stop,
@@ -319,6 +320,14 @@ private:
     int input_kind_ = -1;            // last frame from memory (0) or a texture (1), for the log
     bool OverlayDue() const;
     void DrawOverlay(BYTE* frame);
+    // Settings::show_kind: what the output frame shows, at the top right. seq: source frame; offset: how far
+    // the picture is from it towards the next one (negative: it is the source frame itself).
+    // Into the memory; for a texture as part of the next picture written to it (with_next), or at once
+    // (throws TextureError).
+    void DrawKind(const FrameTarget& dst, const wchar_t* kind, uint64_t seq, double offset, bool with_next = false);
+    BuildOverlay kind_overlay_;
+    std::vector<uint8_t> kind_part_;
+    uint64_t shown_seq_ = UINT64_MAX;  // source frame shown last, UINT64_MAX: none or a new picture
     BuildOverlay overlay_;           // engine build progress or error message drawn into the frames
     std::wstring notice_;            // the interpolator's error message
     uint64_t notice_id_ = 0;
@@ -326,6 +335,8 @@ private:
     uint64_t notice_until_ = 0;      // GetTickCount64
     Transfer transfer_ = Transfer::SDR;
     std::deque<PendingPair> pending_;
+    bool after_cut_ = false;          // the last output pair was a cut
+    double last_strength_ = 0;        // of the last output pair, 0 if it was not interpolated
     std::shared_ptr<HeldFrame> last_held_;
 
     // Time spent per step on the output thread (logged at stop).

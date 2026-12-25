@@ -83,9 +83,21 @@ struct PairStats {
     double warp_err = 0;    // mean |warped a - warped b| (both warped to t = 0.5)
     double warp_ratio = 0;  // warp_err / raw_err: how much of the difference the flow explains
     double hist_corr = 1;   // correlation of the 32-bin luma histograms
+    double structure = 0;   // local picture structure kept where the warped frames differ, independent of
+                            // brightness and contrast (1 = only the light changed); -1: unknown, nearly all is flat
+    double anchor = -1;     // the same picture, changed abruptly but only moved as a whole? See Anchor(). Only
+                            // measured where a cut is possible (kAnchor...), otherwise -1
+    double black_b = 0;     // share of b in the darkest histogram bin (1 = black picture)
     double motion_p50 = 0;  // median motion per source frame, fraction of the image width
     double motion_p95 = 0;  // 95th percentile of the motion
 };
+// Anchor: how clearly one shift of the whole picture stands out as the match of two frames. Correlation of the
+// frames, 80 samples wide and each sample without its local mean and contrast, for every shift up to 10 % of the
+// width; the best one minus the best at least 4 samples away from it. Needs no motion estimation, which finds wrong
+// motion when lightning changes the light. Black bars are left out. The upper 60 % of the picture have to confirm the
+// match (at most 1.6 times their own value): subtitles in the picture stay across a cut. -1: too little picture.
+double Anchor(const float* a, const float* b, int width, int rows);
+constexpr double kAnchorRaw = 0.03, kAnchorHist = 0.6, kAnchorStructure = 0.43;
 PairStats FinishPairStats(const PairStatsRaw& raw);
 
 // Page-locks ordinary host memory for faster copies; the memory must not share a page with other data
@@ -139,10 +151,13 @@ public:
     CameraInfo Camera(int pair = 0);
     // Intermediate frame at time t (0 < t < 1) of a pair into the output buffer. The pair's frame
     // slots must still hold its frames.
+    // t > 1: the pair's motion continued past its second frame.
     void Synthesize(int pair, double t);
     // The pair's two source frames blended without motion, w = share of the later one, into the
     // output buffer (see LaunchBlendYuv).
     void Blend(int pair, double w, Curve curve);
+    // The output buffer (-1) or a source frame tinted red, into the output buffer.
+    void Tint(int slot);
     // Copies the output buffer, or a source frame, to the host and waits for the render stream.
     void Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch);
     void DownloadFrame(int slot, void* y, size_t y_pitch, void* uv, size_t uv_pitch);
