@@ -1,5 +1,5 @@
 ﻿cmake_minimum_required(VERSION 3.24)
-project(FilmFI VERSION 0.9.3 LANGUAGES CXX CUDA)  # the version of filmfi.ax and of the release (tools/release.ps1)
+project(FilmFI VERSION 0.9.4 LANGUAGES CXX CUDA)  # the version of filmfi.ax and of the release (tools/release.ps1)
 
 # For the release ZIP: no paths of this computer in filmfi.ax, neither the development fallbacks
 # (SDK and source tree) nor source file and PDB paths.
