@@ -15,8 +15,8 @@
 <rect class="g" x="20" y="100" width="820" height="116" rx="12"/>
 <text class="l" x="40" y="125" text-anchor="start">For every source frame</text>
 <rect class="b" x="40" y="140" width="236" height="58" rx="8"/>
-<text class="t" x="158.0" y="164" text-anchor="middle">Upload to the GPU</text>
-<text class="s" x="158.0" y="183" text-anchor="middle">full resolution, 8 or 10 bits</text>
+<text class="t" x="158.0" y="164" text-anchor="middle">Frame into the GPU core</text>
+<text class="s" x="158.0" y="183" text-anchor="middle">as a texture or through memory</text>
 <rect class="b" x="312" y="140" width="236" height="58" rx="8"/>
 <text class="t" x="430.0" y="164" text-anchor="middle">Convert for the network</text>
 <text class="s" x="430.0" y="183" text-anchor="middle">reduced size, YCbCr to RGB</text>
@@ -48,24 +48,30 @@
 <text class="t" x="430.0" y="504" text-anchor="middle">Output time</text>
 <text class="s" x="430.0" y="523" text-anchor="middle">on the exact grid of the display refresh rate</text>
 <path class="a" d="M702.0 346V424H430V477" marker-end="url(#h)"/>
-<rect class="b" x="40" y="584" width="236" height="75" rx="8"/>
-<text class="t" x="158.0" y="608" text-anchor="middle">Source frame, unchanged</text>
-<text class="s" x="158.0" y="627" text-anchor="middle">on a source frame, at a cut, or</text>
-<text class="s" x="158.0" y="644" text-anchor="middle">if the motion cannot be matched</text>
-<rect class="b" x="312" y="584" width="236" height="75" rx="8"/>
-<text class="t" x="430.0" y="608" text-anchor="middle">Film frames, evenly blended</text>
-<text class="s" x="430.0" y="627" text-anchor="middle">if most of the picture</text>
-<text class="s" x="430.0" y="644" text-anchor="middle">moves very fast</text>
-<rect class="k" x="584" y="584" width="236" height="75" rx="8"/>
-<text class="t" x="702.0" y="608" text-anchor="middle">Warp and blend</text>
-<text class="s" x="702.0" y="627" text-anchor="middle">otherwise: both source frames,</text>
-<text class="s" x="702.0" y="644" text-anchor="middle">moved to time × strength</text>
+<rect class="k" x="40" y="584" width="183" height="75" rx="8"/>
+<text class="t" x="131.5" y="608" text-anchor="middle">Warp and blend</text>
+<text class="s" x="131.5" y="627" text-anchor="middle">both source frames,</text>
+<text class="s" x="131.5" y="644" text-anchor="middle">moved to time × strength</text>
+<rect class="k" x="239" y="584" width="183" height="75" rx="8"/>
+<text class="t" x="330.5" y="608" text-anchor="middle">Last motion continued</text>
+<text class="s" x="330.5" y="627" text-anchor="middle">at a cut, a flash or</text>
+<text class="s" x="330.5" y="644" text-anchor="middle">if the motion is unclear</text>
+<rect class="b" x="438" y="584" width="183" height="75" rx="8"/>
+<text class="t" x="529.5" y="608" text-anchor="middle">Even blend</text>
+<text class="s" x="529.5" y="627" text-anchor="middle">of the film frames, if the</text>
+<text class="s" x="529.5" y="644" text-anchor="middle">picture moves very fast</text>
+<rect class="b" x="637" y="584" width="183" height="75" rx="8"/>
+<text class="t" x="728.5" y="608" text-anchor="middle">Source frame</text>
+<text class="s" x="728.5" y="627" text-anchor="middle">on a source frame, or if</text>
+<text class="s" x="728.5" y="644" text-anchor="middle">no motion is known</text>
 <path class="a" d="M430 538V561"/>
-<path class="a" d="M430 561H158.0V581" marker-end="url(#h)"/>
-<path class="a" d="M430 561V581" marker-end="url(#h)"/>
-<path class="a" d="M430 561H702.0V581" marker-end="url(#h)"/>
-<path class="a" d="M158.0 659V681H702.0V659"/>
-<path class="a" d="M430 659V681"/>
+<path class="a" d="M430 561H131.5V581" marker-end="url(#h)"/>
+<path class="a" d="M430 561H330.5V581" marker-end="url(#h)"/>
+<path class="a" d="M430 561H529.5V581" marker-end="url(#h)"/>
+<path class="a" d="M430 561H728.5V581" marker-end="url(#h)"/>
+<path class="a" d="M131.5 659V681H728.5V659"/>
+<path class="a" d="M330.5 659V681"/>
+<path class="a" d="M529.5 659V681"/>
 <path class="a" d="M430 681V695" marker-end="url(#h)"/>
 <rect class="b" x="40" y="698" width="780" height="36" rx="8"/>
 <text class="s" x="430" y="721" text-anchor="middle">Full resolution, in the source's colour format, with its HDR metadata</text>
