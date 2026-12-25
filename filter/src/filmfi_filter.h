@@ -336,7 +336,10 @@ private:
     Transfer transfer_ = Transfer::SDR;
     std::deque<PendingPair> pending_;
     bool after_cut_ = false;          // the last output pair was a cut
-    double last_strength_ = 0;        // of the last output pair, 0 if it was not interpolated
+    // Last interpolated pair of the shot, whose motion goes on over pairs without usable motion (-1: none), its
+    // strength, and the same pair of the shot before the last cut, in case that was a flash.
+    int64_t motion_pair_ = -1, motion_before_cut_ = -1;
+    double motion_strength_ = 0;
     std::shared_ptr<HeldFrame> last_held_;
 
     // Time spent per step on the output thread (logged at stop).

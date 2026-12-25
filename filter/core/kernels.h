@@ -45,9 +45,10 @@ void LaunchYuvToNet(const YuvFrame& src, const NetGeometry& g, YuvCoeffs c, floa
 // v = F_t->1 - F_t->0 of the t = 0.5 result (2 planes pw x ph), once per pair.
 void LaunchMotion(const float* fm05, const NetGeometry& g, float* v, cudaStream_t s);
 
-// Flows + mask for time t from the t = 0.5 result (5 planes pw x ph), see derive_flow_mask.
+// Flows + mask for time t from the t = 0.5 result (5 planes pw x ph), see derive_flow_mask. from: time of the
+// second frame, 1; larger if a later frame takes its place (then t > from, and the motion goes on evenly).
 void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& g, double t, int iters,
-                          float* out, cudaStream_t s);
+                          float* out, cudaStream_t s, double from = 1.0);
 
 // Intermediate frame: flows + mask (5 planes pw x ph, only the nw x nh crop is used) upsampled to
 // the Y and the CbCr plane, backward warping of both source frames, blending, rounding to the

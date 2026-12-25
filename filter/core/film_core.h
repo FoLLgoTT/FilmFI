@@ -140,6 +140,9 @@ public:
     void SetPairFlow(int a, int b, const float* host_fm05, int pair = 0);
     // Statistics of the pair (waits for its analysis).
     PairStats Stats(int pair = 0);
+    // Anchor() of the first frame of pair `first` and the second one of pair `second` (both analysed): do two
+    // frames with others between them belong together?
+    double AnchorAcross(int first, int second);
     // Replaces the pair's flows by the fitted camera motion where it explains the pair as well
     // (filmvfi/realtime.py, camera_fit). Call after Analyze/SetPairFlow (and Stats) while both frames
     // are still among the last kNetSlots prepared ones; not for cuts.
@@ -151,8 +154,9 @@ public:
     CameraInfo Camera(int pair = 0);
     // Intermediate frame at time t (0 < t < 1) of a pair into the output buffer. The pair's frame
     // slots must still hold its frames.
-    // t > 1: the pair's motion continued past its second frame.
-    void Synthesize(int pair, double t);
+    // t > 1: the pair's motion continued past its second frame. With `later`, the frame slot `frame` is moved on
+    // instead, which is `later` source frames after the pair's second one (t > 1 + later).
+    void Synthesize(int pair, double t, int frame = -1, int later = 0);
     // The pair's two source frames blended without motion, w = share of the later one, into the
     // output buffer (see LaunchBlendYuv).
     void Blend(int pair, double w, Curve curve);

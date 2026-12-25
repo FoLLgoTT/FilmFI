@@ -1009,6 +1009,7 @@ void FilmFIFilter::ResetStream() {
     sched_.Reset();
     interp_.Reset();
     after_cut_ = false;
+    motion_pair_ = motion_before_cut_ = -1;
     shown_seq_ = UINT64_MAX;
 }
 
@@ -1280,6 +1281,11 @@ void FilmFIFilter::EmitPending(bool final) {
         if (e.pair >= 0 && !decided && !final && interp_.Ready()) break;  // waits for the look-ahead
         // Debugging: the last film frame of a shot is red as long as it stands.
         interp_.SetTint(settings_.tint_cuts && decided && d.cut);
+        if (decided && d.back) {  // no cut after all
+            motion_pair_ = motion_before_cut_;
+            after_cut_ = false;
+        }
+        const double carry = decided && motion_pair_ >= 0 && motion_pair_ < e.pair && e.pair - motion_pair_ <= Interpolator::kMaxCarry ? motion_strength_ : 0.0;
         bool first = true;  // first output frame of the pair
         for (const OutputSlot& slot : e.slots) {
             if (Aborted()) break;
@@ -1302,10 +1308,10 @@ void FilmFIFilter::EmitPending(bool final) {
                     // Cut to black: nobody sees black start a few milliseconds early, but the picture
                     // standing still before it.
                     DeliverHeld(slot, *e.b, L"Black, early at cut");
-                } else if (d.strength < 1e-9 && !d.blend && slot.phase * last_strength_ >= kNear) {
+                } else if (d.strength < 1e-9 && !d.blend && slot.phase * carry >= kNear) {
                     // No usable motion to the next film frame (cut, flash or jump, veto): the last one goes on until then.
                     DeliverHeld(slot, *e.a, d.cut ? L"Continued before cut" : d.jump ? L"Continued: flash or jump" : L"Continued: motion unclear",
-                                e.pair, 1.0 + slot.phase * last_strength_);
+                                e.pair, 1.0 + slot.phase * carry);
                 } else if (d.blend) {
                     const double w = BlendWeight(slot.phase, static_cast<double>(slot.stop - slot.start) /
                                                                  static_cast<double>(e.b->start - e.a->start), whole);
@@ -1326,9 +1332,17 @@ void FilmFIFilter::EmitPending(bool final) {
         }
         interp_.SetTint(false);
         if (e.pair >= 0) {
-            last_strength_ = decided && !d.blend ? d.strength : 0.0;
+            motion_before_cut_ = decided && d.cut ? motion_pair_ : -1;
+            if (!decided || d.cut || d.blend) {
+                motion_pair_ = -1;
+            } else if (d.strength > 0) {
+                motion_pair_ = e.pair;
+                motion_strength_ = d.strength;
+            }
             after_cut_ = decided && d.cut;
             interp_.Done(e.pair);
+        } else {
+            motion_pair_ = motion_before_cut_ = -1;  // first frame after a reset of the core: its pairs count from 0 again
         }
         pending_.pop_front();
     }
@@ -1689,7 +1703,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
         }
     }
     if (ok) {
-    } else if (fits && !blend && interp_t >= 0 && interp_.Render(pair, interp_t, dst)) {
+    } else if (fits && !blend && interp_t >= 0 && interp_.Render(pair, interp_t, dst, motion_pair_)) {
         ++interpolated_;
         t_render_.Add(NowMs() - t0);
         ok = true;

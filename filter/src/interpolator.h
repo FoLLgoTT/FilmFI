@@ -123,9 +123,11 @@ public:
     void Finish();
     // Decision for a pair, once it is known.
     bool Decided(int64_t pair, Decision* d);
-    // Intermediate frame at time t (0 < t < 1) of a pair, same layout as Push. t > 1: the pair is a
-    // cut; its earlier frame, moved on by t - 1 with the motion of the pair before (false if there is none).
-    bool Render(int64_t pair, double t, const FrameTarget& dst);
+    // Intermediate frame at time t (0 < t < 1) of a pair, same layout as Push. t > 1: the pair has no usable
+    // motion; its earlier frame, moved on by t - 1 with the motion of an earlier pair (`motion`, at most
+    // kMaxCarry pairs before; false if that is gone).
+    static constexpr int kMaxCarry = kLookahead + 3;
+    bool Render(int64_t pair, double t, const FrameTarget& dst, int64_t motion = -1);
     // The pair's two source frames blended without motion, w = share of the later one.
     bool RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst);
     // A pushed source frame from the GPU copy.
@@ -193,14 +195,14 @@ private:
 
     // GPU slots: frames needed by pairs that are not yet output plus the newest frame, and the pairs.
     static constexpr int kFrameSlots = kLookahead + 5;
-    static constexpr int kPairSlots = kLookahead + 3;
+    static constexpr int kPairSlots = kLookahead + 4;
     struct PairInfo {
         int64_t index = -1;
         uint64_t a_seq = 0, b_seq = 0;
         int a = -1, b = -1, slot = -1;
         PairStats st;
         bool cut = false, jump = false;
-        int prev_slot = -1;           // slot of the pair before, if that is in one shot and not yet reused
+        bool back = false;            // Decision::back
         int level = 0;                // network set (1: fast motion)
         bool logged = false;
     };
@@ -212,7 +214,8 @@ private:
     uint64_t last_seq_ = 0;
     int64_t next_pair_ = 0;           // index of the next pair (policy numbering)
     int next_pair_slot_ = 0;
-    int last_pair_slot_ = -1;         // slot of the last pushed pair (-1: none, or a cut)
+    int64_t slot_pair_[kPairSlots] = {-1, -1, -1, -1};  // pair in each slot, also after Done
+    int last_cut_slot_ = -1;          // slot of the last pushed pair if that was a cut
 };
 
 }  // namespace filmfi
