@@ -16,6 +16,7 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | No artifacts in fast scenes | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | on by default; see "Decisions per pair" |
 | D3D11 native: input | `NativeInput` | `FILMFI_NATIVE_INPUT` (`0`/`1`) | on by default, read when the decoder is connected to the filter; see "Input as textures" |
 | D3D11 native: output | `NativeOutput` | `FILMFI_NATIVE_OUTPUT` (`0`/`1`) | on by default, read when the filter is connected to the renderer; see "Output as textures" |
+| (registry only) | `ClockSync` | `FILMFI_CLOCK_SYNC` (`0`/`1`) | on by default; see "Display clock" |
 | Show the kind of every frame | `ShowFrameKind` | `FILMFI_SHOW_KIND` (`0`/`1`) | debugging, off by default: at the top right of the picture, see "Kinds of frames" |
 | Colour cuts red | `TintCuts` | `FILMFI_TINT_CUTS` (`0`/`1`) | debugging, off by default: at every detected cut the output frames from the last film frame of the shot to the cut are tinted red. Not where nothing is analysed: output at the film's own rate, or strength off at a whole ratio |
 | Log file | `Log`, `LogPairs` | `FILMFI_LOG` (path), `FILMFI_LOG_PAIRS` | `%LOCALAPPDATA%\FilmFI\filmfi.log`, restarted above 20 MB (the old one is kept as `.old`) |
@@ -33,6 +34,19 @@ frame).
 With `ShowFrameKind` every output frame names what it shows. The second line is the film frame
 (counted since the start of the playback) and, for a new picture, how far it is on the way to the next one.
 "(repeated)" follows if the output frame before showed the same film frame.
+
+The lines below it show the display clock (see "Display clock"):
+
+| Text | Meaning |
+|---|---|
+| clock +0.0159 %, phase 0.50 | measured correction of the output rate, and where between two refreshes the output frames are due: 0.50 is the middle, near 0 or 1 a frame may miss its refresh |
+| clock +0.0159 %, measuring phase | the correction is known and used, the position between two refreshes is not yet: some seconds after a start or a seek |
+| film +2.77 ms | how far the picture is ahead of the sound because of the correction (negative: behind) |
+| film +2.77 ms, shifting 45 % | the film time is moving on to the next grid with the film frames; the share of the step already done. During these about 5 s hardly any output frame is an original |
+| clock sync: measuring | the first 30 s with a display or sound device FilmFI does not know yet |
+| clock sync off | `ClockSync` 0, or the rate is set by `FILMFI_TARGET_FPS` |
+
+The first line is one of these:
 
 | Text | Picture |
 |---|---|
@@ -86,6 +100,40 @@ time within about 1 ms of a source frame shows that frame.
 | 25 fps | European TV productions | × 1.92 | × 2 | × 2.4 |
 | 29.97 fps | US TV productions, 30p video | × 1.6 | × 1.67 | × 2 |
 | 50 / 59.94 fps | live TV and sport | pass-through | pass-through | × 1.2 / pass-through |
+
+### Display clock
+
+The refresh rate from Windows is a nominal value, and the player's clock is usually the sound device. Both are
+off by some 0.01 %, so at exactly 60 fps the output missed a refresh about every two minutes and one picture
+stood twice as long (measured 26 Dec 2026: sound 0.0127 % slow, display 60.0019 Hz, one repeat every 105 s).
+`DisplayClock` (`src/clock_sync.h`) takes four samples a second, a refresh of the renderer's monitor and the
+player's clock at that moment, and fits the rate over the last two minutes. The
+scheduler spaces the output frames by the measured rate, and slowly moves them to the middle between two
+refreshes. A correction above 0.2 % is not used.
+
+The first measurement takes 30 s. Until then the output runs at the nominal rate; picture and sound stay together,
+but a repeat is possible. The result is stored in `HKCU\Software\FilmFI\DisplayClock` (in ppm, per monitor, refresh
+rate, clock and default sound device) and used from the start of the next playback on. The position between two
+refreshes differs at every start and after every seek; with a known rate it is measured within about 3 to 5 s.
+A measurement starts anew there and where the clock steps by itself (the sound device's clock takes over some 3 s after
+the start), since a step would pass for another rate; so the first one needs 30 s without a break.
+A measurement over at least 60 s replaces the stored value; one over 30 s does if they differ by more than 40 ppm,
+as with another sound device. To measure anew, delete the key.
+
+The film time the frames show follows in one of two ways:
+
+- Where output times fall on film frames again and again (24.000 → 60 Hz, 23.976 → 59.94 Hz, whole ratios),
+  the film time keeps to the grid with the film frames and moves on to the next one in a gentle step (24 → 60:
+  8.3 ms in about 5 s, 0.17 % slower or faster, about once a minute). In between it is at most half a step
+  away from the sound (4.2 ms; 10.4 ms at 24 → 48). Following evenly, the share of original pictures at
+  24 → 60 would drop from 20 % to 5 %; with the steps it is 19 %.
+- Otherwise (23.976 → 60 Hz) it follows evenly. The share of original pictures stays at 5 to 6 %.
+
+With the strength off at a whole ratio film frames are only repeated. The film time then moves on by a whole output
+frame at once: one film frame stands for one output frame more or less.
+
+It is off when `FILMFI_TARGET_FPS` sets the rate, when the player has no clock, and when the renderer's
+monitor is unknown.
 
 ## Runtime files
 

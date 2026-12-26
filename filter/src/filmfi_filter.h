@@ -27,6 +27,7 @@
 #include "filmfi_status.h"
 #include "interpolator.h"
 #include "native_output.h"
+#include "clock_sync.h"
 #include "scheduler.h"
 #include "build_overlay.h"
 #include "side_data.h"
@@ -158,6 +159,7 @@ public:
     HRESULT StopStreaming() override;
     STDMETHODIMP Stop() override;
     STDMETHODIMP Pause() override;
+    STDMETHODIMP Run(REFERENCE_TIME start) override;
     STDMETHODIMP GetState(DWORD timeout_ms, FILTER_STATE* state) override;
 
 private:
@@ -294,6 +296,17 @@ private:
     RenderTarget target_;  // under rate_mu_
     std::condition_variable rate_cv_;
     bool rate_stop_ = false;
+    // Display's measured rate (clock_sync.h): the rate thread takes the samples, the worker applies them.
+    DisplayClock display_clock_;
+    Microsoft::WRL::ComPtr<IReferenceClock> clock_;  // the graph's clock at the last start
+    std::atomic<bool> clock_sync_{false};            // Settings::clock_sync
+    std::atomic<bool> running_{false};
+    std::atomic<REFERENCE_TIME> run_start_{0};       // the clock's time at stream time 0
+    double source_fps_ = 0;       // from the input type, 0: unknown
+    double clock_correction_ = 0; // 0: none or unknown
+    double clock_phase_ = -1;     // where between two refreshes the output frames are due, -1: not measured
+    double clock_logged_ms_ = 0;
+    void ApplyClock();
     void RateLoop();
     void StopRateThread();
     void CheckDisplayRate();
@@ -322,9 +335,10 @@ private:
     void DrawOverlay(BYTE* frame);
     // Settings::show_kind: what the output frame shows, at the top right. seq: source frame; offset: how far
     // the picture is from it towards the next one (negative: it is the source frame itself).
+    // Two more lines tell what the display clock does (ApplyClock).
     // Into the memory; for a texture as part of the next picture written to it (with_next), or at once
     // (throws TextureError).
-    void DrawKind(const FrameTarget& dst, const wchar_t* kind, uint64_t seq, double offset, bool with_next = false);
+    void DrawKind(const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next = false);
     BuildOverlay kind_overlay_;
     std::vector<uint8_t> kind_part_;
     uint64_t shown_seq_ = UINT64_MAX;  // source frame shown last, UINT64_MAX: none or a new picture

@@ -92,6 +92,7 @@ Settings Settings::LoadStored() {
     if (ReadDword(key, L"TintCuts", &d)) s.tint_cuts = d != 0;
     if (ReadDword(key, L"NativeInput", &d)) s.native_input = d != 0;
     if (ReadDword(key, L"NativeOutput", &d)) s.native_output = d != 0;
+    if (ReadDword(key, L"ClockSync", &d)) s.clock_sync = d != 0;
     if (ReadString(key, L"CustomStrength", &v)) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
     if (medium) s.custom = 0.6;   // Medium (until 21 Dec 2026) is Custom 0.6
     RegCloseKey(key);
@@ -117,6 +118,7 @@ Settings Settings::Load() {
     if (std::wstring v = Env(L"FILMFI_TINT_CUTS"); !v.empty()) s.tint_cuts = v != L"0";
     if (std::wstring v = Env(L"FILMFI_NATIVE_INPUT"); !v.empty()) s.native_input = v != L"0";
     if (std::wstring v = Env(L"FILMFI_NATIVE_OUTPUT"); !v.empty()) s.native_output = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_CLOCK_SYNC"); !v.empty()) s.clock_sync = v != L"0";
     if (medium) s.custom = 0.6;
     if (std::wstring v = Env(L"FILMFI_CUSTOM"); !v.empty()) s.custom = ValidCustom(_wtof(v.c_str()), s.custom);
     return s;
@@ -148,6 +150,7 @@ bool Settings::Save() const {
     ok &= put_d(L"TintCuts", tint_cuts ? 1 : 0);
     ok &= put_d(L"NativeInput", native_input ? 1 : 0);
     ok &= put_d(L"NativeOutput", native_output ? 1 : 0);
+    ok &= put_d(L"ClockSync", clock_sync ? 1 : 0);
     ok &= put_s(L"CustomStrength", Format(custom));
     // values of earlier versions (per-shot modes, choice of motion network, static check, split mode)
     for (const wchar_t* old : {L"FullStrengthSlow", L"CustomFast", L"CustomSlow", L"CustomAllShots", L"Model", L"StillObjects", L"MotionNetwork",

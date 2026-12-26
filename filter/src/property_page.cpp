@@ -50,7 +50,7 @@ void FillRes(HWND dlg, int sel, bool double_fhd) {
 
 std::wstring EnvOverrides() {
     std::wstring s;
-    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT"}) {
+    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC"}) {
         wchar_t buf[MAX_PATH];
         if (GetEnvironmentVariableW(name, buf, MAX_PATH)) {
             s += s.empty() ? L"Environment variables override these settings: " : L", ";

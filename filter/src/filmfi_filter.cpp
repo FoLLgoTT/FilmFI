@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -663,6 +664,7 @@ Rational FilmFIFilter::TargetRefresh(bool* from_target) {
 
 void FilmFIFilter::ReloadSettings() {
     settings_ = Settings::Load();
+    clock_sync_ = settings_.clock_sync;
     SetLogPath(settings_.LogPath());
 }
 
@@ -680,6 +682,7 @@ Rational FilmFIFilter::ChooseOutputRate(bool* pass_through, const CMediaType* in
         CMediaType in = in_type ? *in_type : m_pInput->CurrentMediaType();
         if (REFERENCE_TIME* avg = AvgTimePerFrame(&in); avg && *avg > 0) src_fps = 1e7 / static_cast<double>(*avg);
     }
+    source_fps_ = src_fps;
     // Convert only if it adds frames: output clearly above the source rate, normal playback speed.
     *pass_through = !out.valid() || src_fps <= 0 || out.value() <= src_fps * 1.05 || segment_rate_ != 1.0;
     {
@@ -846,6 +849,7 @@ HRESULT FilmFIFilter::EndFlush() {
     if (!pass) ConfigureInterpolator(*worker_type_, in_fmt_);
     last_stop_ = 0;
     delivery_hr_ = S_OK;
+    display_clock_.Restart();
     {
         std::lock_guard<std::mutex> lock(mu_);
         flushing_ = false;
@@ -891,6 +895,11 @@ HRESULT FilmFIFilter::StartStreaming() {
     }
     PublishStatus();
     polled_refresh_ = 0;
+    clock_.Reset();
+    GetSyncSource(&clock_);  // the filter is locked here; the rate thread must not ask for the clock
+    display_clock_.Start(clock_sync_ ? clock_.Get() : nullptr);
+    clock_phase_ = -1;
+    clock_logged_ms_ = 0;
     {
         std::lock_guard<std::mutex> lock(rate_mu_);
         rate_stop_ = false;
@@ -905,7 +914,16 @@ HRESULT FilmFIFilter::StartStreaming() {
     return S_OK;
 }
 
+STDMETHODIMP FilmFIFilter::Run(REFERENCE_TIME start) {
+    const HRESULT hr = CTransformFilter::Run(start);
+    run_start_ = start;
+    display_clock_.Restart();
+    running_ = SUCCEEDED(hr);
+    return hr;
+}
+
 STDMETHODIMP FilmFIFilter::Stop() {
+    running_ = false;
     {
         // Wake a Receive() blocked on a full queue before the base class waits for it.
         std::lock_guard<std::mutex> lock(mu_);
@@ -928,6 +946,7 @@ HRESULT FilmFIFilter::StopStreaming() {
     }
     StopRateThread();
     if (worker_.joinable()) worker_.join();
+    clock_.Reset();
     if (sender_.joinable()) sender_.join();
     ClearOutbox();
     ClearQueue();
@@ -983,6 +1002,7 @@ void FilmFIFilter::WorkerLoop() {
                 ProcessFrame(std::move(item.frame));
                 CheckDisplayRate();
                 CheckSourceRate();
+                ApplyClock();
                 // The engines could not be loaded, e.g. for lack of video memory: try again.
                 if (!sched_.pass_through() && worker_type_ && !Aborted() && interp_.LoadRetryDue())
                     ConfigureInterpolator(*worker_type_, worker_fmt_);
@@ -1067,6 +1087,7 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
         }
         Log("format change: %dx%d", frame.fmt.width, frame.fmt.height);
         source_rate_.Reset();
+        if (CMediaType mt(*frame.type); REFERENCE_TIME* avg = AvgTimePerFrame(&mt)) source_fps_ = *avg > 0 ? 1e7 / static_cast<double>(*avg) : 0;
         seen_type_ = frame.type;
         pending_type_ = frame.type;
         pending_type_seq_ = frame.seq;
@@ -1160,15 +1181,56 @@ bool FilmFIFilter::OutputFits(int width, int height, int bytes_per_px) const {
            out_fmt_.stride >= width * bytes_per_px;
 }
 
-// Rate thread: once a second the refresh rate of the renderer's monitor. Not when the monitor
-// is only a guess: the foreground window's monitor changes with Alt+Tab (second review, 21 Dec 2026).
+// Output frames at the display's measured rate instead of the nominal one.
+void FilmFIFilter::ApplyClock() {
+    clock_phase_ = -1;
+    if (sched_.pass_through()) return;
+    if (refresh_forced_ || !clock_sync_) {
+        sched_.SetCorrection(0, 0);
+        return;
+    }
+    DisplayClock::Result m{};
+    const bool known = display_clock_.Measure(last_refresh_.value(), (run_start_.load() + sched_.next_due()) / 1e7, &m);
+    const bool measured = known && running_ && m.phase >= 0;  // paused, the time the frames are due is not known
+    if (!measured) m.steer = 0;
+    clock_correction_ = known ? m.correction : 0;
+    clock_phase_ = measured ? m.phase : -1;
+    // The film's rate from the frame times: the header's one can be wrong (soft telecine, 23.976 for 24). It counts
+    // only for the first seconds, and not if the frame times contradict it clearly.
+    double film = source_rate_.exact_fps(source_fps_);
+    if (film <= 0) {
+        const double fps = source_rate_.fps();
+        film = fps <= 0 || std::fabs(fps / std::max(source_fps_, 1.0) - 1) < 0.005 ? source_fps_ : 0;
+    }
+    sched_.SetCorrection(clock_correction_, film, m.steer, settings_.mode == Mode::Off && FilmFramesFit());
+    if (measured && NowMs() - clock_logged_ms_ > 30'000) {
+        clock_logged_ms_ = NowMs();
+        Log("display clock: output rate %.5f fps (%+.4f %%), due at %.2f of a refresh, film time %+.2f ms",
+            sched_.rate().value() * (1 + clock_correction_), clock_correction_ * 100, m.phase, sched_.film_offset() / 1e4);
+    }
+}
+
+// Rate thread: once a second the refresh rate of the renderer's monitor, and four times a second a sample for
+// the display's measured rate. Not when the monitor is only a guess: the foreground window's monitor
+// changes with Alt+Tab (second review, 21 Dec 2026).
 void FilmFIFilter::RateLoop() {
     std::unique_lock<std::mutex> lock(rate_mu_);
-    while (!rate_cv_.wait_for(lock, std::chrono::seconds(1), [&] { return rate_stop_; })) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);  // the samples are taken right after a refresh
+    Rational r{0, 1};
+    HMONITOR monitor = nullptr;
+    for (unsigned turn = 1; !rate_cv_.wait_for(lock, std::chrono::milliseconds(250), [&] { return rate_stop_; }); ++turn) {
+        const RenderTarget target = target_;
         lock.unlock();
-        bool from_renderer = false;
-        const Rational r = TargetRefresh(&from_renderer).reduced();
-        if (from_renderer && r.valid()) polled_refresh_ = (static_cast<uint64_t>(r.num) << 32) | r.den;
+        if (turn % 4 == 1) {
+            bool from_renderer = false;
+            monitor = MonitorOf(target, &from_renderer);
+            r = from_renderer ? QueryRefreshRate(monitor).reduced() : Rational{0, 1};
+            if (r.valid()) polled_refresh_ = (static_cast<uint64_t>(r.num) << 32) | r.den;
+        }
+        if (clock_sync_ && r.valid()) {
+            display_clock_.SetDisplay(monitor, r.value());
+            if (running_) display_clock_.Sample(clock_.Get());
+        }
         lock.lock();
     }
 }
@@ -1236,6 +1298,7 @@ bool FilmFIFilter::LoadingAtStart() const {
 }
 
 STDMETHODIMP FilmFIFilter::Pause() {
+    running_ = false;
     const HRESULT hr = CTransformFilter::Pause();
     return hr == S_OK && LoadingAtStart() ? S_FALSE : hr;  // S_FALSE: not finished, see GetState
 }
@@ -1300,7 +1363,8 @@ void FilmFIFilter::EmitPending(bool final) {
                 // The intermediate frame moves by t * strength from the earlier frame (Medium:
                 // residual judder); strength 0 (cut, veto) shows the earlier frame.
                 // Very fast motion and mode off: the film frames, each equally long, the output frame in which
-                // they change blended (BlendWeight; no blend at whole ratios such as 24 -> 120).
+                // they change blended (BlendWeight; no blend at whole ratios such as 24 -> 120,
+                // unless the film time is moving on: the film frames do not fit then).
                 const double t = slot.phase * d.strength;
                 if (slot.phase <= kExact) {
                     DeliverHeld(slot, *e.a, original);
@@ -1314,7 +1378,7 @@ void FilmFIFilter::EmitPending(bool final) {
                                 e.pair, 1.0 + slot.phase * carry);
                 } else if (d.blend) {
                     const double w = BlendWeight(slot.phase, static_cast<double>(slot.stop - slot.start) /
-                                                                 static_cast<double>(e.b->start - e.a->start), whole);
+                                                                 static_cast<double>(e.b->start - e.a->start), whole && slot.step < 0);
                     const bool off = settings_.mode == Mode::Off;
                     const wchar_t* const film = off ? L"Original: mode off" : L"Original: fast scene";
                     if (w < kNearBlend) DeliverHeld(slot, *e.a, film);
@@ -1591,13 +1655,28 @@ void FilmFIFilter::DrawOverlay(BYTE* frame) {
     }
 }
 
-void FilmFIFilter::DrawKind(const FrameTarget& dst, const wchar_t* kind, uint64_t seq, double offset, bool with_next) {
+void FilmFIFilter::DrawKind(const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next) {
     const bool source = offset < 0;
     wchar_t buf[128];
     if (source) swprintf_s(buf, L"%s%s\nfilm frame %llu", kind, seq == shown_seq_ ? L" (repeated)" : L"", static_cast<unsigned long long>(seq));
     else swprintf_s(buf, L"%s\nfilm frame %llu + %.2f", kind, static_cast<unsigned long long>(seq), offset);
     shown_seq_ = source ? seq : UINT64_MAX;
-    const RECT r = kind_overlay_.Draw(dst.data, out_fmt_, out_fmt_.height, transfer_, buf, -1.0, true, true);
+    std::wstring text = buf;
+    if (!sched_.pass_through()) {
+        if (refresh_forced_ || !clock_sync_) {
+            text += L"\nclock sync off";
+        } else if (clock_phase_ < 0 && clock_correction_ == 0) {
+            text += L"\nclock sync: measuring";
+        } else {
+            if (clock_phase_ < 0) swprintf_s(buf, L"\nclock %+.4f %%, measuring phase", clock_correction_ * 100);
+            else swprintf_s(buf, L"\nclock %+.4f %%, phase %.2f", clock_correction_ * 100, clock_phase_);
+            text += buf;
+            if (slot.step >= 0) swprintf_s(buf, L"\nfilm %+.2f ms, shifting %.0f %%", slot.film_offset / 1e4, slot.step * 100);
+            else swprintf_s(buf, L"\nfilm %+.2f ms", slot.film_offset / 1e4);
+            text += buf;
+        }
+    }
+    const RECT r = kind_overlay_.Draw(dst.data, out_fmt_, out_fmt_.height, transfer_, text, -1.0, true, true);
     if (!dst.texture || r.right <= r.left) return;
     // Only the panel goes to the texture: whole frames through memory take too long in UHD.
     const size_t bpp = out_fmt_.bytes_per_px, pitch = (r.right - r.left) * bpp;
@@ -1650,7 +1729,7 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
             if (overlay) DrawOverlay(dst.data);
             if (dst.texture) dst.writer->Upload(direct ? data : dst.data, direct ? src.fmt.stride : dst.stride, dst.texture);
         }
-        if (show_kind) DrawKind(dst, pass ? L"Original: not converted" : L"Original: not interpolating", src.seq, -1.0);
+        if (show_kind) DrawKind(dst, slot, pass ? L"Original: not converted" : L"Original: not interpolating", src.seq, -1.0);
     } catch (const TextureError& e) {
         Log("%s", e.what());
         out->Release();
@@ -1682,7 +1761,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
     const auto name = [&](bool source, bool before) {
         if (!settings_.show_kind || before != (dst.texture != nullptr)) return;
         const bool later = !source && interp_t >= 0.5 && interp_t <= 1.0;
-        DrawKind(dst, source && interp_t >= 0 ? L"Original: rendering failed" : kind, later ? src.seq - 1 : src.seq,
+        DrawKind(dst, slot, source && interp_t >= 0 ? L"Original: rendering failed" : kind, later ? src.seq - 1 : src.seq,
                  source ? -1.0 : interp_t > 1.0 ? interp_t - 1.0 : interp_t, before);
     };
     if (interp_t >= 0) name(false, true);

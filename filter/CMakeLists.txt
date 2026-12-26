@@ -88,11 +88,12 @@ add_library(filmfi_filter STATIC
     src/display_rate.cpp src/display_rate.h
     src/gpu_check.cpp src/gpu_check.h
     src/scheduler.cpp src/scheduler.h
+    src/clock_sync.cpp src/clock_sync.h
     src/interpolator.cpp src/interpolator.h
     src/policy.cpp src/policy.h
     src/settings.cpp src/settings.h)
 target_include_directories(filmfi_filter PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(filmfi_filter PUBLIC baseclasses user32 gdi32 advapi32 filmfi_core)
+target_link_libraries(filmfi_filter PUBLIC baseclasses user32 gdi32 advapi32 ole32 filmfi_core)
 # Development fallbacks when filmfi.ax has no TensorRT DLLs / models next to it.
 if(NOT FILMFI_RELEASE)
     target_compile_definitions(filmfi_filter PRIVATE
@@ -115,8 +116,9 @@ add_dependencies(filmfi_graphtest filmfi)
 filmfi_delay_load_tensorrt(filmfi_graphtest)
 
 
-add_executable(filmfi_scheduler_test tools/scheduler_test.cpp src/scheduler.cpp src/display_rate.cpp)
-target_link_libraries(filmfi_scheduler_test PRIVATE user32)
+add_executable(filmfi_scheduler_test tools/scheduler_test.cpp src/scheduler.cpp src/display_rate.cpp src/clock_sync.cpp)
+target_link_libraries(filmfi_scheduler_test PRIVATE user32 dxgi ole32 advapi32)
+target_compile_definitions(filmfi_scheduler_test PRIVATE NOMINMAX)
 
 add_executable(filmfi_policy_test tools/policy_test.cpp src/policy.cpp)
 target_include_directories(filmfi_policy_test PRIVATE src)

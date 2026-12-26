@@ -53,6 +53,18 @@ void FrameRateMeter::Reset() {
     spacings_.clear();
     have_last_ = false;
     fps_ = 0;
+    long_sum_ = long_n_ = 0;
+}
+
+double FrameRateMeter::exact_fps(double header) const {
+    return long_n_ >= kExact ? StandardRate(1e7 * static_cast<double>(long_n_) / static_cast<double>(long_sum_), header) : 0;
+}
+
+double StandardRate(double fps, double header) {
+    for (const double r : {12000.0 / 1001, 12.0, 12.5, 15000.0 / 1001, 15.0, 20.0, 24000.0 / 1001, 24.0, 25.0,
+                           30000.0 / 1001, 30.0, 48000.0 / 1001, 48.0, 50.0, 60000.0 / 1001, 60.0})
+        if (std::fabs(fps / r - 1) < 4e-4) return r;
+    return header > 0 && std::fabs(fps / header - 1) < 4e-4 ? header : fps;
 }
 
 void FrameRateMeter::Push(int64_t start) {
@@ -74,6 +86,15 @@ void FrameRateMeter::Push(int64_t start) {
             ++n;
         }
     fps_ = 1e7 * static_cast<double>(n) / static_cast<double>(sum);
+    if (long_n_ >= static_cast<int64_t>(kWindow) && std::fabs(fps_ * static_cast<double>(long_sum_) / (1e7 * static_cast<double>(long_n_)) - 1) > 0.005)
+        long_sum_ = long_n_ = 0;  // the rate has changed within the file
+    if (std::abs(d - median) <= median / 8) {
+        long_sum_ += d;
+        if (++long_n_ >= kMost) {
+            long_sum_ /= 2;
+            long_n_ /= 2;
+        }
+    }
 }
 
 double BlendWeight(double phase, double step, bool whole) {
