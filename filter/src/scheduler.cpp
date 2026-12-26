@@ -3,6 +3,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace filmfi {
 
@@ -34,13 +35,76 @@ void Scheduler::Reset() {
     back_count_ = 0;
     first_out_ = true;
     k_ = 0;
+    ClearShift();
+}
+
+double Scheduler::AlignStep(Rational out_rate, double source_fps) {
+    if (!out_rate.valid() || source_fps <= 0) return 0;
+    const double ratio = out_rate.value() / source_fps;
+    for (int q = 1; q <= 5; ++q) {
+        const double p = std::round(ratio * q);
+        if (p >= 1 && std::fabs(ratio * q / p - 1) < 3e-5) return kUnitsPerSecond / out_rate.value() / q;
+    }
+    return 0;
+}
+
+void Scheduler::SetCorrection(double correction, double source_fps, double steer, bool repeating) {
+    correction_ = correction + steer;
+    // A step has to be over long before the next one is due: at larger corrections the film time follows evenly.
+    repeating_ = repeating;
+    align_ = repeating || std::fabs(correction) <= kGlide / 4 ? AlignStep(rate_, source_fps) : 0;
+}
+
+void Scheduler::ClearShift() {
+    shift_ = film_shift_ = 0;
+    gliding_ = false;
+}
+
+int64_t Scheduler::Due(int64_t k, double shift) const { return Grid(k) - std::llround(shift); }
+
+void Scheduler::Advance() {
+    const double period = kUnitsPerSecond / rate_.value();
+    ++k_;
+    shift_ += correction_ * period;
+    if (repeating_ && align_ > 0) gliding_ = false;
+    if (!gliding_) {
+        if (align_ <= 0) {  // evenly; what is left of a step only gradually
+            const double most = (kGlide + std::fabs(correction_)) * period;
+            film_shift_ += std::clamp(shift_ - film_shift_, -most, most);
+            return;
+        }
+        // After following evenly for a while the film is on no grid with film frames: to the nearest one at once.
+        const bool on_grid = std::fabs(film_shift_ - std::round(film_shift_ / align_) * align_) < 1;
+        if (on_grid && std::fabs(shift_ - film_shift_) <= align_ / 2) return;
+        gliding_ = true;
+        glide_from_ = film_shift_;
+        glide_to_ = std::round(shift_ / align_) * align_;
+        // Just past the middle rounding may still give the grid the film is on.
+        if (on_grid && std::fabs(glide_to_ - glide_from_) < align_ / 4) glide_to_ += shift_ > film_shift_ ? align_ : -align_;
+        glide_pos_ = 0;
+        if (repeating_) {
+            film_shift_ = glide_to_;
+            gliding_ = false;
+            return;
+        }
+    }
+    glide_pos_ += kGlide * period / std::fabs(glide_to_ - glide_from_);
+    if (glide_pos_ >= 1) {
+        film_shift_ = glide_to_;
+        gliding_ = false;
+    } else {
+        film_shift_ = glide_from_ + (glide_to_ - glide_from_) * glide_pos_ * glide_pos_ * (3 - 2 * glide_pos_);
+    }
 }
 
 void Scheduler::Reanchor(Rational out_rate, bool pass_through) {
     // Next slot of the old grid (>= prev_t_ - Snap()): starting there keeps a full period to the last output.
     // From pass-through there is no grid; the last frame itself is not output yet and starts it.
-    const int64_t next = have_prev_ && !pass_through_ ? Grid(k_) : prev_t_;
+    const int64_t next = have_prev_ && !pass_through_ ? Due(k_, shift_) : prev_t_;
     Configure(out_rate, pass_through);
+    correction_ = 0;  // belongs to the old display rate
+    align_ = 0;
+    ClearShift();
     if (!have_prev_) return;
     t0_ = next;
     k_ = 0;
@@ -66,6 +130,7 @@ bool Scheduler::Push(int64_t t, std::vector<OutputSlot>& out) {
         prev_t_ = t;
         t0_ = t;
         k_ = 0;
+        ClearShift();
         return true;
     }
     if (t <= prev_t_) {
@@ -81,6 +146,7 @@ bool Scheduler::Push(int64_t t, std::vector<OutputSlot>& out) {
         back_count_ = 0;
         t0_ = t;
         k_ = 0;
+        ClearShift();
         prev_t_ = t;
         first_out_ = true;  // the next output starts a new timeline
         return true;
@@ -95,17 +161,22 @@ bool Scheduler::Push(int64_t t, std::vector<OutputSlot>& out) {
     }
     if (t - prev_t_ > kMaxGap) {
         // Show the previous frame once, then restart the grid at the new frame.
-        out.push_back({Grid(k_), Grid(k_ + 1), 0.0, first_out_});
+        const int64_t due = Due(k_, shift_);
+        out.push_back({due, due + period(), 0.0, first_out_, film_offset(), Step()});
         first_out_ = false;
         t0_ = t;
         k_ = 0;
+        ClearShift();
         prev_t_ = t;
         return true;
     }
     const int64_t snap = Snap();
-    for (int64_t tau = Grid(k_); tau < t - snap; tau = Grid(++k_)) {
-        const double phase = tau <= prev_t_ + snap ? 0.0 : static_cast<double>(tau - prev_t_) / static_cast<double>(t - prev_t_);
-        out.push_back({tau, Grid(k_ + 1), phase, first_out_});
+    for (int64_t film = Due(k_, film_shift_); film < t - snap; film = Due(k_, film_shift_)) {
+        const double phase = film <= prev_t_ + snap ? 0.0 : static_cast<double>(film - prev_t_) / static_cast<double>(t - prev_t_);
+        const int64_t due = Due(k_, shift_);
+        const double offset = film_offset(), step = Step();
+        Advance();
+        out.push_back({due, Due(k_, shift_), phase, first_out_, offset, step});
         first_out_ = false;
     }
     prev_t_ = t;
@@ -118,8 +189,11 @@ void Scheduler::Finish(int64_t end, std::vector<OutputSlot>& out) {
     if (pass_through_) {
         out.push_back({prev_t_, end, 0.0, first_out_});
     } else {
-        for (int64_t tau = Grid(k_); tau < end; tau = Grid(++k_)) {
-            out.push_back({tau, Grid(k_ + 1), 0.0, first_out_});
+        while (Due(k_, film_shift_) < end) {
+            const int64_t due = Due(k_, shift_);
+            const double offset = film_offset(), step = Step();
+            Advance();
+            out.push_back({due, Due(k_, shift_), 0.0, first_out_, offset, step});
             first_out_ = false;
         }
     }

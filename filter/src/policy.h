@@ -80,6 +80,9 @@ public:
     void Seek() { have_last_ = false; }  // the next frame does not follow the last one
     void Reset();
     double fps() const { return fps_; }  // 0 until kWindow spacings are known
+    // Mean over a longer time, exact enough to tell 23.976 from 24, as the standard rate it belongs to,
+    // else as the header's rate if that fits; 0 until kExact spacings are known.
+    double exact_fps(double header = 0) const;
 
 private:
     static constexpr size_t kWindow = 24;
@@ -87,7 +90,12 @@ private:
     int64_t last_ = 0;
     bool have_last_ = false;
     double fps_ = 0;
+    static constexpr int64_t kExact = 120, kMost = 4000;
+    int64_t long_sum_ = 0, long_n_ = 0;
 };
+// The usual film or video rate within 0.04 % of fps, else the header's rate (0: unknown) if it is, else fps itself.
+// Times rounded to milliseconds leave the mean of some hundred frames that far off, too far for Scheduler::AlignStep.
+double StandardRate(double fps, double header = 0);
 // Strength of a mode (Custom: `custom`, clamped to kCustomMin..kCustomMax); 0 for Off.
 double ModeStrength(Mode m, double custom);
 

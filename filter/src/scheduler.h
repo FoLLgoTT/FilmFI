@@ -6,6 +6,13 @@
 // (tau - t_n) / (t_{n+1} - t_n) in [0, 1): 0 shows frame n, later phases are intermediate
 // frames between n and n+1. Source times are often rounded to milliseconds (MKV): an output time
 // within about 1 ms of a source frame, before or after, counts as that frame's time (phase 0).
+//
+// SetCorrection() moves the output times to the display's measured rate (see clock_sync.h). The film time
+// an output frame shows follows them, evenly or, where the ratio lets output times fall on film frames
+// again and again (24 -> 60: every fifth), in gentle steps: following evenly, the output times would lie
+// between the film frames most of the time, and three quarters of the original pictures would be lost
+// (24 -> 60 at 0.016 %: 5 % instead of 20 % of the output). So the film time keeps to the grid with the
+// film frames and moves on to the next such grid (8.3 ms further at 24 -> 60) at kGlide.
 #pragma once
 
 #include <cstdint>
@@ -20,6 +27,8 @@ struct OutputSlot {
     int64_t stop = 0;
     double phase = 0.0;         // position between the previous and the current source frame
     bool discontinuity = false; // first output after a reset
+    double film_offset = 0;     // film time shown minus output time (100 ns units), see SetCorrection
+    double step = -1;           // progress 0..1 of the step to the next grid with the film frames, -1: none under way
 };
 
 class Scheduler {
@@ -31,6 +40,20 @@ public:
     // starts at the next output time of the old one, outputs before it stay as they were.
     void Reanchor(Rational out_rate, bool pass_through);
     Rational rate() const { return rate_; }
+
+    // Output rate relative to the nominal one, minus 1 (0.0001: 0.01 % more output frames), from the next output
+    // frame on. source_fps: the film's rate, 0 if unknown (the film time then follows evenly).
+    // steer: added for a while to move the output times against the refreshes; it does not decide how the film follows.
+    // repeating: the output only repeats film frames (mode off at a whole ratio). The film then moves on by a whole
+    // step at once: gliding past the times of the film frames, rounded to milliseconds, they would stand unevenly.
+    void SetCorrection(double correction, double source_fps, double steer = 0, bool repeating = false);
+    double correction() const { return correction_; }
+    int64_t next_due() const { return Due(k_, shift_); }  // output time of the next output frame
+    // How far the film time of the next output frame is ahead of its output time (100 ns units).
+    double film_offset() const { return shift_ - film_shift_; }
+    // Distance of the grids that hold the same share of film frames (100 ns units), 0 if there are none.
+    static double AlignStep(Rational out_rate, double source_fps);
+    static constexpr double kGlide = 1.0 / 600;  // mean change of the film's speed while it moves on
 
     // Next source frame with start time t. Fills the output frames between the previous
     // source frame and this one (they all refer to the pair previous/current). Returns false
@@ -48,6 +71,10 @@ public:
 
 private:
     int64_t Grid(int64_t k) const;
+    int64_t Due(int64_t k, double shift) const;  // output time of frame k
+    void Advance();                              // to the next output frame
+    void ClearShift();
+    double Step() const { return gliding_ ? glide_pos_ : -1; }
     // Output times this close to a source frame show that frame (100 ns units).
     int64_t Snap() const;
 
@@ -58,6 +85,11 @@ private:
     int64_t prev_t_ = 0;
     int64_t t0_ = 0;
     int64_t k_ = 0;
+    // Output frame k_ is due at Grid(k_) - shift_ and shows the film at Grid(k_) - film_shift_.
+    double correction_ = 0, align_ = 0;
+    double shift_ = 0, film_shift_ = 0;
+    bool gliding_ = false, repeating_ = false;
+    double glide_from_ = 0, glide_to_ = 0, glide_pos_ = 0;  // glide_pos_: 0..1
     int back_count_ = 0;   // frames in a row on a timeline more than 1 s before prev_t_
     int64_t back_t_ = 0;   // the last of them
 };

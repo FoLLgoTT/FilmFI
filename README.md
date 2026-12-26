@@ -34,8 +34,9 @@ interpolation whose strength could be set freely. FilmFI closes that gap:
   - very fast motion is analysed at a lower network resolution, where large displacements are
     found reliably.
 - **Exact timing.** Output frames are placed on the exact grid of the display's refresh rate
-  (23.976 fps → 59.94 Hz is a ratio of 2.5), with no dropped or repeated frames and no uneven
-  cadence.
+  (23.976 fps → 59.94 Hz is a ratio of 2.5), with no uneven cadence. FilmFI even measures how far the
+  clocks of the display and the sound device are apart, so that no frame is repeated or dropped because of it
+  (see [Video clock and audio clock](#video-clock-and-audio-clock)).
 - **The picture stays intact.** HDR10, HDR10+ and Dolby Vision metadata and the colour
   information pass through to the renderer. Output frames that fall on a source frame show it
   unchanged.
@@ -101,6 +102,47 @@ are then not interpolated, and the last motion goes on, as at a cut.
 To see the decisions while a film plays, open the filter's property page: "Show the kind of every frame" names
 each output frame in the picture, and "Colour cuts red" tints the last frames before every detected cut. The exact rules and
 thresholds are in the [technical notes](filter/README.md#decisions-per-pair).
+
+## Video clock and audio clock
+
+Two clocks run during playback. The display refreshes at its own pace, the video clock. The player usually follows the
+sound device, the audio clock. Each has its own quartz, and neither is exact: a display of 60 Hz does not refresh exactly
+60 times per second of sound. The deviation is usually around 0.01%, whatever the frame rate of the film and the
+refresh rate of the display.
+
+If the output simply follows the nominal refresh rate, the frames slowly drift against the refreshes, until one does not
+fit any more. Depending on the direction, a frame is then repeated or dropped, a small stutter every few minutes. The
+larger the deviation and the higher the refresh rate, the more often it happens.
+
+<p align="center"><img src="docs/display-clock.svg" alt="Top: at the nominal rate the output frames slowly drift against the refreshes of the display until one frame is repeated; with FilmFI there are as many frames as refreshes, each due in the middle between two of them. Middle: FilmFI measures for 30 seconds only once per display and sound device, every later film is corrected from the start. Bottom, the example of 24 fps to 60 Hz: in the hold phase the picture slowly moves ahead of the sound up to 4.2 ms, in the move-on phase the film moves on by 8.3 ms within about 5 seconds, about once a minute" width="860"></p>
+
+FilmFI measures the video clock against the audio clock and outputs exactly as many frames as the display shows. The
+sound is not touched.
+
+**Measuring: only once.** The first time FilmFI plays on a display with a sound device, it measures both clocks for
+30 seconds and does not correct yet. The result is stored. From then on every film is corrected right from the start,
+without another measuring phase; the value is only refined during playback. A new measuring phase is needed
+only for another display, refresh rate or sound device.
+
+**Correcting: in two alternating phases.** At many ratios output frames fall on source frames again and again, and those
+are shown unchanged. If the film simply followed the corrected rate, most of them would be lost. So FilmFI does not
+correct the film all the time, but in turns:
+
+1. **Hold.** The film stays on its source frames. The picture slowly drifts against the sound, by half a step at most
+   (up to about 10 ms, depending on the ratio). This phase takes up most of the time.
+2. **Move on.** Within some seconds the film moves on gently by one step, until output frames fall on source frames again.
+   Only in this phase are there hardly any source frames. Then the next hold begins.
+
+At ratios without such a fixed pattern, for example 23.976 fps on exactly 60 Hz, there are no phases: the correction is
+spread evenly.
+
+**Example: 24 fps on 60 Hz.** On the PC used for the measurements the clocks were 0.016% apart, and one frame was repeated
+every 105 seconds. Eight minutes of film with four repeated frames before had none with FilmFI's correction. Every fifth
+output frame is a source frame here. The film holds for about 47 seconds and then moves on by 8.3 ms in about 5 seconds, so 19%
+of the output frames are source frames instead of 20%, and picture and sound are at most about 4 ms apart.
+
+With "Show the kind of every frame" the picture shows the measured correction and when the film moves on. The
+details are in [filter/README.md](filter/README.md#display-clock).
 
 ## Status
 

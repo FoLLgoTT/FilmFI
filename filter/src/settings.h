@@ -3,7 +3,7 @@
 //   FILMFI_MODE (off/1-5/custom), FILMFI_CUSTOM (strength 0.05-1), FILMFI_NETWORK_RES, FILMFI_MAX_FPS, FILMFI_LOG (log file path),
 //   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1), FILMFI_DOUBLE_FHD (0/1),
 //   FILMFI_FAST_BLEND (0/1), FILMFI_SHOW_KIND (0/1), FILMFI_TINT_CUTS (0/1),
-//   FILMFI_NATIVE_INPUT (0/1), FILMFI_NATIVE_OUTPUT (0/1).
+//   FILMFI_NATIVE_INPUT (0/1), FILMFI_NATIVE_OUTPUT (0/1), FILMFI_CLOCK_SYNC (0/1).
 // The motion network is always IFRNet-L.
 // The filter reads the settings at every playback start, seek and new segment; the property page
 // writes them.
@@ -33,6 +33,7 @@ struct Settings {
     bool tint_cuts = false;    // debugging: the last film frame before every detected cut in red
     bool native_input = true;  // decoded frames as D3D11 textures, if the decoder has them (read at the connection)
     bool native_output = true; // finished frames as D3D11 textures, if the renderer takes them (read at the connection)
+    bool clock_sync = true;    // output frames at the display's measured rate instead of the nominal one (clock_sync.h)
     double custom = 0.6;       // Custom: fixed strength, kCustomMin..kCustomMax
     bool log = false;          // write %LOCALAPPDATA%\FilmFI\filmfi.log
     bool log_pairs = false;    // with log: statistics and decision of every pair

@@ -165,6 +165,30 @@ int main(int argc, char** argv) {
                 else bad += meter.fps() != 0;
             }
         }
+        // The exact rate, times rounded to milliseconds: 23.976 and 24 apart; a seek; a change of the rate.
+        const double film = 24000.0 / 1001, video = 30000.0 / 1001;
+        for (const double want : {12.0, 12.5, 15000.0 / 1001, 15.0, 20.0, film, 24.0, 25.0, video, 30.0, 50.0, 60000.0 / 1001}) {
+            FrameRateMeter meter;
+            for (int i = 0; i < 6000; ++i) {
+                if (i == 700) meter.Seek();
+                const double t = i / want + (i >= 700 ? 100.0 : 0.0);
+                meter.Push(static_cast<int64_t>(std::floor(t * 1000 + 0.5)) * 10'000);
+                bad += meter.exact_fps() != (i < 143 ? 0 : want);
+            }
+        }
+        // An unusual rate: the header's one if the times agree with it, else the measured one
+        for (const double header : {18.0, 24.0, 0.0}) {
+            FrameRateMeter meter;
+            for (int i = 0; i < 6000; ++i) {
+                meter.Push(static_cast<int64_t>(std::floor(i / 18.0 * 1000 + 0.5)) * 10'000);
+                const double fps = meter.exact_fps(header);
+                if (i >= 143) bad += header == 18.0 ? fps != 18.0 : std::fabs(fps / 18.0 - 1) > 4e-4;
+            }
+        }
+        FrameRateMeter meter;
+        double t = 0;
+        for (int i = 0; i < 1000; ++i, t += 1 / (i < 500 ? film : video)) meter.Push(static_cast<int64_t>(std::floor(t * 1000 + 0.5)) * 10'000);
+        bad += meter.exact_fps() != video;
         failed += bad ? 1 : 0;
         ++runs;
         std::printf("blend weights: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
