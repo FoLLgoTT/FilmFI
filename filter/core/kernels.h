@@ -87,11 +87,20 @@ constexpr int kAnchorRows = 80;
 constexpr int kHistBins = 32;
 constexpr int kMotionBins = 1024;
 constexpr float kMotionMax = 0.25f;
+constexpr float kBarLuma = 6.0f / 255.0f;  // luma of black bars at most (compression noise); dark scenes are above
+// Black at the left, right, upper and lower edge in network pixels.
+struct BlackEdges {
+    int left, right, top, bottom;
+};
+constexpr int kNoBars = 1 << 20;  // edges without a measurement yet
 struct PairStatsRaw {
     double raw_sum, warp_sum;
     unsigned int inner;  // pixels in the inner area
     unsigned int hist_a[kHistBins], hist_b[kHistBins];
-    unsigned int motion[kMotionBins];
+    unsigned int motion[kMotionBins];  // motion of the inner area without black bars
+    // Extent of the picture without black bars in either frame, each counted from the opposite edge
+    // (0: nothing brighter than kBarLuma): nw - left bar, right end, nh - upper bar, lower end.
+    int from_left, to_right, from_top, to_bottom;
     double struct_sum;       // structure: sum of window difference x window correlation
     double diff_sum;         // sum of the window differences
     unsigned int struct_n;   // windows with texture
@@ -100,8 +109,9 @@ struct PairStatsRaw {
     int thumb_rows;                              // rows in use
 };
 // Zeroes `out` (device memory) and accumulates the statistics of the pair into it.
+// bars: narrowest black edges of the pairs before (BarHistory), all kNoBars without any.
 void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,
-                     PairStatsRaw* out, cudaStream_t s);
+                     const BlackEdges& bars, PairStatsRaw* out, cudaStream_t s);
 
 // Camera-motion fit (filmvfi/realtime.py, camera_fit): fits a quadratic motion field to the pair's
 // motion v = F_0.5->1 - F_0.5->0 with robust weights (IRLS on a grid of every `step`-th pixel of the

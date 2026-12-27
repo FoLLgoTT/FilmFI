@@ -25,6 +25,7 @@
 #include "frame_download.h"
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -99,6 +100,20 @@ struct PairStats {
 double Anchor(const float* a, const float* b, int width, int rows);
 constexpr double kAnchorRaw = 0.03, kAnchorHist = 0.6, kAnchorStructure = 0.43;
 PairStats FinishPairStats(const PairStatsRaw& raw);
+
+// Narrowest black edges of the last kLength pairs (10 s of film). A dark scene only widens the black, so the
+// narrowest edge is the bar; it does not jump with the brightness of the picture. Bars that appear within a
+// film (changing formats) count after 10 s. Kept across cuts and seeks.
+class BarHistory {
+public:
+    void Push(const PairStatsRaw& raw, const NetGeometry& g);  // the network size may change from pair to pair
+    BlackEdges Get(const NetGeometry& g) const;
+
+private:
+    static constexpr size_t kLength = 240;
+    struct Shares { double left, right, top, bottom; };  // of the width or height
+    std::deque<Shares> pairs_;
+};
 
 // Page-locks ordinary host memory for faster copies; the memory must not share a page with other data
 // and must be unlocked before it is freed. false: not possible (no CUDA, too little memory), copies still work.
@@ -224,6 +239,7 @@ private:
     DeviceBuffer<float> motion_, fm_t_;
     int motion_pair_ = -1;         // pair whose motion is in motion_
     DeviceBuffer<PairStatsRaw> stats_dev_;
+    BarHistory bars_;
     DeviceBuffer<CamState> cam_dev_;
     DeviceBuffer<float> cam_scratch_;
     DeviceBuffer<unsigned char> cam_mask_;

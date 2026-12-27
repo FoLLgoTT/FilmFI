@@ -311,7 +311,7 @@ void FilmCore::PairDone(int a, int b, int pair) {
     if (motion_pair_ == pair) motion_pair_ = -1;
     cam_done_[pair] = false;
     LaunchPairStats(Net(a, p.level).net.get(), Net(b, p.level).net.get(), p.fm05.get(), levels_[p.level].geo,
-                    stats_dev_.get() + pair, stream_);
+                    bars_.Get(levels_[p.level].geo), stats_dev_.get() + pair, stream_);
     FILMFI_CUDA(cudaMemcpyAsync(static_cast<PairStatsRaw*>(stats_host_.get()) + pair, stats_dev_.get() + pair,
                                 sizeof(PairStatsRaw), cudaMemcpyDeviceToHost, stream_));
     FILMFI_CUDA(cudaEventRecord(stats_ready_[pair], stream_));
@@ -345,7 +345,9 @@ PairStats FilmCore::Stats(int pair) {
     if (pair < 0 || pair >= static_cast<int>(pairs_.size()) || pairs_[pair].a < 0)
         throw CoreError("FilmCore: no statistics for this pair");
     FILMFI_CUDA(cudaEventSynchronize(stats_ready_[pair]));
-    return FinishPairStats(static_cast<const PairStatsRaw*>(stats_host_.get())[pair]);
+    const PairStatsRaw& raw = static_cast<const PairStatsRaw*>(stats_host_.get())[pair];
+    bars_.Push(raw, levels_[pairs_[pair].level].geo);
+    return FinishPairStats(raw);
 }
 
 double FilmCore::AnchorAcross(int first, int second) {
@@ -579,6 +581,23 @@ double Anchor(const float* a, const float* b, int width, int rows) {
     return upper < 0 ? all : std::min(all, 1.6 * upper);
 }
 
+void BarHistory::Push(const PairStatsRaw& r, const NetGeometry& g) {
+    const int left = g.nw - r.from_left, right = g.nw - r.to_right, top = g.nh - r.from_top, bottom = g.nh - r.to_bottom;
+    if (std::max(left, right) > g.nw / 4 || std::max(top, bottom) > g.nh / 4) return;  // dark picture, as in Bars (kernels.cu)
+    const double w = g.nw, h = g.nh;
+    pairs_.push_back({left / w, right / w, top / h, bottom / h});
+    if (pairs_.size() > kLength) pairs_.pop_front();
+}
+
+BlackEdges BarHistory::Get(const NetGeometry& g) const {
+    if (pairs_.empty()) return {kNoBars, kNoBars, kNoBars, kNoBars};
+    Shares m = pairs_.front();
+    for (const Shares& p : pairs_)
+        m = {std::min(m.left, p.left), std::min(m.right, p.right), std::min(m.top, p.top), std::min(m.bottom, p.bottom)};
+    auto px = [](double share, int n) { return static_cast<int>(share * n + 0.5); };
+    return {px(m.left, g.nw), px(m.right, g.nw), px(m.top, g.nh), px(m.bottom, g.nh)};
+}
+
 PairStats FinishPairStats(const PairStatsRaw& r) {
     PairStats st;
     const double inner = r.inner ? static_cast<double>(r.inner) : 1.0;
@@ -615,8 +634,10 @@ PairStats FinishPairStats(const PairStatsRaw& r) {
     if ((st.raw_err > kAnchorRaw || st.hist_corr < kAnchorHist) && st.structure < kAnchorStructure)
         st.anchor = Anchor(r.thumb[0], r.thumb[1], kAnchorWidth, r.thumb_rows);
     // Quantiles of the motion from its histogram, linear within a bin.
+    double moving = 0;
+    for (const unsigned int n : r.motion) moving += n;
     auto quantile = [&](double q) {
-        const double target = q * r.inner;
+        const double target = q * moving;
         double cum = 0;
         for (int i = 0; i < kMotionBins; ++i) {
             const double n = r.motion[i];
@@ -625,8 +646,8 @@ PairStats FinishPairStats(const PairStatsRaw& r) {
         }
         return static_cast<double>(kMotionMax);
     };
-    st.motion_p50 = r.inner ? quantile(0.5) : 0.0;
-    st.motion_p95 = r.inner ? quantile(0.95) : 0.0;
+    st.motion_p50 = moving > 0 ? quantile(0.5) : 0.0;
+    st.motion_p95 = moving > 0 ? quantile(0.95) : 0.0;
     return st;
 }
 

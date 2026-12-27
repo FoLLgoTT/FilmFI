@@ -9,6 +9,7 @@ All statistics are computed at network resolution, as the filter would do.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 import torch
@@ -289,8 +290,36 @@ def structure(w0: torch.Tensor, w1: torch.Tensor) -> float:
     return float((d * corr[use].clamp_min(0)).sum() / d.sum().clamp_min(1e-9))
 
 
+BAR_LUMA = 6 / 255   # as kBarLuma in filter/core/kernels.h
+
+
+class BarHistory:
+    """Black bars from the narrowest black edges of the last 240 pairs (as BarHistory in film_core.h and
+    Bars in kernels.cu)."""
+
+    def __init__(self):
+        self.pairs = deque(maxlen=240)
+
+    def push(self, x0: torch.Tensor, x1: torch.Tensor) -> tuple[int, int, int, int]:
+        """Adds a pair and returns the width of the bars: left, right, upper, lower."""
+        nh, nw = x0.shape[-2:]
+        lit = torch.maximum(luma(x0), luma(x1)).reshape(nh, nw) > BAR_LUMA
+        cols, rows = lit.any(0).nonzero().flatten(), lit.any(1).nonzero().flatten()
+        size = (nw, nw, nh, nh)
+        if len(cols):
+            edges = (int(cols[0]), nw - 1 - int(cols[-1]), int(rows[0]), nh - 1 - int(rows[-1]))
+            if all(e <= n // 4 for e, n in zip(edges, size)):   # else a dark picture
+                self.pairs.append(tuple(e / n for e, n in zip(edges, size)))
+        if not self.pairs:
+            return 0, 0, 0, 0
+        left, right, top, bottom = (int(min(e) * n + 0.5) for e, n in zip(zip(*self.pairs), size))
+        if min(left, right) * 50 > nw and min(top, bottom) * 50 > nh:   # all four sides: text on black
+            return 0, 0, 0, 0
+        return left, right, top, bottom
+
+
 def pair_stats(x0: torch.Tensor, x1: torch.Tensor, fmc: torch.Tensor, hist_a: torch.Tensor, hist_b: torch.Tensor,
-               sample: bool = True) -> PairStats:
+               sample: bool = True, bars: BarHistory | None = None) -> PairStats:
     """Statistics of a pair from the network inputs (cropped to nw x nh) and the t = 0.5 flows + mask
     (same crop). sample: estimate the motion quantiles from 200k random pixels (fast); else exact."""
     nh, nw = x0.shape[-2:]
@@ -310,7 +339,8 @@ def pair_stats(x0: torch.Tensor, x1: torch.Tensor, fmc: torch.Tensor, hist_a: to
         thumb = lambda x: F.adaptive_avg_pool2d(luma(x).reshape(1, 1, nh, nw), (rows, 80))[0, 0].cpu().numpy()
         st.anchor = anchor(thumb(x0), thumb(x1))
     st.black_b = float(hist_b[0])
-    mag = (fmc[:, 2:4] - fmc[:, 0:2]).norm(dim=1)[0][inner[2:]].flatten() / nw
+    le, ri, to, bo = (bars or BarHistory()).push(x0, x1)   # black bars stand still and would lower the motion
+    mag = (fmc[:, 2:4] - fmc[:, 0:2]).norm(dim=1)[0][to + bh:nh - bo - bh, le + bw:nw - ri - bw].flatten() / nw
     if sample and mag.numel() > 200_000:
         mag = mag[torch.randperm(mag.numel(), device=mag.device)[:200_000]]
     if mag.numel() > 16_000_000:   # torch.quantile limit
@@ -344,6 +374,7 @@ class RealtimeVFI:
         self.search = search        # with static: small-motion search range (still_search), half-size pixels
         self.temporal = temporal    # temporal consistency with the previous pair (temporal_check)
         self.tstate: dict = {"v": None, "log": []}   # shared between the sets of AdaptiveVFI
+        self.bars = BarHistory()   # shared between the sets of AdaptiveVFI
         self.camera_info: dict = {}
         self.camera_log: list = []
         self.nw, self.nh = self.net.nw, self.net.nh
@@ -363,7 +394,7 @@ class RealtimeVFI:
         x0 = a[1][:, :, : self.nh, : self.nw].float()
         x1 = b[1][:, :, : self.nh, : self.nw].float()
         fmc = fm[:, :, : self.nh, : self.nw]
-        st = pair_stats(x0, x1, fmc, a[3], b[3])
+        st = pair_stats(x0, x1, fmc, a[3], b[3], bars=self.bars)
         st.cut = self.cuts.push(st) if cut is None else cut
         st.jump = cut is None and self.cuts.jump
         if st.cut:
@@ -429,6 +460,7 @@ class AdaptiveVFI:
         self.fuse_log: list = []
         fast.cuts = base.cuts                    # one cut history for the sequence
         fast.tstate = base.tstate                # one motion history
+        fast.bars = base.bars
         self.use_fast = False
         self.calm = 0
         self.log: list[bool] = []

@@ -327,9 +327,47 @@ __device__ __forceinline__ double WarpSum(double v) {
     return v;
 }
 
+__device__ __forceinline__ int WarpMax(int v) {
+    for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_down_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// Extent of the picture without black bars, one thread per pixel of the nw x nh crop.
+__global__ void PictureExtentKernel(const float* a, const float* b, NetGeometry g, PairStatsRaw* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    bool lit = false;
+    if (x < g.nw && y < g.nh) {
+        const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+        const size_t i = static_cast<size_t>(y) * g.pw + x;
+        lit = fmaxf(NetLuma(a, i, plane), NetLuma(b, i, plane)) > kBarLuma;
+    }
+    const int from_left = WarpMax(lit ? g.nw - x : 0), to_right = WarpMax(lit ? x + 1 : 0);
+    const int from_top = WarpMax(lit ? g.nh - y : 0), to_bottom = WarpMax(lit ? y + 1 : 0);
+    if (((threadIdx.y * blockDim.x + threadIdx.x) & 31) == 0 && to_right) {
+        atomicMax(&out->from_left, from_left);
+        atomicMax(&out->to_right, to_right);
+        atomicMax(&out->from_top, from_top);
+        atomicMax(&out->to_bottom, to_bottom);
+    }
+}
+
+// The black bars: the narrowest black edges of this pair and the ones before, each edge on its own, so
+// that nothing is left out that showed a picture. A pair with an edge of more than a quarter is a dark
+// picture and says nothing about bars. Black on all four sides is text on black (credits), no bars; up to
+// 2 % is allowed (black columns at the sides of DVDs).
+__device__ __forceinline__ BlackEdges Bars(const PairStatsRaw* st, BlackEdges e, const NetGeometry& g) {
+    const int left = g.nw - st->from_left, right = g.nw - st->to_right;
+    const int top = g.nh - st->from_top, bottom = g.nh - st->to_bottom;
+    if (max(left, right) <= g.nw / 4 && max(top, bottom) <= g.nh / 4)
+        e = {min(e.left, left), min(e.right, right), min(e.top, top), min(e.bottom, bottom)};
+    if (e.left >= kNoBars || (min(e.left, e.right) * 50 > g.nw && min(e.top, e.bottom) * 50 > g.nh)) return {0, 0, 0, 0};
+    return e;
+}
+
 // One thread per pixel of the nw x nh crop; block histograms in shared memory.
 __global__ void PairStatsKernel(const float* a, const float* b, const float* fm, NetGeometry g, int bw, int bh,
-                                Sampler sx, Sampler sy, PairStatsRaw* out) {
+                                BlackEdges bars, Sampler sx, Sampler sy, PairStatsRaw* out) {
     __shared__ unsigned int ha[kHistBins], hb[kHistBins], hm[kMotionBins];
     const int tid = threadIdx.y * blockDim.x + threadIdx.x;
     const int nthreads = blockDim.x * blockDim.y;
@@ -339,6 +377,8 @@ __global__ void PairStatsKernel(const float* a, const float* b, const float* fm,
 
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    // The motion is measured without black bars: they stand still and would lower its quantiles.
+    const BlackEdges bar = Bars(out, bars, g);
     double raw = 0.0, warp = 0.0;
     unsigned int inner = 0;
     if (x < g.nw && y < g.nh) {
@@ -362,7 +402,8 @@ __global__ void PairStatsKernel(const float* a, const float* b, const float* fm,
             inner = 1;
             const float dx = f1x - f0x, dy = f1y - f0y;
             const float mag = sqrtf(dx * dx + dy * dy) / static_cast<float>(g.nw);
-            atomicAdd(&hm[min(static_cast<int>(mag * (kMotionBins / kMotionMax)), kMotionBins - 1)], 1u);
+            if (x >= bar.left + bw && x < g.nw - bar.right - bw && y >= bar.top + bh && y < g.nh - bar.bottom - bh)
+                atomicAdd(&hm[min(static_cast<int>(mag * (kMotionBins / kMotionMax)), kMotionBins - 1)], 1u);
         }
     }
     raw = WarpSum(raw);
@@ -455,10 +496,11 @@ void LaunchYuvToNet(const YuvFrame& src, const NetGeometry& g, YuvCoeffs c, floa
 }
 
 void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,
-                     PairStatsRaw* out, cudaStream_t s) {
+                     const BlackEdges& bars, PairStatsRaw* out, cudaStream_t s) {
     FILMFI_CUDA(cudaMemsetAsync(out, 0, sizeof(PairStatsRaw), s));
     const int bh = std::max(2, static_cast<int>(0.02 * g.nh)), bw = std::max(2, static_cast<int>(0.02 * g.nw));
-    PairStatsKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, fm05, g, bw, bh,
+    PictureExtentKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, out);
+    PairStatsKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, fm05, g, bw, bh, bars,
                                                                         MakeSampler(g.nw), MakeSampler(g.nh), out);
     const int spacing = std::max(1, (g.nw + 160) / 320);  // window about 4 % of the width
     PairStructureKernel<<<Grid(g.nw / kStructStep + 1, g.nh / kStructStep + 1), dim3(kBlockX, kBlockY), 0, s>>>(

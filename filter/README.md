@@ -364,6 +364,12 @@ brightness: correlation in small windows after warping, weighted by their differ
   the structure is at least 0.3 (water, smoke), or the structure is kept as above (explosions and
   sparks, where single held frames between interpolated ones would stutter) or nearly all is flat; very fast
   motion → even blend (below); otherwise the mode's strength.
+- The motion (median and 95th percentile) is measured without black bars: they stand still and would lower it,
+  so that both reactions to very fast motion, the even blend and the smaller network, would come too rarely. A bar
+  is what stayed black (luma up to 6/255) at an edge during the last 10 s (`BarHistory`), so it does not change with
+  dark scenes. Each edge counts on its own: nothing is left out that showed a picture or subtitles.
+  Pairs with more than a quarter black at an edge are dark pictures and are not used. Black on all four sides is
+  text on black, not bars. The difference, histogram and structure values include the bars.
 - **Even blend on very fast motion** (`FastBlend`): on when the median motion reaches 3 % of the
   width in the first pair of a shot (or after a seek), or 5 % in two pairs in a row within a
   shot; off after 3 pairs in a row below 2 %, and at a cut. Within a shot the threshold is higher
