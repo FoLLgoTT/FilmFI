@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/logo.svg" alt="FilmFI: the name as a film title above a race car speeding away from an explosion on a curved cinema screen" width="320"></p>
+<p align="center"><img src="docs/logo.svg" alt="FilmFI: the name next to a large film reel rolling across a curved cinema screen, trailing a strip of film" width="320"></p>
 
 # FilmFI
 
