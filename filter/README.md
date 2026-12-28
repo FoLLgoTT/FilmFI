@@ -446,8 +446,7 @@ So many places cost much, and in most of the picture they change nothing. `Launc
 tries it first at one luma and one chroma sample per network pixel: the mean of nine places against a
 single place with their mean flow and mask. Only where the two differ by more than 4 code values (10 bit),
 and one network pixel around that, all places are used; the rest takes the single place. Compared with all places
-everywhere, the picture stays the same but for a few code values, and keeps a little more grain. The soft edges
-cost 1.3 to 2.8 ms per 4K output frame (RTX 30 series, network resolution 0.25, two very fast scenes).
+everywhere, the picture stays the same but for a few code values, and keeps a little more grain.
 
 The soft edges do not need the small network: with `AdaptiveResolution` off the same rule
 (`ResolutionSwitch`) still picks the pairs, but they keep the set network.
