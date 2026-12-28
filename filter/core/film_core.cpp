@@ -6,11 +6,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <regex>
+#include <utility>
 #include <vector>
 
 namespace filmfi {
@@ -417,7 +420,46 @@ FilmCore::GrainUse FilmCore::PlanGrain(int pair) {
     return before >= (goes_on && coarse_on_ ? 0.2 : 1.0) * grain_coarse_ ? GrainUse::Coarse : GrainUse::Fine;
 }
 
-// The pair's frames without grain into pic_y_ and pic_uv_. false: too little grain.
+// Strength that the grain reaches in at least `share` of the picture without black, by its steps of brightness: the mean over the
+// picture (GrainStats::level) would hide grain in a small part of it.
+static double GrainReached(const GrainStats& s, double share) {
+    std::array<std::pair<float, unsigned int>, kGrainSteps> steps;
+    double total = 0.0;
+    for (int k = 0; k < kGrainSteps; ++k) {
+        unsigned int n = 0;
+        for (const unsigned int blocks : s.hist[0][k]) n += blocks;
+        steps[k] = {s.variance[k], n};
+        total += n;
+    }
+    std::sort(steps.begin(), steps.end(), std::greater<>());
+    double sum = 0.0;
+    for (const auto& [variance, n] : steps) {
+        sum += n;
+        if (n > 0 && sum >= share * total) return std::sqrt(variance);
+    }
+    return 0.0;  // black
+}
+
+double FilmCore::ChromaGrainLevel() {
+    if (!chroma_measured_) return -1.0;
+    FILMFI_CUDA(cudaEventSynchronize(grain_ready_));
+    const GrainStats* const s = static_cast<const GrainStats*>(grain_host_.get()) + kGrainChromaStats;
+    const auto reached = [s](int i) { return GrainReached(s[i], kGrainChromaShare); };
+    return 0.5 * (std::max)(reached(0) + reached(2), reached(1) + reached(3));
+}
+
+// What to do with the chroma of the next pair to split: many grainy films have hardly any grain there. goes_on: the pair follows
+// the last one. Left alone, it is measured in every fourth pair only.
+GrainChroma FilmCore::PlanChromaGrain(bool goes_on) {
+    const bool plan = goes_on && chroma_measured_ && !coarse_on_;
+    const bool split = !plan || ChromaGrainLevel() >= (chroma_planned_ && chroma_split_ ? 0.75 : 1.0) * grain_chroma_min_;
+    chroma_planned_ = plan;
+    chroma_split_ = split;
+    chroma_skipped_ = !split && chroma_skipped_ < 3 ? chroma_skipped_ + 1 : 0;
+    return split ? GrainChroma::Split : chroma_skipped_ ? GrainChroma::Leave : GrainChroma::Measure;
+}
+
+// The pair's frames without grain into pic_y_ and pic_uv_ (chroma_split_). false: too little grain.
 bool FilmCore::SplitGrain(int pair) {
     if (grain_pair_ == pair) return grain_split_;
     const Pair& p = pairs_[pair];
@@ -427,7 +469,7 @@ bool FilmCore::SplitGrain(int pair) {
     if (!pic_uv_[1].get()) {
         try {
             grain_dev_.Alloc(kGrainStats);
-            grain_host_.Alloc(2 * sizeof(GrainStats));
+            grain_host_.Alloc(kGrainRead * sizeof(GrainStats));
             if (!grain_ready_) FILMFI_CUDA(cudaEventCreateWithFlags(&grain_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
             for (int i = 0; i < 2; ++i) {
                 pic_y_[i].Alloc(out_y_.width_bytes(), out_y_.rows());
@@ -451,20 +493,25 @@ bool FilmCore::SplitGrain(int pair) {
     grain_split_ = use != GrainUse::Little;
     coarse_on_ = use == GrainUse::Coarse;
     // Without grain only every fourth pair is measured, as long as the pairs follow each other.
-    grain_skipped_ = !grain_split_ && p.a == grain_last_ && grain_skipped_ < 3 ? grain_skipped_ + 1 : 0;
+    const bool goes_on = p.a == grain_last_;
+    grain_skipped_ = !grain_split_ && goes_on && grain_skipped_ < 3 ? grain_skipped_ + 1 : 0;
     grain_last_ = p.b;
+    if (!grain_split_) chroma_measured_ = false;
     if (grain_skipped_) {
         grain_pair_ = pair;
         return false;
     }
     const YuvFrame a = slots_.at(p.a).frame(), b = slots_.at(p.b).frame();
+    const GrainChroma colour = grain_split_ ? PlanChromaGrain(goes_on) : GrainChroma::Leave;  // waits for the last measurement, before the next one
     LaunchGrainStats(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), grain_maps_.get(), !grain_split_, render_);
-    FILMFI_CUDA(cudaMemcpyAsync(grain_host_.get(), grain_dev_.get(), 2 * sizeof(GrainStats), cudaMemcpyDeviceToHost, render_));
+    if (grain_split_) {
+        LaunchSplitGrain(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), grain_maps_.get(), coarse_on_, colour, Frame(pic_y_[0], pic_uv_[0]),
+                         Frame(pic_y_[1], pic_uv_[1]), render_);
+        chroma_measured_ = chroma_measured_ || colour != GrainChroma::Leave;
+    }
+    FILMFI_CUDA(cudaMemcpyAsync(grain_host_.get(), grain_dev_.get(), kGrainRead * sizeof(GrainStats), cudaMemcpyDeviceToHost, render_));
     FILMFI_CUDA(cudaEventRecord(grain_ready_, render_));
     grain_measured_ = true;
-    if (grain_split_)
-        LaunchSplitGrain(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), grain_maps_.get(), coarse_on_, Frame(pic_y_[0], pic_uv_[0]),
-                         Frame(pic_y_[1], pic_uv_[1]), render_);
     grain_pair_ = pair;
     return grain_split_;
 }
@@ -490,8 +537,14 @@ void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, 
     if (grain_ && t < 1.0 && SplitGrain(pair)) {
         const double n = std::sqrt((1.0 - t) * (1.0 - t) + t * t);  // two patterns mixed keep their strength
         grain = {a, b, static_cast<float>((1.0 - t) / n), static_cast<float>(t / n)};
-        a = Frame(pic_y_[0], pic_uv_[0]);
-        b = Frame(pic_y_[1], pic_uv_[1]);
+        const auto picture = [this](YuvFrame f, int i) {
+            const YuvFrame pic = Frame(pic_y_[i], pic_uv_[i]);
+            f.y = pic.y, f.y_pitch = pic.y_pitch;
+            if (chroma_split_) f.uv = pic.uv, f.uv_pitch = pic.uv_pitch;  // else the frame's own: no grain to add
+            return f;
+        };
+        a = picture(a, 0);
+        b = picture(b, 1);
     }
     float* mean = nullptr;
     if (soft != SoftEdges::Off) {

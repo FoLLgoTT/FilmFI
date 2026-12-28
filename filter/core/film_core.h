@@ -188,12 +188,14 @@ public:
     // than `least`; then only every fourth pair is measured.
     // The second round for coarse noise comes in if it was at least `coarse`. In pairs that follow each other what is on stays
     // on for less: the split down to 0.75 of `least`, the second round down to a fifth of `coarse` (fades).
+    // Chroma is split only if its grain is at least `chroma` (on: down to 0.75 of it), and always in the first pair after a gap.
     // Without enough video memory for it, frames are made as without the option (GrainError).
-    void SetGrain(bool on, double least = kGrainMin, double coarse = kGrainCoarse) {
-        if (grain_ == on && grain_min_ == least && grain_coarse_ == coarse) return;
+    void SetGrain(bool on, double least = kGrainMin, double coarse = kGrainCoarse, double chroma = kGrainChromaMin) {
+        if (grain_ == on && grain_min_ == least && grain_coarse_ == coarse && grain_chroma_min_ == chroma) return;
         grain_ = on;
         grain_min_ = least;
         grain_coarse_ = coarse;
+        grain_chroma_min_ = chroma;
         coarse_on_ = false;
         grain_pair_ = -1;
         grain_error_.clear();
@@ -202,6 +204,10 @@ public:
     bool test_fail_grain = false;  // tests: its memory cannot be had
     // Strength of the grain in the last pair rendered with SetGrain (standard deviation, picture 0..1), or -1.
     double GrainLevel();
+    // Grain in the chroma where it was measured last in this shot (the stronger one of Cb and Cr; what it reaches in at least
+    // kGrainChromaShare of the picture), or -1, and whether the last pair's was split.
+    double ChromaGrainLevel();
+    bool ChromaGrainSplit() const { return grain_split_ && chroma_split_; }
     // What SetGrain does with this pair (Synthesize with t below 1): too little grain, one round, or two for coarse noise.
     enum class GrainUse { Little, Fine, Coarse };
     GrainUse PlanGrain(int pair);
@@ -220,11 +226,13 @@ public:
 
     static constexpr int kNetSlots = 3;
     static constexpr double kGrainMin = 0.8 / 255.0;
+    static constexpr double kGrainChromaMin = 0.5 / 255.0, kGrainChromaShare = 0.05;
     static constexpr double kGrainCoarse = 6.5 / 255.0;  // noise like TV static, more than in grainy films: costs time and a little detail
 
 private:
     void SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, int later, SoftEdges soft);
     bool SplitGrain(int pair);
+    GrainChroma PlanChromaGrain(bool goes_on);
     struct Slot {
         DevicePlane y, uv;
         YuvFrame frame() const;
@@ -285,16 +293,20 @@ private:
     DevicePlane mix_y_, mix_uv_;   // the moved earlier frame of a Blend
     // Film grain: only of the pair rendered last. The memory is taken at the first use.
     bool grain_ = false;
-    double grain_min_ = kGrainMin, grain_coarse_ = kGrainCoarse;
+    double grain_min_ = kGrainMin, grain_coarse_ = kGrainCoarse, grain_chroma_min_ = kGrainChromaMin;
     bool coarse_on_ = false;       // second round for the last pair
     int grain_last_ = -1;          // its second frame (slot)
     int grain_pair_ = -1;          // pair in pic_y_, pic_uv_
     bool grain_split_ = false;     // false: grain_pair_ has too little grain
     int grain_skipped_ = 0;        // pairs without a measurement up to grain_pair_
     bool grain_measured_ = false;  // grain_host_ holds (or gets, grain_ready_) a measurement
+    bool chroma_split_ = false;    // pic_uv_ holds the chroma of grain_pair_
+    bool chroma_planned_ = false;  // that came from a measurement, not from a gap
+    bool chroma_measured_ = false; // the chroma in grain_host_ is of this shot
+    int chroma_skipped_ = 0;       // as grain_skipped_
     DeviceBuffer<float> grain_maps_;
     DeviceBuffer<GrainStats> grain_dev_;
-    PinnedBuffer grain_host_;      // two GrainStats
+    PinnedBuffer grain_host_;      // kGrainRead GrainStats
     cudaEvent_t grain_ready_ = nullptr;
     std::string grain_error_;      // its memory could not be had: left out until SetGrain changes something
     DevicePlane pic_y_[2], pic_uv_[2];  // the pair's frames without grain

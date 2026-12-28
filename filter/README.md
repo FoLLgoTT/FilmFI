@@ -507,11 +507,17 @@ the pair before was at least 6.5 / 255 (grainy films are below), a second round 
 result, and its grain is taken out bilinearly. When such noise fades out, the second round stays until 1.3 / 255, as long as the pairs
 follow each other without a cut.
 
+Many grainy films have hardly any grain in the chroma. If it was weaker than 0.5 / 255 in the pair before (the stronger one of Cb
+and Cr; what it reaches in the 5 % of the picture with the strongest, by the steps of brightness, so that grain in a small lit part
+counts), only the luma is split, the chroma is interpolated as without the option, and its grain is measured in every fourth pair
+only. Once split, it stays so down to 0.375 / 255. The first pair after a cut or a seek is always split completely, and so is noise in
+the second round.
+
 If the grain of the last pair measured was weaker than 0.8 / 255 (standard deviation in the luma), the split is left out, and only
 every fourth pair is measured, or at once after a cut or a seek. Within a shot the split stays on
 down to 0.6 / 255, so that weak grain does not change to and fro. Its memory is taken at the first use; if there is too little
 video memory, interpolation goes on without the split. Source frames shown as they are, also those carried on after a cut, are not touched. The pair log says `grain` with
-the strength.
+the strength, and `chroma` with that of the chroma and whether it was separated.
 
 ### Robustness
 

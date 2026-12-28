@@ -862,13 +862,13 @@ struct GrainPlane {
     int channels = 1;
     int w = 0, h = 0;
     enum Kind { kNv12, kP010, kFloat } kind = kFloat;
-    float zero = 0.0f, range = 1.0f;
+    float zero = 0.0f, range = 1.0f, per_range = 1.0f;  // per_range: 1 / range
 
     __device__ __forceinline__ float at(int x, int y, int c) const {
         const char* row = Row(p, pitch, y);
         const int i = x * channels + c;
         if (kind == kFloat) return reinterpret_cast<const float*>(row)[i];
-        return ((kind == kNv12 ? 4.0f : 1.0f) * Load(row, i, kind == kNv12) - zero) / range;
+        return ((kind == kNv12 ? 4.0f : 1.0f) * Load(row, i, kind == kNv12) - zero) * per_range;
     }
     __device__ __forceinline__ float at(const Taps& t, int c) const {
         float v = at(t.x0, t.y0, c) * t.nw;
@@ -908,8 +908,8 @@ struct MapTaps {
     float k00, k01, k10, k11;
 
     __device__ __forceinline__ MapTaps(const GrainGeometry& gg, float x, float y) {
-        const float fx = fminf(fmaxf((x + 0.5f) / gg.block - 0.5f, 0.0f), static_cast<float>(gg.bw - 1));
-        const float fy = fminf(fmaxf((y + 0.5f) / gg.block - 0.5f, 0.0f), static_cast<float>(gg.bh - 1));
+        const float fx = fminf(fmaxf((x + 0.5f) * gg.per_block - 0.5f, 0.0f), static_cast<float>(gg.bw - 1));
+        const float fy = fminf(fmaxf((y + 0.5f) * gg.per_block - 0.5f, 0.0f), static_cast<float>(gg.bh - 1));
         const int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy), x1 = min(x0 + 1, gg.bw - 1), y1 = min(y0 + 1, gg.bh - 1);
         const float wx = fx - x0, wy = fy - y0;
         const size_t upper = static_cast<size_t>(y0) * gg.bw, lower = static_cast<size_t>(y1) * gg.bw;
@@ -1229,11 +1229,12 @@ __host__ GrainPlane PlaneOf(const YuvFrame& f, const NetGeometry& g, bool chroma
     p.kind = g.nv12 ? GrainPlane::kNv12 : GrainPlane::kP010;
     p.zero = chroma ? 512.0f : 502.0f;
     p.range = chroma ? 896.0f : 876.0f;
+    p.per_range = 1.0f / p.range;
     return p;
 }
 
 __host__ GrainGeometry BlocksOf(const GrainPlane& p, int block) {
-    return {block, (p.w + block - 1) / block, (p.h + block - 1) / block};
+    return {block, (p.w + block - 1) / block, (p.h + block - 1) / block, 1.0f / block};
 }
 
 // Blocks of a plane to network pixels. scale: luma pixels per pixel of the plane.
@@ -1339,6 +1340,7 @@ GrainGeometry MakeGrainGeometry(const NetGeometry& g) {
     gg.block = std::max(1, (4 * g.width + 960) / 1920 / 2);
     gg.bw = (g.width + gg.block - 1) / gg.block;
     gg.bh = (g.height + gg.block - 1) / gg.block;
+    gg.per_block = 1.0f / gg.block;
     return gg;
 }
 
@@ -1351,18 +1353,19 @@ void LaunchGrainStats(const YuvFrame& a, const YuvFrame& b, const float* fm05, c
 }
 
 void LaunchSplitGrain(const YuvFrame& a, const YuvFrame& b, const float* fm05, const NetGeometry& g, const GrainGeometry& gg,
-                      GrainStats* stats, float* scratch, bool coarse, const YuvFrame& out_a, const YuvFrame& out_b, cudaStream_t s) {
+                      GrainStats* stats, float* scratch, bool coarse, GrainChroma colour, const YuvFrame& out_a, const YuvFrame& out_b, cudaStream_t s) {
     const GrainScratch m{reinterpret_cast<float4*>(scratch), gg.blocks()};
-    GrainStats* const other = stats + 2;  // the caller reads the first two
     const GrainPlane luma[2] = {PlaneOf(a, g, false), PlaneOf(b, g, false)}, chroma[2] = {PlaneOf(a, g, true), PlaneOf(b, g, true)};
     const GrainPlane out_luma[2] = {PlaneOf(out_a, g, false), PlaneOf(out_b, g, false)};
     const GrainPlane out_chroma[2] = {PlaneOf(out_a, g, true), PlaneOf(out_b, g, true)};
     PlaneSplit<1>(luma, out_luma, gg, false, 1, g, m, s);
     const GrainGeometry cg = BlocksOf(chroma[0], gg.block);
-    PlaneStats<2>(chroma, cg, &gg, 2, fm05, g, other, m, false, s);
+    if (colour != GrainChroma::Leave) PlaneStats<2>(chroma, cg, &gg, 2, fm05, g, stats + kGrainChromaStats, m, colour == GrainChroma::Measure, s);
+    if (colour != GrainChroma::Split) return;
     PlaneSplit<2>(chroma, out_chroma, cg, false, 2, g, m, s);
     if (!coarse) return;
     GrainGeometry coarse_luma;
+    GrainStats* const other = stats + kGrainRead;
     PlaneCoarse<1>(out_luma, gg, &coarse_luma, fm05, g, other, m, s);
     PlaneCoarse<2>(out_chroma, gg, &coarse_luma, fm05, g, other, m, s);
 }

@@ -147,7 +147,7 @@ where it is on the screen, and is mixed so that it keeps its strength:
 
 - **What counts as grain:** FilmFI measures the strength of the grain for every pair of film frames, separately for dark and bright
   parts. Fine structure that moves along with the picture is detail, not grain, and is interpolated as usual.
-- **Colour grain** is treated the same way, except where the motion is very fast.
+- **Colour grain** is treated the same way, except where it is very weak or the motion is very fast.
 - **Very strong noise** also has coarse blotches. A second round separates those too.
 - **Hardly any grain:** the picture is interpolated as without the option.
 

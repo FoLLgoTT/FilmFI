@@ -771,7 +771,10 @@ void Interpolator::CheckGrain() {
 void Interpolator::LogGrain(int64_t pair) {
     if (!log_pairs_ || !keep_grain_ || grain_off_ || grain_logged_ == pair) return;
     grain_logged_ = pair;
-    Log("pair %lld: grain %.2f / 255", static_cast<long long>(pair), 255.0 * core_->GrainLevel());
+    const double level = 255.0 * core_->GrainLevel(), chroma = core_->ChromaGrainLevel();
+    if (chroma < 0.0) Log("pair %lld: grain %.2f / 255", static_cast<long long>(pair), level);
+    else Log("pair %lld: grain %.2f / 255, chroma %.2f (%s)", static_cast<long long>(pair), level, 255.0 * chroma,
+             core_->ChromaGrainSplit() ? "separated" : "left as it is");
 }
 
 bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst, double ta, double tb) {

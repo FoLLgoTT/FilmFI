@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -532,6 +533,85 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Weak grain in the chroma: left alone in pairs that follow each other, with the luma as always.
+        if (!pairs.empty() && fs::exists(pairs[0] / "grain_t0.20.p010")) {
+            const fs::path& dir = pairs[0];
+            const std::vector<uint16_t> frames[2] = {ReadBin<uint16_t>(dir / "a.p010", frame), ReadBin<uint16_t>(dir / "b.p010", frame)};
+            const auto flow = ReadBin<float>(dir / "fm05.f32", 5 * plane);
+            CoreConfig more = cfg;
+            more.slots = 4;
+            FilmCore c;
+            c.Init(more, nullptr);
+            int last = 0;
+            const auto upload = [&](int slot) {
+                const auto& f = frames[slot % 2];
+                c.Upload(slot, f.data(), pitch, f.data() + luma, pitch);
+                c.Prepare(slot);
+            };
+            const auto render = [&](bool on, double chroma) {
+                c.SetGrain(on, 0.0, 1.0, chroma);
+                c.Synthesize(0, 0.2);
+                c.Download(out.data(), pitch, out.data() + luma, pitch);
+                return out;
+            };
+            const auto next = [&](double chroma) {  // the pair after the last one
+                const int to = (last + 1) % 4;
+                upload(to);
+                c.SetPairFlow(last, to, flow.data());
+                last = to;
+                render(true, chroma);
+                return c.ChromaGrainSplit();
+            };
+            upload(0);
+            bool pass = next(1.0) && ComparePlanes(out, ReadBin<uint16_t>(dir / "grain_t0.20.p010", frame), luma).psnr >= 60.0;  // a gap before it
+            pass &= !next(1.0);
+            const std::vector<uint16_t> left = out, plain = render(false, 1.0), split = render(true, 1.0);  // the last one: a gap
+            pass &= c.ChromaGrainSplit() && std::equal(left.begin(), left.begin() + luma, split.begin()) &&
+                    std::equal(left.begin() + luma, left.end(), plain.begin() + luma);
+            // Within a shot: on stays on for a little less, off stays off, and it comes back with enough grain.
+            pass &= next(0.0);
+            const double level = c.ChromaGrainLevel();
+            bool weak = true;
+            if (level > 1e-4) {
+                weak = next(level / 0.9) && !next(1.0);
+                for (int i = 0; i < 5; ++i) weak &= !next(c.ChromaGrainLevel() / 0.9);  // measured anew in between
+                weak &= next(c.ChromaGrainLevel() / 1.1);
+            }
+            ok &= pass && weak;
+            std::printf("weak grain in the chroma left alone %s, limits %s (%.2f / 255)\n", pass ? "ok" : "FAIL", weak ? "ok" : "FAIL", 255 * level);
+        }
+
+        // Chroma with grain only in a lit tenth of the picture: weak on the mean, but separated.
+        {
+            CoreConfig more = cfg;
+            more.slots = 4;
+            FilmCore c;
+            c.Init(more, nullptr);
+            std::mt19937 random(1);
+            std::normal_distribution<float> noise(0.0f, 3.0f * 4.0f);  // 10 bits
+            bool pass = true;
+            for (const bool grainy : {true, false}) {
+                for (int slot = 0; slot < 3; ++slot) {
+                    std::vector<uint16_t> f(frame, 512 << 6);
+                    for (size_t i = 0; i < luma; ++i) f[i] = static_cast<uint16_t>((i % W < W / 10 ? 700 : 200) << 6);
+                    if (grainy)
+                        for (size_t i = luma; i < frame; ++i)
+                            if ((i - luma) % W < W / 10) f[i] = static_cast<uint16_t>(std::lround(512.0f + noise(random)) << 6);
+                    c.Upload(slot, f.data(), pitch, f.data() + luma, pitch);
+                    c.Prepare(slot);
+                    if (slot) {
+                        c.SetPairFlow(slot - 1, slot, std::vector<float>(5 * plane, 0.0f).data());
+                        c.SetGrain(true, 0.0, 1.0);
+                        c.Synthesize(0, 0.5);
+                    }
+                }
+                pass &= c.ChromaGrainSplit() == grainy;
+                std::printf("chroma grain %s: %.2f / 255  %s\n", grainy ? "in a tenth of the picture" : "nowhere", 255 * c.ChromaGrainLevel(),
+                            c.ChromaGrainSplit() == grainy ? "ok" : "FAIL");
+            }
+            ok &= pass;
+        }
+
         // Film grain with 8-bit frames (NV12), where the source has no more than 8 bits: the same but for the rounding.
         for (const fs::path& dir : pairs) {
             auto a = ReadBin<uint16_t>(dir / "a.p010", frame), b = ReadBin<uint16_t>(dir / "b.p010", frame);
@@ -640,7 +720,7 @@ int main(int argc, char** argv) {
                 for (double t : {0.4, 0.8}) core.Synthesize(0, t, -1, 0, SoftEdges::Borders);
                 core.Sync();
                 const auto e2 = Clock::now();
-                core.SetGrain(true, 0.0, 1.0);
+                core.SetGrain(true, 0.0, 1.0, 0.0);
                 for (double t : {0.4, 0.8}) core.Synthesize(0, t);
                 core.Sync();
                 const auto e3 = Clock::now();
@@ -661,6 +741,18 @@ int main(int argc, char** argv) {
                     t_down += down;
                 }
             }
+            // Pairs that follow each other, without the split of the chroma.
+            double t_luma = 0;
+            core.SetGrain(true, 0.0, 1.0, 1.0);
+            for (int i = 0; i < bench + 3; ++i) {
+                core.Analyze(i % 3, (i + 1) % 3);
+                core.Sync();
+                const auto c0 = Clock::now();
+                for (double t : {0.4, 0.8}) core.Synthesize(0, t);
+                core.Sync();
+                if (i >= 3) t_luma += Ms(c0, Clock::now());
+            }
+            core.SetGrain(false);
             const double nb = bench;
             const double total = (t_up + t_prep + t_flow + t_syn + t_down) / nb;
             std::printf("timing per source frame (24 -> 60, 2 new frames), mean of %d:\n", bench);
@@ -669,7 +761,8 @@ int main(int argc, char** argv) {
                         t_up / nb, t_prep / nb, t_flow / nb, t_syn / nb, t_down / nb);
             std::printf("  2x derive+warp with soft edges (very fast motion) %.2f ms, only where two motions meet %.2f ms\n", t_soft / nb,
                         t_borders / nb);
-            std::printf("  2x derive+warp with film grain kept in place %.2f ms, coarse noise too %.2f ms\n", t_grain / nb, t_coarse / nb);
+            std::printf("  2x derive+warp with film grain kept in place %.2f ms, in the luma only %.2f ms, coarse noise too %.2f ms\n",
+                        t_grain / nb, t_luma / nb, t_coarse / nb);
             std::printf("  total %.2f ms of 41.7 ms (%.0f %%)\n", total, 100 * total / 41.7);
         }
 

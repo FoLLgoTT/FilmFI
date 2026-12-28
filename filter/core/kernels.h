@@ -84,6 +84,7 @@ void LaunchSoftFlowMask(const YuvFrame& a, const YuvFrame& b, const float* fm, c
 // Statistics on blocks of `block` pixels of the luma or chroma plane: 4 in 4K, 2 in FHD.
 struct GrainGeometry {
     int block = 1, bw = 0, bh = 0;  // bw x bh blocks
+    float per_block = 1.0f;         // 1 / block
     size_t blocks() const { return static_cast<size_t>(bw) * bh; }
 };
 GrainGeometry MakeGrainGeometry(const NetGeometry& g);  // of the luma
@@ -95,7 +96,8 @@ struct GrainStats {
     float variance[kGrainSteps];    // of the grain, picture 0..1
     float level;                    // its standard deviation, mean over the picture
 };
-constexpr int kGrainStats = 6;      // number of them for the launches: luma of both frames, and four in use for the other planes
+// Order of them for the launches: luma of both frames, Cb and Cr of the first, of the second, and four in use for the second round.
+constexpr int kGrainChromaStats = 2, kGrainRead = 6, kGrainStats = 10;  // kGrainRead: results for the caller
 // Floats of the scratch memory for both launches.
 size_t GrainScratchFloats(const GrainGeometry& gg);
 // Grain in the luma of the pair's frames (first: 0, second: 1) by brightness into stats[0] and [1], and the maps that
@@ -105,8 +107,10 @@ void LaunchGrainStats(const YuvFrame& a, const YuvFrame& b, const float* fm05, c
 // Both frames without grain (P010 keeps 6 more bits than the frame). fm05: flows + mask at t = 0.5; detail that both frames
 // have in common along the motion is no grain. grain = frame - result. coarse: a second round with the block means, for noise
 // with large blobs.
+// colour: chroma split too, only measured (its stats), or left alone. out_a.uv and out_b.uv are written only if split; coarse needs that.
+enum class GrainChroma { Split, Measure, Leave };
 void LaunchSplitGrain(const YuvFrame& a, const YuvFrame& b, const float* fm05, const NetGeometry& g, const GrainGeometry& gg,
-                      GrainStats* stats, float* scratch, bool coarse, const YuvFrame& out_a, const YuvFrame& out_b, cudaStream_t s);
+                      GrainStats* stats, float* scratch, bool coarse, GrainChroma colour, const YuvFrame& out_a, const YuvFrame& out_b, cudaStream_t s);
 
 // Transfer function of the samples, for blending in linear light.
 enum class Curve { Gamma, PQ, HLG };
