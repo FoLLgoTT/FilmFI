@@ -237,7 +237,7 @@ files with everything the filter needs; you can also build it and export the net
 
 ## How it works
 
-<p align="center"><img src="docs/processing.svg" alt="Processing: every source frame goes into the GPU core and is converted and encoded; every pair gets a motion field, statistics and a camera-motion fit; every output frame is a warped and blended frame, a source frame moved on with the last motion, an even blend or a source frame" width="860"></p>
+<p align="center"><img src="docs/processing.svg" alt="Processing: every source frame goes into the GPU core and is converted and encoded; every pair gets a motion field, statistics and a camera-motion fit; every output frame is a warped and blended frame, a source frame moved on with the last motion, or a source frame; in fast scenes only some of the frames are interpolated" width="860"></p>
 
 For every pair of source frames FilmFI:
 
@@ -245,13 +245,14 @@ For every pair of source frames FilmFI:
    converts them to the network's input size (by default 960 pixels wide);
 2. runs IFRNet-L through TensorRT for RTX once, at the middle of the pair, giving a motion field and a
    blend mask; the frames at other times reuse it;
-3. computes pair statistics (motion, match error, picture change) that drive the cut detection,
-   the blend of film frames on very fast motion and the choice of network resolution, and fits the
-   camera motion so that pans stay steady;
+3. computes pair statistics (motion, match error, picture change) that detect cuts
+   and find [fast scenes](#fast-scenes), and fits the camera motion so that pans stay steady;
 4. for every output frame in the pair, warps both source frames to the frame's time, scaled by
    the strength, and blends them, at full resolution, in the source's colour format. At a cut, a flash or where
    the motion is unclear, it moves the earlier source frame on with the last known motion instead
-   (see [Cuts and flashes](#cuts-and-flashes)).
+   (see [Cuts and flashes](#cuts-and-flashes)). In fast scenes the borders of moving objects are softened, and
+   by default only about half of the frames are interpolated; the others are film frames
+   (see [Fast scenes](#fast-scenes)).
 
 The output rate is the display's refresh rate, divided down to the set maximum (60 fps by
 default) so that every output frame is shown for the same number of refreshes:
