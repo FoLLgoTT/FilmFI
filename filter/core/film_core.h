@@ -172,12 +172,12 @@ public:
     // t > 1: the pair's motion continued past its second frame. With `later`, the frame slot `frame` is moved on
     // instead, which is `later` source frames after the pair's second one (t > 1 + later).
     // soft: soft edges where two motions meet (LaunchWarpYuv).
-    void Synthesize(int pair, double t, int frame = -1, int later = 0, bool soft = false);
+    void Synthesize(int pair, double t, int frame = -1, int later = 0, SoftEdges soft = SoftEdges::Off);
     // The pair's two source frames blended without motion, w = share of the later one, into the
     // output buffer (see LaunchBlendYuv).
     // ta, tb: the earlier frame moved on to time ta and the later one back to tb first (0 and 1: as they are), with
     // soft edges as in Synthesize.
-    void Blend(int pair, double w, Curve curve, double ta = 0.0, double tb = 1.0, bool soft = false);
+    void Blend(int pair, double w, Curve curve, double ta = 0.0, double tb = 1.0, SoftEdges soft = SoftEdges::Off);
     // The output buffer (-1) or a source frame tinted red, into the output buffer.
     void Tint(int slot);
     // Copies the output buffer, or a source frame, to the host and waits for the render stream.
@@ -194,7 +194,7 @@ public:
     static constexpr int kNetSlots = 3;
 
 private:
-    void SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, int later, bool soft);
+    void SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, int later, SoftEdges soft);
     struct Slot {
         DevicePlane y, uv;
         YuvFrame frame() const;

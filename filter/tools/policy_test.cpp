@@ -137,6 +137,28 @@ int main(int argc, char** argv) {
                     bad ? "FAIL" : "ok");
     }
     {
+        // Soft edges where two motions meet (share 0): a fast object counts however little of the picture moves.
+        struct Step { double m; double ratio; bool cut; bool soft; };
+        const Step steps[] = {{0.020, 0.07, false, false}, {0.080, 0.02, false, true}, {0.017, 0.07, false, true},
+                              {0.017, 0.07, false, true},  {0.017, 0.07, false, true}, {0.017, 0.07, false, false},
+                              {0.040, 0.0, true, false},   {0.040, 0.0, false, true},  {0.040, 0.8, false, true}};
+        ResolutionSwitch sw(0.0);
+        int bad = 0;
+        for (const Step& s : steps) {
+            PairStats st;
+            st.motion_p95 = s.m;
+            st.motion_p50 = s.m * s.ratio;
+            bool soft = sw.fast();
+            soft |= sw.Retry(st, s.cut);
+            sw.Push(st, s.cut);
+            bad += soft != s.soft;
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("soft edges of fast objects: %zu steps, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad,
+                    bad ? "FAIL" : "ok");
+    }
+    {
         // Cadence of the blend: 24 -> 60 is A A 75%B | B 25%C; whole ratios repeat the film frames.
         struct Case { double source, output; std::vector<double> phases, want; };
         const Case cases[] = {{24, 60, {0.0, 0.4, 0.8, 0.2, 0.6}, {0, 0, 0.75, 0, 0.25}},

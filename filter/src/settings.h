@@ -28,7 +28,7 @@ struct Settings {
     double network_res = 0.25; // network size relative to UHD, or to FHD for FHD and smaller: 0.5, 0.375, 0.25 or 0.1875
     bool double_fhd = true;    // twice network_res for FHD and smaller: the same network as UHD
     bool adaptive_res = false; // very fast motion at kFastNetworkRes: fewer smears, but parts of objects flicker; see ResolutionSwitch
-    bool soft_edges = true;    // edges between two motions are softened on very fast motion (ResolutionSwitch; also
+    bool soft_edges = true;    // edges between two motions are softened on fast motion (ResolutionSwitch; also
                                // without adaptive_res)
     double max_fps = 60.0;     // cap of the output rate: kMaxFpsChoices (the refresh rate divided by the smallest
                                // integer that keeps it at or below the cap, see CapRate)

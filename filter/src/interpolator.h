@@ -169,6 +169,7 @@ private:
     ShotPolicy policy_;
     CutDetector cuts_;
     ResolutionSwitch switch_;         // very fast motion: network set of the next pair, soft edges
+    ResolutionSwitch border_switch_{0.0};  // fast motion in any part of the picture: soft edges where two motions meet
     double fast_res_ = 0;
     std::atomic<uint64_t> pair_count_{0}, fast_count_{0};
     bool log_pairs_ = false;          // FILMFI_LOG_PAIRS: statistics and decision of every pair
@@ -218,7 +219,7 @@ private:
     };
     uint64_t frame_seq_[kFrameSlots] = {};
     bool frame_valid_[kFrameSlots] = {};
-    bool pair_fast_[kPairSlots] = {};  // pair of very fast motion (switch_)
+    SoftEdges pair_soft_[kPairSlots] = {};  // All: very fast motion (switch_), Borders: only parts move fast (border_switch_)
     std::vector<PairInfo> pairs_;     // not yet released, in order
     int next_frame_ = 0;
     int last_frame_ = -1;             // slot of the last pushed frame (-1: none since Reset)

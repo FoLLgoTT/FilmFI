@@ -278,9 +278,8 @@ def _read(p: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             + (p[:, :, y1, x0] * (1 - fx) + p[:, :, y1, x1] * fx) * fy)
 
 
-def soft_reach(fm: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
-    """Reach of the soft edges per network pixel: lo where the motion is even, hi where it jumps (range of the flows
-    within hi network pixels, from 0.5 to 3 % of the width)."""
+def _flow_range(fm: torch.Tensor, hi: float) -> torch.Tensor:
+    """Range of the flows within hi network pixels, as share of the width."""
     nh, nw = fm.shape[2:]
     xs, ys = torch.arange(nw, device=fm.device), torch.arange(nh, device=fm.device)
     top, low = None, None
@@ -291,16 +290,30 @@ def soft_reach(fm: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
             v = fm[:, :4][:, :, (ys + round(0.5 * j * hi)).clamp(0, nh - 1)][:, :, :, (xs + round(0.5 * i * hi)).clamp(0, nw - 1)]
             top = v if top is None else torch.maximum(top, v)
             low = v if low is None else torch.minimum(low, v)
-    z = smoothstep((top - low).amax(1, True) / nw, 0.005, 0.03)
+    return (top - low).amax(1, True) / nw
+
+
+def soft_reach(fm: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    """Reach of the soft edges per network pixel: lo where the motion is even, hi where it jumps (range of the flows
+    within hi network pixels, from 0.5 to 3 % of the width)."""
+    z = smoothstep(_flow_range(fm, hi), 0.005, 0.03)
     return lo + (hi - lo) * F.avg_pool2d(F.pad(z, (2,) * 4, mode="replicate"), 5, 1)
 
 
+def soft_weight(fm: torch.Tensor, hi: float) -> torch.Tensor:
+    """Weight of the soft edges per network pixel when they are used only where two motions meet: 0 where the motion is
+    even, 1 where the flows within hi network pixels differ by 1.2 % of the width (from 0.3 % on)."""
+    z = smoothstep(_flow_range(fm, hi), 0.003, 0.012)
+    return F.avg_pool2d(F.pad(z, (2,) * 4, mode="replicate"), 5, 1)
+
+
 def warp_soft(img0: torch.Tensor, img1: torch.Tensor, fm: torch.Tensor, nw: int, nh: int, scale: float,
-              wide: bool = True) -> torch.Tensor:
+              wide: bool = True, borders: bool = False) -> torch.Tensor:
     """Warp and blend with soft edges where two motions meet: weighted mean over the flows + masks at SOFT_PLACES, where the
     motion jumps at SOFT_WIDE (27 Dec 2026; used for very fast motion). The places reach 0.21 % of the width far, up to
     0.42 % where the motion jumps, and at least 2 network pixels. scale: network pixel -> pixel of the images; wide False: only
-    SOFT_PLACES (chroma, where fine edges do not show). The filter
+    SOFT_PLACES (chroma, where fine edges do not show). borders: only where two motions meet (soft_weight), the rest as
+    without soft edges (28 Dec 2026; used for fast objects in front of a calm picture). The filter
     takes a single place where that shows nearly the same (LaunchSoftFlowMask)."""
     h, w = img0.shape[2:]
     fm = fm[:, :, :nh, :nw].float()
@@ -319,8 +332,13 @@ def warp_soft(img0: torch.Tensor, img1: torch.Tensor, fm: torch.Tensor, nw: int,
     if hi > lo:
         reach = _read(soft_reach(fm, lo, hi), x, y)[0, 0]
         nine = mean(SOFT_PLACES, 0.5 * reach)
-        return torch.where(reach > 1.25 * lo, mean(SOFT_WIDE, reach), nine) if wide else nine
-    return mean(SOFT_PLACES, 0.5 * lo)
+        out = torch.where(reach > 1.25 * lo, mean(SOFT_WIDE, reach), nine) if wide else nine
+    else:
+        out = mean(SOFT_PLACES, 0.5 * lo)
+    if borders:
+        one = mean(((0, 0, 1.0),), 0.0)
+        out = one + _read(soft_weight(fm, hi), x, y) * (out - one)
+    return out
 
 
 def warp_full(img0, img1, fm, nw, nh, res, t: float | None = None, fb=None, fb_mode: str = "side",

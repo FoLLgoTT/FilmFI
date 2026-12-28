@@ -396,7 +396,7 @@ bool Interpolator::LoadRetryDue() const {
 bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     log_pairs_ = s.log_pairs;
     camera_ = s.camera;
-    if (soft_edges_ != s.soft_edges) Log("interpolation: soft edges on very fast motion %s", s.soft_edges ? "on" : "off");
+    if (soft_edges_ != s.soft_edges) Log("interpolation: soft edges on fast motion %s", s.soft_edges ? "on" : "off");
     soft_edges_ = s.soft_edges;
     {
         wchar_t buf[32];
@@ -520,6 +520,7 @@ void Interpolator::Reset() {
     policy_.Reset();
     cuts_.Reset();
     switch_.Reset();
+    border_switch_.Reset();
 }
 
 Interpolator::Uploaded Interpolator::UploadFrame(const FrameSource& frame) {
@@ -593,13 +594,15 @@ int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, in
                 p.jump = true;
             }
             last_cut_slot_ = p.cut ? ps : -1;
-            // Without a fast set the switch only decides on the soft edges.
-            pair_fast_[ps] = switch_.fast();
+            // Without a fast set the switches only decide on the soft edges.
+            bool very_fast = switch_.fast(), borders = border_switch_.fast();
             if (!p.jump) {
+                borders |= border_switch_.Retry(p.st, p.cut);
+                border_switch_.Push(p.st, p.cut);
                 // Very fast motion begins with this pair: analyse it again with the fast set. The cut
                 // decision stays (the cut rule sees every pair once).
                 if (switch_.Retry(p.st, p.cut)) {
-                    pair_fast_[ps] = true;
+                    very_fast = true;
                     if (core_->has_fast()) {
                         core_->Analyze(last_frame_, slot, ps, 1);
                         p.st = core_->Stats(ps);
@@ -607,6 +610,7 @@ int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, in
                 }
                 switch_.Push(p.st, p.cut);
             }
+            pair_soft_[ps] = very_fast ? SoftEdges::All : borders ? SoftEdges::Borders : SoftEdges::Off;
             p.level = core_->PairLevel(ps);
             ++pair_count_;
             if (p.level) ++fast_count_;
@@ -650,10 +654,11 @@ bool Interpolator::Decided(int64_t pair, Decision* d) {
             Fail("render", e);
             return false;
         }
-        Log("pair %lld%s: raw %.4f warp %.4f ratio %.3f hist %.4f struct %.3f anchor %.3f motion p50 %.5f p95 %.5f%s camera %.2f -> "
+        Log("pair %lld%s: raw %.4f warp %.4f ratio %.3f hist %.4f struct %.3f anchor %.3f motion p50 %.5f p95 %.5f%s%s camera %.2f -> "
             "strength %.3f %s%s",
             static_cast<long long>(pair), p->level ? " (fast)" : "", p->st.raw_err, p->st.warp_err, p->st.warp_ratio, p->st.hist_corr, p->st.structure, p->st.anchor,
-            p->st.motion_p50, p->st.motion_p95, p->back ? (p->jump ? " JUMP BACK" : " BACK") : p->cut ? " CUT" : p->jump ? " JUMP" : "", cam.used, d->strength, d->reason,
+            p->st.motion_p50, p->st.motion_p95, p->back ? (p->jump ? " JUMP BACK" : " BACK") : p->cut ? " CUT" : p->jump ? " JUMP" : "",
+            !soft_edges_ || pair_soft_[p->slot] == SoftEdges::Off ? "" : pair_soft_[p->slot] == SoftEdges::All ? " soft" : " soft borders", cam.used, d->strength, d->reason,
             camera_ && !p->cut && !p->jump && !cam.valid ? " (no camera fit)" : "");
     }
     return true;
@@ -718,7 +723,7 @@ bool Interpolator::Render(int64_t pair, double t, const FrameTarget& dst, int64_
     }
     try {
         const int later = from >= 0 ? static_cast<int>(pair - motion) - 1 : 0;
-        const bool soft = soft_edges_ && pair_fast_[from >= 0 ? from : p->slot];
+        const SoftEdges soft = soft_edges_ ? pair_soft_[from >= 0 ? from : p->slot] : SoftEdges::Off;
         const Made made{from >= 0 ? -1 : pair, -1, t, 0};
         if (made.pair < 0 || !(made == made_)) {
             made_ = {};
@@ -746,7 +751,7 @@ bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, const FrameT
         const Made made{pair, w, ta, tb};
         if (!(made == made_)) {
             made_ = {};
-            core_->Blend(p->slot, w, curve, ta, tb, soft_edges_ && pair_fast_[p->slot]);
+            core_->Blend(p->slot, w, curve, ta, tb, soft_edges_ ? pair_soft_[p->slot] : SoftEdges::Off);
             made_ = made;
         }
         Output(-1, dst);

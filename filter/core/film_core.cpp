@@ -392,11 +392,11 @@ static YuvFrame Frame(const DevicePlane& y, const DevicePlane& uv) {
     return f;
 }
 
-void FilmCore::Synthesize(int pair, double t, int frame, int later, bool soft) {
+void FilmCore::Synthesize(int pair, double t, int frame, int later, SoftEdges soft) {
     SynthesizeTo(Frame(out_y_, out_uv_), pair, t, frame, later, soft);
 }
 
-void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, int later, bool soft) {
+void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, int later, SoftEdges soft) {
     const Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: Synthesize without Analyze");
     FILMFI_CUDA(cudaStreamWaitEvent(render_, pair_ready_[pair], 0));
@@ -414,14 +414,14 @@ void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, 
     if (later > 0) FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(frame), 0));
     const YuvFrame a = slots_.at(later > 0 ? frame : p.a).frame(), b = slots_.at(later > 0 ? frame : p.b).frame();
     float* mean = nullptr;
-    if (soft) {
+    if (soft != SoftEdges::Off) {
         mean = soft_fm_.get();
-        LaunchSoftFlowMask(a, b, fm, geo, mean, render_);
+        LaunchSoftFlowMask(a, b, fm, geo, soft, mean, render_);
     }
-    LaunchWarpYuv(a, b, fm, geo, out, render_, mean);
+    LaunchWarpYuv(a, b, fm, geo, out, render_, mean, soft);
 }
 
-void FilmCore::Blend(int pair, double w, Curve curve, double ta, double tb, bool soft) {
+void FilmCore::Blend(int pair, double w, Curve curve, double ta, double tb, SoftEdges soft) {
     const Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: Blend without Analyze");
     FILMFI_CUDA(cudaStreamWaitEvent(render_, pair_ready_[pair], 0));

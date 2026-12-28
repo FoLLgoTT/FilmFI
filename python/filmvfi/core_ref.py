@@ -96,13 +96,15 @@ def to_p010(t: torch.Tensor) -> np.ndarray:
     return v.cpu().numpy().astype(np.uint16)
 
 
-def warp_p010(a, b, fm: torch.Tensor, nw: int, nh: int, res: float, device="cuda", soft: bool = False):
+def warp_p010(a, b, fm: torch.Tensor, nw: int, nh: int, res: float, device="cuda", soft: bool = False,
+              borders: bool = False):
     """Intermediate frame from frames a and b ((y, uv) uint16 each) with flows/mask fm (network size)."""
     ya, uva = p010_planes(*a, device)
     yb, uvb = p010_planes(*b, device)
     h, w = ya.shape[2:]
-    if soft:                                       # soft edges, as for very fast motion
-        y, uv = warp_soft(ya, yb, fm, nw, nh, 1.0 / res), warp_soft(uva, uvb, fm, nw, nh, 0.5 / res, wide=False)
+    if soft or borders:                            # soft edges: for very fast motion, or only where two motions meet
+        y = warp_soft(ya, yb, fm, nw, nh, 1.0 / res, borders=borders)
+        uv = warp_soft(uva, uvb, fm, nw, nh, 0.5 / res, wide=False, borders=borders)
         return to_p010(y[0, 0]), to_p010(uv[0].permute(1, 2, 0))
     fm_y = upsample_fm(fm, nw, nh, w, h, 1.0 / res)
     fm_c = upsample_fm(fm, nw, nh, w // 2, h // 2, 0.5 / res)
@@ -133,6 +135,6 @@ class CoreRef:
         return self.net.flow_mask(a, b, 0.5).float()
 
     @torch.inference_mode()
-    def synth(self, a, b, fm05: torch.Tensor, t: float, soft: bool = False):
+    def synth(self, a, b, fm05: torch.Tensor, t: float, soft: bool = False, borders: bool = False):
         fm = fm05 if abs(t - 0.5) < 1e-6 else derive_flow_mask(fm05, t)
-        return warp_p010(a[0], b[0], fm, self.nw, self.nh, self.res, self.device, soft)
+        return warp_p010(a[0], b[0], fm, self.nw, self.nh, self.res, self.device, soft, borders)

@@ -431,7 +431,7 @@ second time at 0.125 (one more run of the small flow network), so the first pair
 often the first after a cut, is already clean. Thin objects standing still in front of racing
 terrain keep the set resolution, because the small network breaks them up.
 
-Pairs of very fast motion get soft edges (`LaunchWarpYuv`, `soft`): where two motions meet, for
+Pairs of very fast motion get soft edges (`LaunchWarpYuv`, `SoftEdges::All`): where two motions meet, for
 example around an object the camera follows, the picture would jump from one motion to the other
 and show hard, flickering contours. Every pixel is therefore the weighted mean over the flows and
 masks at several places around it. Wrong shapes stay, but without hard contours.
@@ -450,6 +450,13 @@ everywhere, the picture stays the same but for a few code values, and keeps a li
 
 The soft edges do not need the small network: with `AdaptiveResolution` off the same rule
 (`ResolutionSwitch`) still picks the pairs, but they keep the set network.
+
+A fast object in front of a calm picture (95th percentile above 2.5 % of the width, but the median below 0.2 × that) is no very
+fast motion by that rule, yet two motions meet around it. A second `ResolutionSwitch` without the condition on the median picks
+these pairs, with the same thresholds, and they get the soft edges only at the borders (`SoftEdges::Borders`): the result is mixed
+with the picture without soft edges, weighted by the range of the flows within 0.42 % of the width (0 at 0.3 % of the width, 1 from
+1.2 % on, averaged over 5 × 5 network pixels). The calm rest is exactly the picture without soft edges. The pair log says
+`soft` or `soft borders`.
 
 ### Camera-motion fit
 

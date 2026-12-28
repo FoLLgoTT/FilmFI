@@ -176,6 +176,7 @@ private:
 // tower stay below 0.016, fast scenes have a median of 0.026-0.042.
 class ResolutionSwitch {
 public:
+    explicit ResolutionSwitch(double share = 0.2) : share(share) {}
     // Statistics of a pair analysed at the base resolution: true = switch now and analyse this pair
     // again with the fast set (then Push() its new statistics).
     bool Retry(const PairStats& st, bool cut);
@@ -191,7 +192,8 @@ public:
     // motion_p95. With a large still foreground in front of racing terrain (Top Gun 1:36:05, wing
     // and missile, ratio about 0.07) the fast network loses the thin still parts; where it helps
     // the whole picture races (trees, Adar 16:19, about 0.75-0.85).
-    double share = 0.2;
+    // 0: also fast objects in front of a calm picture (their soft edges).
+    double share;
 
 private:
     // motion_p95, 0 if most of the picture stands still (see `share`)

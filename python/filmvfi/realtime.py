@@ -420,8 +420,9 @@ class RealtimeVFI:
             fm = derive_flow_mask(p.fm05, t)
         else:
             fm = self.net.flow_mask(p.a[:3], p.b[:3], t)
-        if self.soft and not (self.static or self.fallback or self.guided or self.edge_blur):
-            return warp_soft(p.a[0].float(), p.b[0].float(), fm, self.nw, self.nh, 1.0 / self.res).clamp(0, 1)
+        borders = not self.soft and getattr(p, "borders", False)
+        if (self.soft or borders) and not (self.static or self.fallback or self.guided or self.edge_blur):
+            return warp_soft(p.a[0].float(), p.b[0].float(), fm, self.nw, self.nh, 1.0 / self.res, borders=borders).clamp(0, 1)
         fb = None
         if self.fallback:
             from .ops import fallback_weight
@@ -451,6 +452,8 @@ class AdaptiveVFI:
     motion_p95): with a large still foreground in front of racing terrain (Top Gun 1:36:05, wing
     and missile; median/p95 about 0.07) the fast network loses the thin still parts, while in
     scenes it helps the whole picture races (trees, Adar 16:19; about 0.75-0.85). 21 Dec 2026.
+    Such pairs get the soft edges too, but only where two motions meet (Pair.borders; same thresholds
+    without `share`). 28 Dec 2026.
     """
 
     def __init__(self, base: RealtimeVFI, fast: RealtimeVFI, up: float = 0.025, down: float = 0.018,
@@ -467,6 +470,7 @@ class AdaptiveVFI:
         fast.bars = base.bars
         self.use_fast = False
         self.calm = 0
+        self.soft, self.use_borders, self.borders_calm = soft, False, 0
         self.log: list[bool] = []
         self.nw, self.nh = base.nw, base.nh      # for callers that ask (pair fallback): base size
 
@@ -481,6 +485,7 @@ class AdaptiveVFI:
         fast = self.use_fast
         rt = self.fast if fast else self.base
         p = rt.analyze(a[1 if fast else 0], b[1 if fast else 0])
+        borders = self._borders(p.stats)
         if self.instant and not fast and not p.stats.cut and not p.stats.jump and p.stats.motion_p95 > self.up \
                 and p.stats.motion_p50 >= self.share * p.stats.motion_p95:
             fast, rt = True, self.fast
@@ -488,6 +493,7 @@ class AdaptiveVFI:
             self.use_fast, self.calm = True, 0
             self.instant_count += 1
         p.rt = rt
+        p.borders = borders and not fast
         self.log.append(fast)
         if p.stats.jump:                         # its motion means nothing
             return p
@@ -506,6 +512,15 @@ class AdaptiveVFI:
             if self.calm >= self.hold:
                 self.use_fast, self.calm = False, 0
         return p
+
+    def _borders(self, st) -> bool:
+        """Soft edges where two motions meet for this pair? (fast motion, no matter how much of the picture moves)"""
+        now = self.soft and (self.use_borders or (not st.cut and not st.jump and st.motion_p95 > self.up))
+        if st.jump:
+            return self.soft and self.use_borders
+        self.borders_calm = self.borders_calm + 1 if now and st.motion_p95 < self.down else 0
+        self.use_borders = now and not st.cut and self.borders_calm < self.hold
+        return now
 
     def _fused(self, a, b, pf: Pair) -> Pair:
         """Both sets for a fast pair: the fast set's flow, upsampled to the base size, and the base

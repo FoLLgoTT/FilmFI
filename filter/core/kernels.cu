@@ -301,16 +301,19 @@ __constant__ float kSoft[kSoftPlaces][3] = {
 
 // Planes of LaunchSoftFlowMask after the mean flows and mask.
 enum { kSoftAll = 5, kSoftScratch = 6, kSoftReachAt = 7, kSoftFlows = 8 };
+// Instead of the mean flows and mask with SoftEdges::Borders.
+enum { kSoftWeight = 0, kSoftWeightScratch = 1 };
 
 // Flows + masks averaged over the soft places at every network pixel. The places' bilinear weights summed up: the pixel,
-// the four next to it, the four diagonal ones and the four two pixels away.
-__global__ void SoftFmKernel(const float* fm, NetGeometry g, float* out) {
+// the four next to it, the four diagonal ones and the four two pixels away. borders: only the flows as float4.
+__global__ void SoftFmKernel(const float* fm, NetGeometry g, bool borders, float* out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= g.nw || y >= g.nh) return;
     const size_t plane = static_cast<size_t>(g.pw) * g.ph;
     const size_t at = static_cast<size_t>(y) * g.pw + x;
     reinterpret_cast<float4*>(out + kSoftFlows * plane)[at] = make_float4(fm[at], fm[at + plane], fm[at + 2 * plane], fm[at + 3 * plane]);
+    if (borders) return;
     constexpr float d = 0.7f, s = 0.8f / 6.2f;  // the diagonal places of kSoft
     constexpr float w0 = 1.0f / 6.2f + 4.0f * s * (1.0f - d) * (1.0f - d), w1 = 2.0f * s * d * (1.0f - d), w2 = s * d * d;
     const int xl = max(x - 1, 0), xr = min(x + 1, g.nw - 1), yu = max(y - 1, 0), yd = min(y + 1, g.nh - 1);
@@ -365,8 +368,8 @@ __device__ __forceinline__ SoftPlaces PlacesAt(const float* mean, const NetGeome
 }
 
 // Jump of the motion around every network pixel, 0 (even) .. 1 (two motions meet): range of the flows within the reach hi,
-// from 0.5 to 3 % of the width.
-__global__ void SoftJumpKernel(NetGeometry g, SoftReach r, float* mean) {
+// from 0.5 to 3 % of the width. borders: also the weight of the soft edges, from 0.3 to 1.2 %.
+__global__ void SoftJumpKernel(NetGeometry g, SoftReach r, bool borders, float* mean) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= g.nw || y >= g.nh) return;
@@ -385,19 +388,29 @@ __global__ void SoftJumpKernel(NetGeometry g, SoftReach r, float* mean) {
     const float range = fmaxf(fmaxf(hi.x - lo.x, hi.y - lo.y), fmaxf(hi.z - lo.z, hi.w - lo.w));
     const float t = fminf(fmaxf((range / g.nw - 0.005f) / 0.025f, 0.0f), 1.0f);
     mean[kSoftScratch * plane + static_cast<size_t>(y) * g.pw + x] = t * t * (3.0f - 2.0f * t);
+    if (borders) {
+        const float w = fminf(fmaxf((range / g.nw - 0.003f) / 0.009f, 0.0f), 1.0f);
+        mean[kSoftWeightScratch * plane + static_cast<size_t>(y) * g.pw + x] = w * w * (3.0f - 2.0f * w);
+    }
 }
 
-// The reach at every network pixel, from the jumps averaged over 5 x 5.
-__global__ void SoftReachKernel(NetGeometry g, SoftReach r, float* mean) {
+// The reach at every network pixel, from the jumps averaged over 5 x 5; borders: the weight likewise.
+__global__ void SoftReachKernel(NetGeometry g, SoftReach r, bool borders, float* mean) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= g.nw || y >= g.nh) return;
     const size_t plane = static_cast<size_t>(g.pw) * g.ph;
     const float* p = mean + kSoftScratch * plane;
-    float sum = 0.0f;
+    const float* q = mean + kSoftWeightScratch * plane;
+    float sum = 0.0f, weight = 0.0f;
     for (int j = -2; j <= 2; ++j)
-        for (int i = -2; i <= 2; ++i) sum += p[static_cast<size_t>(min(max(y + j, 0), g.nh - 1)) * g.pw + min(max(x + i, 0), g.nw - 1)];
+        for (int i = -2; i <= 2; ++i) {
+            const size_t at = static_cast<size_t>(min(max(y + j, 0), g.nh - 1)) * g.pw + min(max(x + i, 0), g.nw - 1);
+            sum += p[at];
+            if (borders) weight += q[at];
+        }
     mean[kSoftReachAt * plane + static_cast<size_t>(y) * g.pw + x] = r.lo + (r.hi - r.lo) * sum / 25.0f;
+    if (borders) mean[kSoftWeight * plane + static_cast<size_t>(y) * g.pw + x] = weight / 25.0f;
 }
 
 // UpsampleFm for the many places of soft edges, from the flows in the four values of a float4 (planes kSoftFlows) and the
@@ -423,15 +436,18 @@ __device__ __forceinline__ void UpsampleSoft(const float* fm, const float* mean,
 }
 
 // Output pixel (luma x, y, or chroma with `chroma`) from the mean of nine places, and from one place with the mean
-// flow and mask: the largest difference in 10-bit code values.
+// flow and mask: the largest difference in 10-bit code values. borders: from one place with its own flow and mask, times
+// the weight of the soft edges.
 __device__ __forceinline__ float SoftDifference(const YuvFrame& a, const YuvFrame& b, const float* fm, const float* mean,
                                                 const NetGeometry& g, const Upsampler& u, Sampler sx, Sampler sy, int w, int h,
-                                                SoftReach reach, bool chroma, int x, int y) {
+                                                SoftReach reach, bool borders, bool chroma, int x, int y) {
+    const float weight = borders ? UpsamplePlane(mean + kSoftWeight * (static_cast<size_t>(g.pw) * g.ph), g, u, x, y) : 1.0f;
+    if (weight <= 0.0f) return 0.0f;
     const SoftPlaces pl = PlacesAt(mean, g, u, reach, x, y).nine();  // nine tell as well whether they differ
     float all[2] = {}, one[2] = {};
     for (int i = -1; i < pl.count(); ++i) {
         float f[5];
-        if (i < 0) UpsampleFm(mean, g, u, x, y, f);
+        if (i < 0) UpsampleFm(borders ? fm : mean, g, u, x, y, f);
         else UpsampleSoft(fm, mean, g, u, x, y, f, pl.dx(i), pl.dy(i));
         const Taps ta = MakeTaps(SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), w, h);
         const Taps tb = MakeTaps(SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), w, h);
@@ -442,13 +458,13 @@ __device__ __forceinline__ float SoftDifference(const YuvFrame& a, const YuvFram
             else all[c] += pl.weight(i) * v;
         }
     }
-    return fmaxf(fabsf(all[0] - one[0]), fabsf(all[1] - one[1])) * (g.nv12 ? 4.0f : 1.0f);
+    return fmaxf(fabsf(all[0] - one[0]), fabsf(all[1] - one[1])) * (g.nv12 ? 4.0f : 1.0f) * weight;
 }
 
 // Per network pixel: does averaging over all places change the picture there? Tried at one luma and one chroma
 // sample in the middle between this network pixel and the next ones.
 __global__ void SoftTestKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeometry g, Upsampler uy, Upsampler uc, Sampler yx,
-                               Sampler yy, Sampler cx, Sampler cy, SoftReach reach, float limit, float* mean) {
+                               Sampler yy, Sampler cx, Sampler cy, SoftReach reach, bool borders, float limit, float* mean) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= g.nw || y >= g.nh) return;
@@ -456,8 +472,8 @@ __global__ void SoftTestKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeome
     const size_t at = static_cast<size_t>(y) * g.pw + x;
     const int cw = g.width / 2, chh = g.height / 2;
     const int lx = min(static_cast<int>((x + 1) / uy.sx), g.width - 1), ly = min(static_cast<int>((y + 1) / uy.sy), g.height - 1);
-    const bool hit = SoftDifference(a, b, fm, mean, g, uy, yx, yy, g.width, g.height, reach, false, lx, ly) > limit ||
-                     SoftDifference(a, b, fm, mean, g, uc, cx, cy, cw, chh, reach, true, min(lx / 2, cw - 1), min(ly / 2, chh - 1)) > limit;
+    const bool hit = SoftDifference(a, b, fm, mean, g, uy, yx, yy, g.width, g.height, reach, borders, false, lx, ly) > limit ||
+                     SoftDifference(a, b, fm, mean, g, uc, cx, cy, cw, chh, reach, borders, true, min(lx / 2, cw - 1), min(ly / 2, chh - 1)) > limit;
     mean[at + kSoftScratch * plane] = hit ? 1.0f : 0.0f;
 }
 
@@ -481,51 +497,60 @@ __device__ __forceinline__ bool NeedsAll(const float* mean, const NetGeometry& g
     return mean[kSoftAll * (static_cast<size_t>(g.pw) * g.ph) + static_cast<size_t>(h) * g.pw + w] > 0.0f;
 }
 
-template <bool soft>
+template <SoftEdges soft>
 __global__ void WarpLumaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeometry g, Upsampler u, Sampler sx,
                                Sampler sy, const float* mean, SoftReach reach, YuvFrame out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= g.width || y >= g.height) return;
-    const bool all = soft && NeedsAll(mean, g, u, x, y);
+    constexpr bool borders = soft == SoftEdges::Borders;
+    const bool all = soft != SoftEdges::Off && NeedsAll(mean, g, u, x, y);
     const SoftPlaces pl = all ? PlacesAt(mean, g, u, reach, x, y) : SoftPlaces{};
-    float r = 0.0f;
-    for (int i = 0; i < (all ? pl.count() : 1); ++i) {
+    float r = 0.0f, one = 0.0f;
+    for (int i = all && borders ? -1 : 0; i < (all ? pl.count() : 1); ++i) {  // -1: the picture without soft edges
         float f[5];
-        if (all) UpsampleSoft(fm, mean, g, u, x, y, f, pl.dx(i), pl.dy(i));
-        else UpsampleFm(soft ? mean : fm, g, u, x, y, f);
+        if (all && i >= 0) UpsampleSoft(fm, mean, g, u, x, y, f, pl.dx(i), pl.dy(i));
+        else UpsampleFm(soft == SoftEdges::All ? mean : fm, g, u, x, y, f);
         const Taps ta = MakeTaps(SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), g.width, g.height);
         const Taps tb = MakeTaps(SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), g.width, g.height);
         const float w0 = BilinearYuv(a.y, a.y_pitch, 1, 0, ta, g.nv12);
         const float w1 = BilinearYuv(b.y, b.y_pitch, 1, 0, tb, g.nv12);
         const float v = w0 * f[4] + w1 * (1.0f - f[4]);
-        r = all ? r + pl.weight(i) * v : v;
+        if (i < 0) one = v;
+        else r = all ? r + pl.weight(i) * v : v;
     }
+    if (all && borders) r = one + UpsamplePlane(mean + kSoftWeight * (static_cast<size_t>(g.pw) * g.ph), g, u, x, y) * (r - one);
     Store(Row(out.y, out.y_pitch, y), x, r, g.nv12);
 }
 
-template <bool soft>
+template <SoftEdges soft>
 __global__ void WarpChromaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeometry g, Upsampler u,
                                  Sampler sx, Sampler sy, const float* mean, SoftReach reach, YuvFrame out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     const int cw = g.width / 2, chh = g.height / 2;
     if (x >= cw || y >= chh) return;
-    const bool all = soft && NeedsAll(mean, g, u, x, y);
+    constexpr bool borders = soft == SoftEdges::Borders;
+    const bool all = soft != SoftEdges::Off && NeedsAll(mean, g, u, x, y);
     const SoftPlaces pl = all ? PlacesAt(mean, g, u, reach, x, y).nine() : SoftPlaces{};  // fine edges do not show in colour
-    float r[2] = {0.0f, 0.0f};
-    for (int i = 0; i < (all ? pl.count() : 1); ++i) {
+    float r[2] = {0.0f, 0.0f}, one[2] = {0.0f, 0.0f};
+    for (int i = all && borders ? -1 : 0; i < (all ? pl.count() : 1); ++i) {
         float f[5];
-        if (all) UpsampleSoft(fm, mean, g, u, x, y, f, pl.dx(i), pl.dy(i));
-        else UpsampleFm(soft ? mean : fm, g, u, x, y, f);
+        if (all && i >= 0) UpsampleSoft(fm, mean, g, u, x, y, f, pl.dx(i), pl.dy(i));
+        else UpsampleFm(soft == SoftEdges::All ? mean : fm, g, u, x, y, f);
         const Taps ta = MakeTaps(SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), cw, chh);
         const Taps tb = MakeTaps(SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), cw, chh);
         for (int c = 0; c < 2; ++c) {
             const float w0 = BilinearYuv(a.uv, a.uv_pitch, 2, c, ta, g.nv12);
             const float w1 = BilinearYuv(b.uv, b.uv_pitch, 2, c, tb, g.nv12);
             const float v = w0 * f[4] + w1 * (1.0f - f[4]);
-            r[c] = all ? r[c] + pl.weight(i) * v : v;
+            if (i < 0) one[c] = v;
+            else r[c] = all ? r[c] + pl.weight(i) * v : v;
         }
+    }
+    if (all && borders) {
+        const float weight = UpsamplePlane(mean + kSoftWeight * (static_cast<size_t>(g.pw) * g.ph), g, u, x, y);
+        for (int c = 0; c < 2; ++c) r[c] = one[c] + weight * (r[c] - one[c]);
     }
     char* o = Row(out.uv, out.uv_pitch, y);
     for (int c = 0; c < 2; ++c) Store(o, 2 * x + c, r[c], g.nv12);
@@ -772,36 +797,43 @@ WarpGrids MakeWarpGrids(const NetGeometry& g) {
 }
 }  // namespace
 
-void LaunchSoftFlowMask(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g, float* mean, cudaStream_t s) {
+void LaunchSoftFlowMask(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g, SoftEdges soft, float* mean,
+                        cudaStream_t s) {
+    const bool borders = soft == SoftEdges::Borders;
     constexpr float kLimit = 4.0f;  // 10-bit code values; less is grain, which the averaging would only blur
     const WarpGrids w = MakeWarpGrids(g);
     const dim3 grid = Grid(g.nw, g.nh), block(kBlockX, kBlockY);
-    SoftFmKernel<<<grid, block, 0, s>>>(fm, g, mean);
+    SoftFmKernel<<<grid, block, 0, s>>>(fm, g, borders, mean);
     FILMFI_CUDA(cudaGetLastError());
     const SoftReach reach = MakeSoftReach(g);
-    if (reach.grows()) {
-        SoftJumpKernel<<<grid, block, 0, s>>>(g, reach, mean);
+    if (reach.grows() || borders) {
+        SoftJumpKernel<<<grid, block, 0, s>>>(g, reach, borders, mean);
         FILMFI_CUDA(cudaGetLastError());
-        SoftReachKernel<<<grid, block, 0, s>>>(g, reach, mean);
+        SoftReachKernel<<<grid, block, 0, s>>>(g, reach, borders, mean);
         FILMFI_CUDA(cudaGetLastError());
     }
-    SoftTestKernel<<<grid, block, 0, s>>>(a, b, fm, g, w.uy, w.uc, w.yx, w.yy, w.cx, w.cy, reach, kLimit, mean);
+    SoftTestKernel<<<grid, block, 0, s>>>(a, b, fm, g, w.uy, w.uc, w.yx, w.yy, w.cx, w.cy, reach, borders, kLimit, mean);
     FILMFI_CUDA(cudaGetLastError());
     SoftWidenKernel<<<grid, block, 0, s>>>(g, mean);
     FILMFI_CUDA(cudaGetLastError());
 }
 
 void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g,
-                   const YuvFrame& out, cudaStream_t s, const float* mean) {
+                   const YuvFrame& out, cudaStream_t s, const float* mean, SoftEdges soft) {
     const WarpGrids w = MakeWarpGrids(g);
     const SoftReach reach = MakeSoftReach(g);
     const dim3 block(kBlockX, kBlockY), luma = Grid(g.width, g.height), chroma = Grid(g.width / 2, g.height / 2);
-    if (mean) WarpLumaKernel<true><<<luma, block, 0, s>>>(a, b, fm, g, w.uy, w.yx, w.yy, mean, reach, out);
-    else WarpLumaKernel<false><<<luma, block, 0, s>>>(a, b, fm, g, w.uy, w.yx, w.yy, mean, reach, out);
-    FILMFI_CUDA(cudaGetLastError());
-    if (mean) WarpChromaKernel<true><<<chroma, block, 0, s>>>(a, b, fm, g, w.uc, w.cx, w.cy, mean, reach, out);
-    else WarpChromaKernel<false><<<chroma, block, 0, s>>>(a, b, fm, g, w.uc, w.cx, w.cy, mean, reach, out);
-    FILMFI_CUDA(cudaGetLastError());
+    auto launch = [&](auto luma_kernel, auto chroma_kernel) {
+        luma_kernel<<<luma, block, 0, s>>>(a, b, fm, g, w.uy, w.yx, w.yy, mean, reach, out);
+        FILMFI_CUDA(cudaGetLastError());
+        chroma_kernel<<<chroma, block, 0, s>>>(a, b, fm, g, w.uc, w.cx, w.cy, mean, reach, out);
+        FILMFI_CUDA(cudaGetLastError());
+    };
+    switch (soft) {
+    case SoftEdges::Off: launch(WarpLumaKernel<SoftEdges::Off>, WarpChromaKernel<SoftEdges::Off>); break;
+    case SoftEdges::Borders: launch(WarpLumaKernel<SoftEdges::Borders>, WarpChromaKernel<SoftEdges::Borders>); break;
+    case SoftEdges::All: launch(WarpLumaKernel<SoftEdges::All>, WarpChromaKernel<SoftEdges::All>); break;
+    }
 }
 
 // ---------------------------------------------------------------- tint

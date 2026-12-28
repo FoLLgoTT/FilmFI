@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 320" width="860" height="320" role="img">
-<title>Soft edges: every pixel in very fast scenes is the mean of several places around it</title>
+<title>Soft edges: every pixel at the borders in fast scenes is the mean of several places around it</title>
 <style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
 .t{font-size:15px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}.l{font-size:13.5px;font-weight:600;fill:#2b666f}.w{font-size:15px;font-weight:600;fill:#a8590f}
 .c{fill:#fff;stroke:#d3dcdd}.g{fill:#eef5f5;stroke:#c3d8da}

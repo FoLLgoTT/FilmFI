@@ -76,7 +76,8 @@ recognises such scenes by the measured motion and has three settings against it:
 | [Reduced network resolution](#reduced-network-resolution) (not recommended, off by default) | searches the motion at a lower network resolution, which finds large movements more reliably | parts of objects flicker visibly more |
 
 All other scenes stay as they are. "Reduced interpolation" steps in only where most of the picture moves very fast, from about 3% of
-the picture's width per film frame at the start of a shot, or 5% within one. The other two begin a little earlier.
+the picture's width per film frame at the start of a shot, or 5% within one. The other two begin a little earlier, and "Soften
+motion borders" also works when only a part of the picture moves fast, such as a person running past in front of a calm background.
 
 ### Soften motion borders
 
@@ -85,7 +86,8 @@ the picture's width per film frame at the start of a shot, or 5% within one. The
 Around an object that the camera follows, two motions meet, and the network rarely finds the border exactly. In every
 output frame it is wrong in another way, which shows as a flickering contour. FilmFI therefore renders each pixel there
 as the mean of several places around it. The mistake stays, but with soft edges it is much less visible. Areas with only
-one motion keep their sharpness.
+one motion keep their sharpness. When a fast object passes in front of a calm background, only its border is softened, and the
+background stays exactly as it is.
 
 ### Reduced interpolation
 
