@@ -12,8 +12,11 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | Double the network size for FHD and smaller | `DoubleFhdNetwork` | `FILMFI_DOUBLE_FHD` (`0`/`1`) | on by default: FHD and smaller get the network of UHD at the same setting (0.25: 960 pixels wide for both), so both share the engines. Off: half of that, for less GPU load |
 | Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
 | Stable pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
-| Fewer smears | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | see "Motion-adaptive network resolution" |
-| No artifacts in fast scenes | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | on by default; see "Decisions per pair" |
+| Soften motion borders | `SoftEdges` | `FILMFI_SOFT_EDGES` (`0`/`1`) | on by default, also without "Reduced network resolution"; see "Motion-adaptive network resolution" |
+| Reduced interpolation | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | on by default; see "Decisions per pair" |
+| … Interpolated frames | `BlendShares`, one share per ratio of output to source rate: `2.5=0.4;5=0.6` | `FILMFI_BLEND_SHARE` (for every ratio) | default about the middle (0.45: 2 of 5, 1 of 3, 2 of 4, 3 of 6); only with "Reduced interpolation", see "Decisions per pair" |
+| … Relative strength | `BlendMotion` (0–1) | `FILMFI_BLEND_MOTION` | share of the strength, default 1; only with "Reduced interpolation", see "Decisions per pair" |
+| Reduced network resolution | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | off by default, not recommended: parts of objects flicker visibly more; see "Motion-adaptive network resolution" |
 | D3D11 native: input | `NativeInput` | `FILMFI_NATIVE_INPUT` (`0`/`1`) | on by default, read when the decoder is connected to the filter; see "Input as textures" |
 | D3D11 native: output | `NativeOutput` | `FILMFI_NATIVE_OUTPUT` (`0`/`1`) | on by default, read when the filter is connected to the renderer; see "Output as textures" |
 | (registry only) | `ClockSync` | `FILMFI_CLOCK_SYNC` (`0`/`1`) | on by default; see "Display clock" |
@@ -60,6 +63,8 @@ The first line is one of these:
 | Held: motion unclear | film frame, because the flow explains almost nothing (veto) |
 | Continued: flash or jump, Continued: motion unclear | the same two, moved on |
 | Original: fast scene, Blend: fast scene | even blend on very fast motion (`FastBlend`): film frame, or two of them blended |
+| Interpolated: fast scene | a normal intermediate frame in the same scenes: all frames made at a whole ratio or with `BlendMotion` at 1, or both film frames at the same place |
+| Moved a little: fast scene | film frame of the even blend, moved a little (`BlendMotion`) |
 | Original: mode off, Blend: mode off | the same with the strength off |
 | Original: start, end of the film, format change | film frame without a neighbour |
 | Original: not interpolating | engines loading or building, or an error |
@@ -384,6 +389,27 @@ brightness: correlation in small windows after warping, weighted by their differ
   is blended. The source rate for this is measured from the frame times (`FrameRateMeter`), because
   the header can be wrong (soft telecine: 29.97 fps for film at 23.976); the header's rate only
   counts for the first 24 frames.
+- **Even blend with a little motion** (slider "Relative strength", `BlendMotion` times the strength, 0 = off): the film frames
+  do not stand still but move at this share s of the true speed. At the phase p of a pair the earlier frame is shown at s · p and
+  the later one at 1 − s · (1 − p); the blend, with the same weights, covers the rest of the way, which shrinks to 1 − s. At
+  a whole ratio nothing is blended: the earlier frame moves until the next one is due, as in every other scene, only by
+  s. With `BlendMotion` at 1 the pairs are shown like those of every other scene at all ratios. Where the next pair has no usable
+  motion (cut, flash or jump, veto), the last film frame moves on at this speed, as after interpolated pairs. The
+  moved frames get the soft edges. Not with the strength off. Until 28 Dec 2026 the film time was shifted, so that every film frame
+  moved half before and half after its own time; the motion jumped where a fast scene started and ended.
+- **Only a share of the frames made** (slider "Interpolated frames", `BlendShares`; without effect with `BlendMotion` at 0): the other output frames are untouched
+  film frames. `ShareLevels` gives the numbers the measured rates allow, with the same number between every
+  two film frames: from one up to all but one per film frame, which is the level "all" described above.
+  24 → 48 fps has only that one (1 of 2), 24 → 60 fps 2 and 4 of 5, 24 → 72 fps 1 and 2 of 3, 24 → 96 fps 1 to
+  3 of 4, 24 → 120 fps 1 to 4 of 5, 24 → 144 fps 1 to 5 of 6. If the
+  pattern does not repeat within two film frames (24 → 50, 25 → 60 fps), there is one level below "all", with
+  about one made frame per film frame. `PickShare` rounds the stored share to a level. The setting is kept per
+  ratio (`RatioShares`, within 0.5 %, so 23.976 → 59.94 and 24 → 60 fps share one).
+  Below "all", `SharedTime` gives the place x of a made frame between film frames A and B, at even distances:
+  24 → 60 fps A A ½ B ½, 24 → 120 fps A A A A ½, A A A ½ ½ or A A ¼ ½ ¾, 24 → 144 fps A A A ½ ½ ½ or A A ⅓ ⅓ ⅔ ⅔.
+  `BlendMotion` s is the strength: A at s · x and B at 1 − s · (1 − x), blended with the share x of B (at whole ratios the nearer one alone). The
+  pattern follows the phase in the pair with half a place of tolerance, as film times are often rounded to
+  milliseconds. A picture shown several times in a row is computed once.
 - **Mode off** never interpolates and shows every pair but cuts with the even blend. The network
   still runs, because it tells cuts from fast motion; only at a whole ratio, where nothing is
   blended, the GPU core is not loaded.
@@ -394,7 +420,8 @@ brightness: correlation in small windows after warping, weighted by their differ
 
 IFRNet searches motion over a limited range in network pixels. At a high network resolution very
 fast motion spans many network pixels and is partly missed, which leaves smears and wavy contours.
-The core therefore holds two network sets: the set resolution and a small one, 480 pixels wide
+With "Reduced network resolution" on, the core therefore holds two network sets: the set resolution
+and a small one, 480 pixels wide
 (0.125 of UHD, 0.25 of FHD), if the set one is larger. Every frame is encoded at both; the flow
 network runs per pair at the size `ResolutionSwitch` chooses (`src/policy.h`, port of `AdaptiveVFI`
 in `python/filmvfi/realtime.py`): to 0.125 when the motion's 95th percentile exceeds 2.5 % of the
@@ -403,6 +430,27 @@ after 3 pairs in a row below 1.8 %, and after a cut. The pair that triggers the 
 second time at 0.125 (one more run of the small flow network), so the first pair of a fast motion,
 often the first after a cut, is already clean. Thin objects standing still in front of racing
 terrain keep the set resolution, because the small network breaks them up.
+
+Pairs of very fast motion get soft edges (`LaunchWarpYuv`, `soft`): where two motions meet, for
+example around an object the camera follows, the picture would jump from one motion to the other
+and show hard, flickering contours. Every pixel is therefore the weighted mean over the flows and
+masks at several places around it. Wrong shapes stay, but without hard contours.
+
+The places reach a share of the picture's width, so that the edges look the same at every network
+resolution and video size: 0.21 % (8 pixels in 4K) where the motion is even, up to 0.42 % (16 pixels)
+where it jumps (range of the flows within 0.42 % around the pixel, from 0.5 to 3 % of the width). They
+reach at least 2 network pixels, which with the small network (480 wide) is 0.42 % everywhere. Nine places do up to
+1.25 times the smallest reach; beyond that, luma takes 25, because nine would show as fine multiple edges.
+
+So many places cost much, and in most of the picture they change nothing. `LaunchSoftFlowMask` therefore
+tries it first at one luma and one chroma sample per network pixel: the mean of nine places against a
+single place with their mean flow and mask. Only where the two differ by more than 4 code values (10 bit),
+and one network pixel around that, all places are used; the rest takes the single place. Compared with all places
+everywhere, the picture stays the same but for a few code values, and keeps a little more grain. The soft edges
+cost 1.3 to 2.8 ms per 4K output frame (RTX 30 series, network resolution 0.25, two very fast scenes).
+
+The soft edges do not need the small network: with `AdaptiveResolution` off the same rule
+(`ResolutionSwitch`) still picks the pairs, but they keep the set network.
 
 ### Camera-motion fit
 

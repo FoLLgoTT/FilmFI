@@ -248,6 +248,81 @@ def upsample_guided(fm, img0, img1, nw, nh, res, sigma_s=1.0, sigma_r=0.02, r=2)
     return acc / wsum
 
 
+# Places around a pixel whose flows + masks are averaged (soft edges): dx, dy in network pixels, weight. As kSoft in
+# filter/core/kernels.cu.
+SOFT_PLACES = ((0, 0, 1.0), (2, 0, 0.5), (-2, 0, 0.5), (0, 2, 0.5), (0, -2, 0.5),
+               (0.7, 0.7, 0.8), (-0.7, 0.7, 0.8), (0.7, -0.7, 0.8), (-0.7, -0.7, 0.8))
+
+
+# The same with more places, distances as share of the reach: where the motion jumps. As kWide in filter/core/kernels.cu.
+SOFT_WIDE = ((0.0, 0.0, 1.0),) + tuple(
+    (r * math.cos(2 * math.pi * (i + o) / n), r * math.sin(2 * math.pi * (i + o) / n), 0.5 ** (r * r))
+    for r, n, o in ((1 / 3, 6, 0), (2 / 3, 8, 0.25), (1.0, 10, 0.5)) for i in range(n))
+
+
+def _grid(nw: int, nh: int, w: int, h: int, dev):
+    """Positions of the w x h output pixels in network pixels (align_corners=False)."""
+    x = nw / w * (torch.arange(w, device=dev, dtype=torch.float32) + 0.5) - 0.5
+    y = nh / h * (torch.arange(h, device=dev, dtype=torch.float32) + 0.5) - 0.5
+    return x[None].expand(h, w), y[:, None].expand(h, w)
+
+
+def _read(p: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Planes 1 x c x nh x nw at the positions x, y (bilinear, border repeated)."""
+    nh, nw = p.shape[2:]
+    x, y = x.clamp(0, nw - 1), y.clamp(0, nh - 1)
+    x0, y0 = x.long(), y.long()
+    x1, y1 = (x0 + 1).clamp(max=nw - 1), (y0 + 1).clamp(max=nh - 1)
+    fx, fy = x - x0, y - y0
+    return ((p[:, :, y0, x0] * (1 - fx) + p[:, :, y0, x1] * fx) * (1 - fy)
+            + (p[:, :, y1, x0] * (1 - fx) + p[:, :, y1, x1] * fx) * fy)
+
+
+def soft_reach(fm: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    """Reach of the soft edges per network pixel: lo where the motion is even, hi where it jumps (range of the flows
+    within hi network pixels, from 0.5 to 3 % of the width)."""
+    nh, nw = fm.shape[2:]
+    xs, ys = torch.arange(nw, device=fm.device), torch.arange(nh, device=fm.device)
+    top, low = None, None
+    for j in range(-2, 3):
+        for i in range(-2, 3):
+            if (i + j) & 1:                                  # every second place is enough
+                continue
+            v = fm[:, :4][:, :, (ys + round(0.5 * j * hi)).clamp(0, nh - 1)][:, :, :, (xs + round(0.5 * i * hi)).clamp(0, nw - 1)]
+            top = v if top is None else torch.maximum(top, v)
+            low = v if low is None else torch.minimum(low, v)
+    z = smoothstep((top - low).amax(1, True) / nw, 0.005, 0.03)
+    return lo + (hi - lo) * F.avg_pool2d(F.pad(z, (2,) * 4, mode="replicate"), 5, 1)
+
+
+def warp_soft(img0: torch.Tensor, img1: torch.Tensor, fm: torch.Tensor, nw: int, nh: int, scale: float,
+              wide: bool = True) -> torch.Tensor:
+    """Warp and blend with soft edges where two motions meet: weighted mean over the flows + masks at SOFT_PLACES, where the
+    motion jumps at SOFT_WIDE (27 Dec 2026; used for very fast motion). The places reach 0.21 % of the width far, up to
+    0.42 % where the motion jumps, and at least 2 network pixels. scale: network pixel -> pixel of the images; wide False: only
+    SOFT_PLACES (chroma, where fine edges do not show). The filter
+    takes a single place where that shows nearly the same (LaunchSoftFlowMask)."""
+    h, w = img0.shape[2:]
+    fm = fm[:, :, :nh, :nw].float()
+    x, y = _grid(nw, nh, w, h, fm.device)
+    hi = max(nw / 240, 2.0)
+    lo = max(0.5 * hi, 2.0)
+
+    def mean(places, reach):
+        out = 0
+        for dx, dy, wt in places:
+            f = _read(fm, x + reach * dx, y + reach * dy)
+            m = f[:, 4:5]
+            out = out + wt * (backwarp(img0, f[:, :2] * scale) * m + backwarp(img1, f[:, 2:4] * scale) * (1 - m))
+        return out / sum(p[2] for p in places)
+
+    if hi > lo:
+        reach = _read(soft_reach(fm, lo, hi), x, y)[0, 0]
+        nine = mean(SOFT_PLACES, 0.5 * reach)
+        return torch.where(reach > 1.25 * lo, mean(SOFT_WIDE, reach), nine) if wide else nine
+    return mean(SOFT_PLACES, 0.5 * lo)
+
+
 def warp_full(img0, img1, fm, nw, nh, res, t: float | None = None, fb=None, fb_mode: str = "side",
               fb_t: float = 0.5, search: int = 0, tex: tuple = (0.0, 0.0), guided: bool = False,
               edge_blur: bool = False):

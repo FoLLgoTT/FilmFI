@@ -39,6 +39,8 @@ def main():
                     help="switch to --fast-res above this motion_p95 (fraction of the image width)")
     ap.add_argument("--fast-down", type=float, default=0.018, help="switch back below this motion_p95 ...")
     ap.add_argument("--fast-hold", type=int, default=3, help="... for this many pairs in a row")
+    ap.add_argument("--no-soft-edges", action="store_true",
+                    help="very fast motion: edges between two motions not softened")
     ap.add_argument("--fast-late", action="store_true",
                     help="switch to --fast-res only from the next pair on (the filter until 22 Dec 2026)")
     ap.add_argument("--fuse", action="store_true",
@@ -72,7 +74,7 @@ def main():
                            camera=a.camera, static=a.static, fallback=a.fallback,
                            temporal=a.temporal)
         rt = AdaptiveVFI(rt, fast, a.fast_up, a.fast_down, a.fast_hold, fuse=a.fuse,
-                         instant=not a.fast_late)
+                         instant=not a.fast_late, soft=not a.no_soft_edges)
     policy = ShotPolicy(a.mode, custom=a.custom)
     codec = "libx265" if reader.color.is_pq else "libx264"
     writer = VideoWriter(a.output, reader.w, reader.h, out_fps, reader.high_bit, codec, a.crf, a.preset,

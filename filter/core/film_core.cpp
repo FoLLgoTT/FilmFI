@@ -186,6 +186,7 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
     FILMFI_CUDA(cudaMemcpy(t_half_.get(), &half, sizeof(half), cudaMemcpyHostToDevice));
     motion_.Alloc(2 * plane);
     fm_t_.Alloc(5 * plane);
+    soft_fm_.Alloc(12 * plane);
     stats_dev_.Alloc(cfg.pairs);
     stats_host_.Alloc(sizeof(PairStatsRaw) * cfg.pairs);
     cam_dev_.Alloc(1);
@@ -382,7 +383,20 @@ CameraInfo FilmCore::Camera(int pair) {
     return info;
 }
 
-void FilmCore::Synthesize(int pair, double t, int frame, int later) {
+static YuvFrame Frame(const DevicePlane& y, const DevicePlane& uv) {
+    YuvFrame f;
+    f.y = y.get();
+    f.y_pitch = y.pitch();
+    f.uv = uv.get();
+    f.uv_pitch = uv.pitch();
+    return f;
+}
+
+void FilmCore::Synthesize(int pair, double t, int frame, int later, bool soft) {
+    SynthesizeTo(Frame(out_y_, out_uv_), pair, t, frame, later, soft);
+}
+
+void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, int later, bool soft) {
     const Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: Synthesize without Analyze");
     FILMFI_CUDA(cudaStreamWaitEvent(render_, pair_ready_[pair], 0));
@@ -396,30 +410,36 @@ void FilmCore::Synthesize(int pair, double t, int frame, int later) {
         LaunchDeriveFlowMask(p.fm05.get(), motion_.get(), geo, t, cfg_.derive_iters, fm_t_.get(), render_, 1.0 + later);
         fm = fm_t_.get();
     }
-    YuvFrame out;
-    out.y = out_y_.get();
-    out.y_pitch = out_y_.pitch();
-    out.uv = out_uv_.get();
-    out.uv_pitch = out_uv_.pitch();
-    if (later > 0) {  // only the second frame counts past the pair (mask 0), and that is this one
-        FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(frame), 0));
-        LaunchWarpYuv(slots_.at(frame).frame(), slots_.at(frame).frame(), fm, geo, out, render_);
-        return;
+    // Past the pair only the second frame counts (mask 0), and with `later` that is `frame`.
+    if (later > 0) FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(frame), 0));
+    const YuvFrame a = slots_.at(later > 0 ? frame : p.a).frame(), b = slots_.at(later > 0 ? frame : p.b).frame();
+    float* mean = nullptr;
+    if (soft) {
+        mean = soft_fm_.get();
+        LaunchSoftFlowMask(a, b, fm, geo, mean, render_);
     }
-    LaunchWarpYuv(slots_.at(p.a).frame(), slots_.at(p.b).frame(), fm, geo, out, render_);
+    LaunchWarpYuv(a, b, fm, geo, out, render_, mean);
 }
 
-void FilmCore::Blend(int pair, double w, Curve curve) {
+void FilmCore::Blend(int pair, double w, Curve curve, double ta, double tb, bool soft) {
     const Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: Blend without Analyze");
     FILMFI_CUDA(cudaStreamWaitEvent(render_, pair_ready_[pair], 0));
-    YuvFrame out;
-    out.y = out_y_.get();
-    out.y_pitch = out_y_.pitch();
-    out.uv = out_uv_.get();
-    out.uv_pitch = out_uv_.pitch();
-    LaunchBlendYuv(slots_.at(p.a).frame(), slots_.at(p.b).frame(), static_cast<float>(w), coeffs_, curve,
-                   levels_[p.level].geo, out, render_);
+    const YuvFrame out = Frame(out_y_, out_uv_);
+    YuvFrame a = slots_.at(p.a).frame(), b = slots_.at(p.b).frame();
+    if (ta > 0.0) {
+        if (!mix_y_.get()) {
+            mix_y_.Alloc(out_y_.width_bytes(), out_y_.rows());
+            mix_uv_.Alloc(out_uv_.width_bytes(), out_uv_.rows());
+        }
+        a = Frame(mix_y_, mix_uv_);
+        SynthesizeTo(a, pair, ta, -1, 0, soft);
+    }
+    if (tb < 1.0) {
+        SynthesizeTo(out, pair, tb, -1, 0, soft);
+        b = out;  // the blend reads every block before it writes it
+    }
+    LaunchBlendYuv(a, b, static_cast<float>(w), coeffs_, curve, levels_[p.level].geo, out, render_);
 }
 
 void FilmCore::Tint(int slot) {

@@ -690,6 +690,7 @@ Rational FilmFIFilter::ChooseOutputRate(bool* pass_through, const CMediaType* in
         status_.display_hz = refresh.valid() ? refresh.value() : 0;
         status_.output_fps = *pass_through ? src_fps : out.value();
         status_.source_fps = src_fps;
+        status_.film_fps = 0;
         status_.converting = *pass_through ? 0 : 1;
     }
     Log("output rate: display %u/%u%s -> %u/%u (%.3f fps), source %.3f fps, %s", refresh.num, refresh.den,
@@ -1275,15 +1276,14 @@ void FilmFIFilter::CheckDisplayRate() {
     if (!pass) ConfigureInterpolator(*worker_type_, worker_fmt_);
 }
 
-bool FilmFIFilter::FilmFramesFit() {
-    // The measured rate; the header's one only until enough frames are known.
-    double fps = source_rate_.fps();
-    if (fps <= 0) {
-        std::lock_guard<std::mutex> lock(status_mu_);
-        fps = status_.source_fps;
-    }
-    return WholeRatio(fps, sched_.rate().value());
+double FilmFIFilter::SourceRate() {
+    const double fps = source_rate_.fps();
+    if (fps > 0) return fps;
+    std::lock_guard<std::mutex> lock(status_mu_);
+    return status_.source_fps;
 }
+
+bool FilmFIFilter::FilmFramesFit() { return WholeRatio(SourceRate(), sched_.rate().value()); }
 
 void FilmFIFilter::CheckSourceRate() {
     if (!fit_released_ || sched_.pass_through() || !worker_type_ || Aborted() || FilmFramesFit()) return;
@@ -1331,17 +1331,66 @@ bool FilmFIFilter::WaitForStart() {
     return true;
 }
 
+// Intermediate frames this close to a source frame show it (as the prototype), and blends this close to a film frame.
+static constexpr double kNear = 0.01, kNearBlend = 0.02;
+// At whole ratios nothing is blended: the nearer film frame instead, halfway the earlier one.
+static double Nearer(double w) { return w <= 0.5 + 1e-6 ? 0.0 : 1.0; }
+
+void FilmFIFilter::DeliverMovingOn(const OutputSlot& slot, const PendingPair& e, const ShareLevel& level, const wchar_t* original,
+                                   const wchar_t* kind) {
+    const double time = SharedTime(slot.phase, level), moved = motion_strength_ * time;
+    if (time > 1.0 - kNear) DeliverHeld(slot, *e.b, L"Original: fast scene");
+    else if (moved >= kNear) DeliverHeld(slot, *e.a, kind, e.pair, 1.0 + moved);
+    else DeliverHeld(slot, *e.a, slot.phase <= 1e-3 ? original : L"Original: fast scene");
+}
+
+void FilmFIFilter::DeliverMovingBlend(const OutputSlot& slot, const PendingPair& e, const ShareLevel& level, double step, bool whole,
+                                      const wchar_t* original) {
+    const double s = FastMotion();
+    const bool shared = level.share < 1.0;
+    const double time = shared ? SharedTime(slot.phase, level) : slot.phase;
+    const double ta = s * time, tb = 1.0 - s * (1.0 - time);
+    double w = shared ? time : BlendWeight(slot.phase, step, false);
+    if (whole && tb - ta >= kNear) w = Nearer(w);
+    const wchar_t* const film = slot.phase <= 1e-3 ? original : L"Original: fast scene";
+    const wchar_t* const moved = L"Moved a little: fast scene";
+    if (shared && (time < kNear || time > 1.0 - kNear)) {
+        DeliverHeld(slot, time < 0.5 ? *e.a : *e.b, film);
+    } else if (w > kNearBlend && w < 1.0 - kNearBlend && tb - ta < kNear) {
+        DeliverHeld(slot, w < 0.5 ? *e.a : *e.b, L"Interpolated: fast scene", e.pair, time);  // both at the same place
+    } else if (w < kNearBlend) {
+        if (ta >= kNear) DeliverHeld(slot, *e.a, moved, e.pair, ta);
+        else DeliverHeld(slot, *e.a, film);
+    } else if (w > 1.0 - kNearBlend) {
+        if (tb <= 1.0 - kNear) DeliverHeld(slot, *e.b, moved, e.pair, tb);
+        else DeliverHeld(slot, *e.b, film);
+    } else {
+        DeliverHeld(slot, w < 0.5 ? *e.a : *e.b, L"Blend: fast scene", e.pair, w, true, ta, tb);
+    }
+}
+
 void FilmFIFilter::EmitPending(bool final) {
     constexpr double kExact = 1e-3;  // phases this close to a source frame show the source frame
-    constexpr double kNear = 0.01;   // intermediate frames this close to a source frame show it (as the prototype)
-    constexpr double kNearBlend = 0.02;  // blends this close to a film frame show it
     const bool whole = FilmFramesFit();
+    const double film_fps = SourceRate(), film_step = film_fps / sched_.rate().value();
+    {
+        std::lock_guard<std::mutex> lock(status_mu_);
+        status_.film_fps = film_fps;
+    }
     if (final) interp_.Finish();
     while (!pending_.empty() && !Aborted()) {
         PendingPair& e = pending_.front();
         Decision d;
         const bool decided = e.pair >= 0 && interp_.Decided(e.pair, &d);
         if (e.pair >= 0 && !decided && !final && interp_.Ready()) break;  // waits for the look-ahead
+        // Very fast motion with all frames made is shown as every other scene, only less strongly, if nothing has to be
+        // blended: at a whole ratio, or at the full strength.
+        const bool fast = decided && d.blend && settings_.mode != Mode::Off;
+        const ShareLevel level = PickShare(settings_.BlendShare(film_step), film_step);
+        if (fast && FastMotion() > 0 && level.share >= 1.0 && (whole || settings_.blend_motion >= 1.0)) {
+            d.blend = false;
+            d.strength = FastMotion();
+        }
         // Debugging: the last film frame of a shot is red as long as it stands.
         interp_.SetTint(settings_.tint_cuts && decided && d.cut);
         if (decided && d.back) {  // no cut after all
@@ -1363,10 +1412,17 @@ void FilmFIFilter::EmitPending(bool final) {
                 // The intermediate frame moves by t * strength from the earlier frame (Medium:
                 // residual judder); strength 0 (cut, veto) shows the earlier frame.
                 // Very fast motion and mode off: the film frames, each equally long, the output frame in which
-                // they change blended (BlendWeight; no blend at whole ratios such as 24 -> 120,
-                // unless the film time is moving on: the film frames do not fit then).
+                // they change blended (BlendWeight; no blend at whole ratios such as 24 -> 120).
                 const double t = slot.phase * d.strength;
-                if (slot.phase <= kExact) {
+                const bool off = settings_.mode == Mode::Off;
+                const double step = static_cast<double>(slot.stop - slot.start) / static_cast<double>(e.b->start - e.a->start);
+                const bool repeats = whole && slot.step < 0;
+                if (d.blend && !off && FastMotion() > 0) {  // standing still, the film frames need the even blend at every level
+                    DeliverMovingBlend(slot, e, level, step, whole, original);
+                } else if (motion_shared_ && level.share < 1.0 && carry > 0 && d.strength < 1e-9 && !d.blend && !(d.black && repeat)) {
+                    // As "No usable motion" below, but also here only some of the output frames are made.
+                    DeliverMovingOn(slot, e, level, original, d.cut ? L"Continued before cut" : d.jump ? L"Continued: flash or jump" : L"Continued: motion unclear");
+                } else if (slot.phase <= kExact) {
                     DeliverHeld(slot, *e.a, original);
                 } else if (d.black && repeat) {
                     // Cut to black: nobody sees black start a few milliseconds early, but the picture
@@ -1377,9 +1433,7 @@ void FilmFIFilter::EmitPending(bool final) {
                     DeliverHeld(slot, *e.a, d.cut ? L"Continued before cut" : d.jump ? L"Continued: flash or jump" : L"Continued: motion unclear",
                                 e.pair, 1.0 + slot.phase * carry);
                 } else if (d.blend) {
-                    const double w = BlendWeight(slot.phase, static_cast<double>(slot.stop - slot.start) /
-                                                                 static_cast<double>(e.b->start - e.a->start), whole && slot.step < 0);
-                    const bool off = settings_.mode == Mode::Off;
+                    const double weight = BlendWeight(slot.phase, step, repeats), w = whole && !off ? Nearer(weight) : weight;
                     const wchar_t* const film = off ? L"Original: mode off" : L"Original: fast scene";
                     if (w < kNearBlend) DeliverHeld(slot, *e.a, film);
                     else if (w > 1.0 - kNearBlend) DeliverHeld(slot, *e.b, film);
@@ -1390,18 +1444,23 @@ void FilmFIFilter::EmitPending(bool final) {
                 } else if (t > 1.0 - kNear) {
                     DeliverHeld(slot, *e.b, L"Original");
                 } else {
-                    DeliverHeld(slot, t < 0.5 ? *e.a : *e.b, L"Interpolated", e.pair, t);
+                    DeliverHeld(slot, t < 0.5 ? *e.a : *e.b, fast ? L"Interpolated: fast scene" : L"Interpolated", e.pair, t);
                 }
             }
         }
         interp_.SetTint(false);
         if (e.pair >= 0) {
             motion_before_cut_ = decided && d.cut ? motion_pair_ : -1;
-            if (!decided || d.cut || d.blend) {
+            if (decided && d.blend && FastMotion() > 0) {
+                motion_pair_ = e.pair;
+                motion_strength_ = FastMotion();
+                motion_shared_ = level.share < 1.0;
+            } else if (!decided || d.cut || d.blend) {
                 motion_pair_ = -1;
             } else if (d.strength > 0) {
                 motion_pair_ = e.pair;
                 motion_strength_ = d.strength;
+                motion_shared_ = false;
             }
             after_cut_ = decided && d.cut;
             interp_.Done(e.pair);
@@ -1751,7 +1810,7 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
 }
 
 bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, const wchar_t* kind, int64_t pair, double interp_t,
-                               bool blend) {
+                               bool blend, double ta, double tb) {
     FrameTarget dst;
     IMediaSample* out = NewOutput(slot, src.seq, slot.start, slot.stop, &dst);
     if (!out) return false;
@@ -1774,7 +1833,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
     const bool fits = OutputFits(cf.width, cf.height, bpp);
     if (fits && blend) {
         const Curve curve = transfer_ == Transfer::PQ ? Curve::PQ : transfer_ == Transfer::HLG ? Curve::HLG : Curve::Gamma;
-        ok = interp_.RenderBlend(pair, interp_t, curve, dst);
+        ok = interp_.RenderBlend(pair, interp_t, curve, dst, ta, tb);
         if (ok) {
             ++blended_;
             t_render_.Add(NowMs() - t0);

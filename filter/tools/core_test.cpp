@@ -300,6 +300,15 @@ int main(int argc, char** argv) {
                 ok &= pass;
                 std::printf("  warp     t=%.2f  Y %6.1f dB  UV %6.1f dB  max diff %d  differing %.4f%%  %s\n", t,
                             c.psnr_y, c.psnr_uv, c.max_diff, 100 * c.differing, pass ? "ok" : "FAIL");
+                const fs::path soft = dir / ("soft_" + path.filename().string().substr(4));
+                if (!fs::exists(soft)) continue;  // old export
+                core.Synthesize(0, t, -1, 0, true);
+                core.Download(out.data(), pitch, out.data() + luma, pitch);
+                const Compare e = ComparePlanes(out, ReadBin<uint16_t>(soft, frame), luma);
+                const bool soft_ok = e.psnr >= 60.0;
+                ok &= soft_ok;
+                std::printf("  soft     t=%.2f  Y %6.1f dB  UV %6.1f dB  max diff %d  differing %.4f%%  %s\n", t,
+                            e.psnr_y, e.psnr_uv, e.max_diff, 100 * e.differing, soft_ok ? "ok" : "FAIL");
             }
 
             // 2a. blend without motion, against a double-precision version on the CPU
@@ -317,6 +326,23 @@ int main(int argc, char** argv) {
                     std::printf("  blend    w=%.2f curve %d  max diff %d  %s\n", w, static_cast<int>(curve), diff,
                                 pass ? "ok" : "FAIL");
                 }
+            // The same with both frames moved towards each other first: equal to the blend of two intermediate frames.
+            {
+                core.SetPairFlow(0, 0, fm_ref.data());
+                std::vector<uint16_t> ma(frame), mb(frame);
+                for (const auto& [t, m] : {std::pair<double, std::vector<uint16_t>*>{0.2, &ma}, {0.85, &mb}}) {
+                    core.Synthesize(0, t, -1, 0, true);
+                    core.Download(m->data(), pitch, m->data() + luma, pitch);
+                }
+                core.Blend(0, 0.25, Curve::PQ, 0.2, 0.85, true);
+                core.Download(out.data(), pitch, out.data() + luma, pitch);
+                int diff = 0;
+                const auto want = BlendRef(ma, mb, W, H, 0.25, MatrixCoeffs(cfg.matrix), Curve::PQ);
+                for (size_t i = 0; i < frame; ++i)
+                    if (want[i] != 0xffff) diff = std::max(diff, std::abs(static_cast<int>(out[i] >> 6) - static_cast<int>(want[i])));
+                ok &= diff <= 1;
+                std::printf("  blend    of moved frames  max diff %d  %s\n", diff, diff <= 1 ? "ok" : "FAIL");
+            }
             core.SetPairFlow(0, 0, fm_ref.data());
             core.Blend(0, 0.75, Curve::PQ);
             core.Download(out.data(), pitch, out.data() + luma, pitch);
@@ -433,7 +459,7 @@ int main(int argc, char** argv) {
             std::memcpy(src.get(), a.data(), frame * sizeof(uint16_t));
             auto* s = static_cast<uint16_t*>(src.get());
             auto* d = static_cast<uint16_t*>(dst.get());
-            double t_up = 0, t_prep = 0, t_flow = 0, t_syn = 0, t_down = 0;
+            double t_up = 0, t_prep = 0, t_flow = 0, t_syn = 0, t_down = 0, t_soft = 0;
             for (int i = 0; i < bench + 3; ++i) {
                 const int cur = (i + 1) % 3, prev = i % 3;
                 const auto c0 = Clock::now();
@@ -457,7 +483,12 @@ int main(int argc, char** argv) {
                     syn += Ms(s0, s1);
                     down += Ms(s1, s2);
                 }
+                const auto e0 = Clock::now();
+                for (double t : {0.4, 0.8}) core.Synthesize(0, t, -1, 0, true);
+                core.Sync();
+                const double soft_ms = Ms(e0, Clock::now());
                 if (i >= 3) {  // warm-up
+                    t_soft += soft_ms;
                     t_up += Ms(c0, c1);
                     t_prep += Ms(c1, c2);
                     t_flow += Ms(c2, c3);
@@ -471,6 +502,7 @@ int main(int argc, char** argv) {
             std::printf("  upload %.2f ms, convert+encoder %.2f ms, flow net %.2f ms, 2x derive+warp %.2f ms, "
                         "2x download %.2f ms\n",
                         t_up / nb, t_prep / nb, t_flow / nb, t_syn / nb, t_down / nb);
+            std::printf("  2x derive+warp with soft edges (very fast motion) %.2f ms\n", t_soft / nb);
             std::printf("  total %.2f ms of 41.7 ms (%.0f %%)\n", total, 100 * total / 41.7);
         }
 

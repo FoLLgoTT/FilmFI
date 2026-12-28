@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <cstdlib>
 #include <cwctype>
 #include <vector>
@@ -99,6 +100,84 @@ void FrameRateMeter::Push(int64_t start) {
 
 double BlendWeight(double phase, double step, bool whole) {
     return step > 0 && !whole ? std::min(1.0, std::max(0.0, (phase + 1.25 * step - 1.0) / step)) : 0.0;
+}
+
+std::vector<ShareLevel> ShareLevels(double step) {
+    if (!(step > 0) || step >= 1) return {{}};
+    for (int films = 1; films <= 2; ++films) {
+        const double n = std::round(films / step);
+        if (n <= films || std::fabs(films / step - n) >= 0.005 * n) continue;
+        // The same number between every two film frames.
+        const int of = static_cast<int>(n), most = (of - 1) / films;
+        std::vector<ShareLevel> levels;
+        for (int made = 1; made < most; ++made) levels.push_back({static_cast<double>(made * films) / of, made * films, of});
+        levels.push_back({1.0, most * films, of});
+        return levels;
+    }
+    // Without a pattern: at least one between every two film frames, which needs more than twice the rate.
+    if (step >= 0.5) return {{}};
+    return {{std::max(0.4, step), 0, 0}, {}};
+}
+
+ShareLevel PickShare(double share, double step) {
+    const std::vector<ShareLevel> levels = ShareLevels(step);
+    if (share >= kShareAll || levels.size() < 2) return levels.back();
+    return *std::min_element(levels.begin(), levels.end() - 1, [&](const ShareLevel& a, const ShareLevel& b) {
+        return std::fabs(a.share - share) < std::fabs(b.share - share);
+    });
+}
+
+static bool SameRatio(double a, double b) { return std::fabs(a - b) < 0.005 * b; }
+
+double RatioShares::Get(double step) const {
+    for (const Entry& e : entries_)
+        if (step > 0 && SameRatio(e.ratio, 1 / step)) return e.share;
+    return kShareDefault;
+}
+
+void RatioShares::Set(double step, double share) {
+    if (!(step > 0) || !(share > 0) || share > 1) return;
+    entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return SameRatio(e.ratio, 1 / step); }), entries_.end());
+    entries_.push_back({1 / step, share});
+    if (entries_.size() > kMost) entries_.erase(entries_.begin());
+}
+
+std::wstring RatioShares::Text() const {
+    std::wstring text;
+    for (const Entry& e : entries_) {
+        wchar_t buf[48];
+        swprintf(buf, 48, L"%ls%.5g=%.4g", text.empty() ? L"" : L";", e.ratio, e.share);
+        text += buf;
+    }
+    return text;
+}
+
+RatioShares RatioShares::Parse(const std::wstring& text) {
+    RatioShares r;
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find(L';', at), text.size());
+        double ratio = 0, share = 0;
+        if (swscanf_s(text.substr(at, end - at).c_str(), L"%lf=%lf", &ratio, &share) == 2 && ratio > 0) r.Set(1 / ratio, share);
+        at = end + 1;
+    }
+    return r;
+}
+
+double SharedTime(double phase, const ShareLevel& level) {
+    // Phases of a repeating pattern are multiples of 1 / of, give or take the rounding of the film's times.
+    const bool repeats = level.of > 0;
+    const int place = repeats ? static_cast<int>(std::floor(phase * level.of + 0.5)) : 0, film = level.of - level.made;
+    if (repeats && place >= level.of) return 1.0;
+    // Without a pattern the made frames take the last part of the time. With the margin for the rounded times none is
+    // missed where one lies exactly at the start (25 -> 60, every fifth film frame).
+    constexpr double kMargin = 0.025;
+    const double hold = 1.0 - level.share;
+    if (repeats ? place < film : phase < hold - kMargin) return 0.0;
+    if (!repeats || level.made <= film) return 0.5;
+    // More of them than film frames: each place as long as a film frame if that fits, else one after the other.
+    const int places = level.made % film ? level.made : level.made / film;
+    const int each = level.made / places;
+    return static_cast<double>((place - film) / each + 1) / (places + 1);
 }
 
 ShotPolicy::ShotPolicy(Mode mode, double custom, int lookahead, bool fast)

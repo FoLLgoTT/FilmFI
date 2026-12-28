@@ -8,7 +8,7 @@
 // where the flow explains almost nothing (warp ratio > kVetoRatio with motion of at least
 // kMinMotion), unless enough of the picture's structure is kept (SamePicture; less is enough if the
 // whole picture moves, see kMovingStructure) or nearly all is flat.
-// With `fast` (setting "No artifacts in fast scenes") scenes where most of the picture
+// With `fast` (setting "Reduced interpolation") scenes where most of the picture
 // moves very fast (motion_p50 >= kFastOn) are not interpolated at all: from the first pair of a shot,
 // or within a shot the second pair in a row >= kFastMid, until kFastHold pairs in a row are below
 // kFastOff, or a cut. They show the film frames evenly (BlendWeight): every film frame stands equally
@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <vector>
 
 #include "film_core.h"  // PairStats
 
@@ -67,6 +68,35 @@ constexpr int kFastHold = 3;
 // whole (see WholeRatio): 0, as repeating the film frames is even already and a blend would only add
 // double contours.
 double BlendWeight(double phase, double step, bool whole);
+// Very fast scenes in which only some of the output frames are made (Settings::blend_shares), the others are untouched
+// film frames. The numbers depend on the rates: from one between every two film frames (24 -> 60: 2 of 5, 24 -> 120: 1 of 5)
+// up to all but one per film frame. The last level is that one, "all", at the output frames' own times; at twice the
+// film's rate it is the only one.
+struct ShareLevel {
+    double share = 1.0;    // made share of the output frames; 1: the level "all"
+    int made = 0, of = 0;  // the same as numbers, 0 if the pattern does not repeat within two film frames (24 -> 50)
+};
+std::vector<ShareLevel> ShareLevels(double step);  // step: from the mean rates
+ShareLevel PickShare(double share, double step);  // "all" from kShareAll on, else the nearest of the others, if there are any
+constexpr double kShareAll = 0.95;
+constexpr double kShareDefault = 0.45;  // about the middle: 2 of 5, 1 of 3, 2 of 4, 3 of 6; at twice the film's rate the only level
+// The share set for each ratio of output to source rate (24 -> 60 and 23.976 -> 59.94 are the same one). Unset: kShareDefault.
+class RatioShares {
+public:
+    double Get(double step) const;  // step: source rate / output rate
+    void Set(double step, double share);
+    std::wstring Text() const;      // "2.5=0.4;5=0.6"
+    static RatioShares Parse(const std::wstring& text);  // skips what is not valid
+
+private:
+    static constexpr size_t kMost = 24;  // the ones set longest ago are dropped
+    struct Entry { double ratio, share; };
+    std::vector<Entry> entries_;
+};
+// Time in the pair that the output frame at `phase` shows at a level other than "all": 0 the earlier film frame, 1 the
+// later one, else a frame between them. The made frames stand at even distances for about as long as the film frames:
+// 24 -> 60 gives 0 0 1/2 | 0 1/2, 24 -> 120 gives 0 0 0 1/2 1/2.
+double SharedTime(double phase, const ShareLevel& level);
 // True if every film frame lasts a whole number of output frames (24 -> 48 or 120, 29.97 -> 59.94, also
 // 24.000 -> 47.952). From the mean rates: single frame times are often rounded to milliseconds,
 // which would make 24 -> 50 (2.08) look whole for some pairs.

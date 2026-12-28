@@ -151,6 +151,71 @@ int main(int argc, char** argv) {
         for (const Case& c : cases)
             for (size_t i = 0; i < c.phases.size(); ++i)
                 bad += std::fabs(BlendWeight(c.phases[i], c.source / c.output, WholeRatio(c.source, c.output)) - c.want[i]) > 1e-9;
+        // Levels of the made frames for the rates; the last one is "all".
+        struct Levels { double source, output; int of; std::vector<int> made; };
+        for (const Levels& c : {Levels{25, 50, 2, {1}}, Levels{24, 47.952, 2, {1}}, Levels{24, 60, 5, {2, 4}}, Levels{23.976, 59.94, 5, {2, 4}},
+                                Levels{24, 72, 3, {1, 2}}, Levels{24, 96, 4, {1, 2, 3}}, Levels{24, 120, 5, {1, 2, 3, 4}}, Levels{24, 144, 6, {1, 2, 3, 4, 5}},
+                                Levels{40, 60, 3, {2}}, Levels{25, 60, 0, {0, 0}}, Levels{24, 50, 0, {0, 0}}, Levels{50, 60, 0, {0}}, Levels{60, 60, 0, {0}}}) {
+            const std::vector<ShareLevel> levels = ShareLevels(c.source / c.output);
+            bad += levels.size() != c.made.size() || levels.back().share != 1.0;
+            for (size_t i = 0; i < levels.size() && i < c.made.size(); ++i) {
+                bad += levels[i].made != c.made[i] || levels[i].of != c.of;
+                bad += PickShare(levels[i].share, c.source / c.output).share != levels[i].share;
+            }
+        }
+        // One setting per ratio of the rates, kept as text.
+        {
+            RatioShares s;
+            s.Set(24 / 60.0, 0.4);
+            s.Set(24 / 120.0, 0.6);
+            s.Set(23.976 / 59.94, 1.0);  // the same ratio as the first
+            s.Set(25 / 60.0, 0.42);
+            for (const RatioShares& r : {s, RatioShares::Parse(s.Text())})
+                bad += r.Get(0.4) != 1.0 || r.Get(23.976 / 119.88) != 0.6 || r.Get(25 / 59.94) != 0.42 || r.Get(24 / 48.0) != kShareDefault || r.Get(0) != kShareDefault;
+            const RatioShares broken = RatioShares::Parse(L"x;2.5=0.4;;3=7;=1;-1=0.5;5=0.6/2");
+            bad += broken.Text() != L"2.5=0.4;5=0.6" || !RatioShares::Parse(L"").Text().empty();
+            for (int i = 0; i < 100; ++i) s.Set(1 / (2 + i * 0.1), 0.5);
+            bad += s.Text().size() > 500 || s.Get(1 / 11.9) != 0.5;
+        }
+        // Which time of the pair each output frame shows (phases in the order of the output).
+        struct Shared { double source, output; double share; int made; std::vector<double> want; };
+        struct Default { double source, output; int made, of; };
+        for (const Default& c : {Default{24, 48, 1, 2}, Default{25, 50, 1, 2}, Default{23.976, 59.94, 2, 5}, Default{24, 72, 1, 3},
+                                 Default{24, 96, 2, 4}, Default{24, 120, 2, 5}, Default{24, 144, 3, 6}}) {
+            const double step = c.source / c.output;
+            const ShareLevel level = PickShare(RatioShares().Get(step), step);
+            bad += level.made != c.made || level.of != c.of;
+        }
+        const double third = 1 / 3.0, two = 2 / 3.0;
+        const Shared shared[] = {{24, 60, 0.2, 2, {0, 0, 0.5, 0, 0.5}}, {23.976, 59.94, 0.8, 2, {0, 0, 0.5, 0, 0.5}},
+                                 {24, 72, 0.4, 1, {0, 0, 0.5}}, {24, 96, 0.5, 2, {0, 0, 0.5, 0.5}}, {24, 120, 0.4, 2, {0, 0, 0, 0.5, 0.5}},
+                                 {24, 120, 0.2, 1, {0, 0, 0, 0, 0.5}}, {24, 144, 0.333, 2, {0, 0, 0, 0, 0.5, 0.5}},
+                                 {24, 120, 0.6, 3, {0, 0, 0.25, 0.5, 0.75}}, {24, 144, 0.5, 3, {0, 0, 0, 0.5, 0.5, 0.5}},
+                                 {24, 144, 0.7, 4, {0, 0, third, third, two, two}}};
+        for (const Shared& c : shared) {
+            const double step = c.source / c.output;
+            const ShareLevel level = PickShare(c.share, step);
+            bad += level.made != c.made;
+            for (size_t i = 0; i < c.want.size(); ++i) {
+                double phase = std::fmod(static_cast<double>(i) * (c.output < 70 ? 0.4 : 1.0 / level.of), 1.0);
+                if (phase > 0.999) phase = 0;
+                for (const double off : {0.0, 0.02, -0.02})  // times rounded to milliseconds
+                    bad += std::fabs(phase + off < 0 ? SharedTime(1 + phase + off, level) - 1.0 : SharedTime(phase + off, level) - c.want[i]) > 1e-9;
+            }
+        }
+        // Rates without a pattern: a made frame between every two film frames, also with rounded times.
+        for (const Ratio& r : {Ratio{25, 60, false}, Ratio{25, 59.94, false}, Ratio{24, 50, false}, Ratio{23.976, 50, false}, Ratio{25, 72, false}}) {
+            const double step = r.source / r.output;
+            std::vector<int> made(400);
+            for (int i = 0; i < 390 / step; ++i) {
+                const double film = std::floor(i * step + 1e-9), phase = std::max(0.0, i * step - film);
+                for (const double off : {0.0, 0.0125, -0.0125}) {
+                    const double x = SharedTime(std::clamp(phase + off, 0.0, 1.0), PickShare(0.4, step));
+                    if (x > 0.05 && x < 0.95) made[static_cast<size_t>(film)] |= off == 0 ? 1 : off > 0 ? 2 : 4;
+                }
+            }
+            for (int i = 0; i < 380; ++i) bad += made[i] != 7;
+        }
         for (const Ratio& r : ratios) bad += WholeRatio(r.source, r.output) != r.whole;
         // The meter: times rounded to milliseconds, a gap, a seek; output rate, whole or not.
         struct Meter { double fps, output; bool whole; };

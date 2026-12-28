@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 550" width="860" height="550" role="img">
+<title>Interpolated frames: which output frames are made at 48, 60, 72 and 120 Hz</title>
+<style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
+.t{font-size:15px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}.l{font-size:13.5px;font-weight:600;fill:#2b666f}.w{font-size:15px;font-weight:600;fill:#a8590f}
+.c{fill:#fff;stroke:#d3dcdd}.g{fill:#eef5f5;stroke:#c3d8da}
+.f{fill:none;stroke:#9ab6ba;stroke-width:2}.v{fill:none;stroke:#9ab6ba;stroke-dasharray:4 4}.e{fill:none;stroke:#9ab6ba}
+.a{fill:none;stroke:#3a9a4c;stroke-width:2}.h{fill:#3a9a4c}.d{fill:none;stroke:#dd8a35;stroke-width:2}.i{fill:#dd8a35}
+.o{fill:#2f8791}.n{fill:#ffe9d1;stroke:#dd8a35;stroke-width:3}.r{fill:#dcf2df;stroke:#3a9a4c;stroke-width:3}.m{font-size:15px;font-weight:600;fill:#25743a}
+.wh{font-size:14px;font-weight:600;fill:#fff}.nb{fill:#ffe9d1;stroke:#dd8a35;stroke-width:1.5}.bb{fill:#dcf2df;stroke:#3a9a4c;stroke-width:1.5}.bt{font-size:13px;font-weight:600;fill:#25743a}.nt{font-size:13px;font-weight:600;fill:#a8590f}.q{fill:none;stroke:#3a9a4c;stroke-width:2;stroke-dasharray:3 3}.ob{fill:#2f8791;opacity:.3}
+@media (prefers-color-scheme:dark){.t{fill:#eef5f5}.s{fill:#b3c5c8}.l{fill:#7cc3cb}.w{fill:#f0ad66}
+.c{fill:#0d1317;stroke:#26343a}.g{fill:#12222a;stroke:#24424b}.v,.e,.f{stroke:#456a74}
+.a{stroke:#62c274}.h{fill:#62c274}.d{stroke:#e0913c}.i{fill:#e0913c}.o{fill:#4cb3bf}.n{fill:#4d3014;stroke:#e0913c}.r{fill:#17401f;stroke:#62c274}.m{fill:#7fd08e}.wh{fill:#0d1317}.nb{fill:#4d3014;stroke:#e0913c}.bb{fill:#17401f;stroke:#62c274}.bt{fill:#7fd08e}.nt{fill:#f0ad66}.q{stroke:#62c274}.ob{fill:#4cb3bf}}</style>
+<defs><marker id="i" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="i" d="M0 0L8 4L0 8z"/></marker></defs>
+<rect class="c" x=".5" y=".5" width="859" height="549" rx="14"/>
+<text class="l" x="36" y="36">“Interpolated frames”: which output frames are made</text>
+<text class="s" x="36" y="56">Output frames during two film frames, A and B. The numbers show how far a made frame is on the way</text>
+<text class="s" x="36" y="73">from one film frame to the next, in percent, at full strength.</text>
+<rect class="g" x="20" y="90" width="820" height="48" rx="10"/>
+<text class="t" x="36" y="119">48 Hz</text>
+<text class="t" x="120" y="119">1 of 2</text>
+<rect class="o" x="211.5" y="100" width="149.5" height="28" rx="5"/>
+<text class="wh" x="286.25" y="119" text-anchor="middle">A</text>
+<rect class="nb" x="364" y="100" width="149.5" height="28" rx="5"/>
+<text class="nt" x="438.75" y="119" text-anchor="middle">50</text>
+<rect class="o" x="516.5" y="100" width="149.5" height="28" rx="5"/>
+<text class="wh" x="591.25" y="119" text-anchor="middle">B</text>
+<rect class="nb" x="669" y="100" width="149.5" height="28" rx="5"/>
+<text class="nt" x="743.75" y="119" text-anchor="middle">50</text>
+<text class="t" x="36" y="171">60 Hz</text>
+<text class="t" x="120" y="171">2 of 5</text>
+<rect class="o" x="211.5" y="152" width="119" height="28" rx="5"/>
+<text class="wh" x="271" y="171" text-anchor="middle">A</text>
+<rect class="o" x="333.5" y="152" width="119" height="28" rx="5"/>
+<text class="wh" x="393" y="171" text-anchor="middle">A</text>
+<rect class="nb" x="455.5" y="152" width="119" height="28" rx="5"/>
+<text class="nt" x="515" y="171" text-anchor="middle">50</text>
+<rect class="o" x="577.5" y="152" width="119" height="28" rx="5"/>
+<text class="wh" x="637" y="171" text-anchor="middle">B</text>
+<rect class="nb" x="699.5" y="152" width="119" height="28" rx="5"/>
+<text class="nt" x="759" y="171" text-anchor="middle">50</text>
+<text class="t" x="120" y="207">4 of 5</text>
+<rect class="nb" x="211.5" y="188" width="119" height="28" rx="5"/>
+<text class="nt" x="271" y="207" text-anchor="middle">80</text>
+<rect class="nb" x="333.5" y="188" width="119" height="28" rx="5"/>
+<text class="nt" x="393" y="207" text-anchor="middle">20</text>
+<rect class="nb" x="455.5" y="188" width="119" height="28" rx="5"/>
+<text class="nt" x="515" y="207" text-anchor="middle">60</text>
+<rect class="o" x="577.5" y="188" width="119" height="28" rx="5"/>
+<text class="wh" x="637" y="207" text-anchor="middle">B</text>
+<rect class="nb" x="699.5" y="188" width="119" height="28" rx="5"/>
+<text class="nt" x="759" y="207" text-anchor="middle">40</text>
+<rect class="g" x="20" y="230" width="820" height="84" rx="10"/>
+<text class="t" x="36" y="259">72 Hz</text>
+<text class="t" x="120" y="259">1 of 3</text>
+<rect class="o" x="211.5" y="240" width="98.6667" height="28" rx="5"/>
+<text class="wh" x="260.833" y="259" text-anchor="middle">A</text>
+<rect class="o" x="313.167" y="240" width="98.6667" height="28" rx="5"/>
+<text class="wh" x="362.5" y="259" text-anchor="middle">A</text>
+<rect class="nb" x="414.833" y="240" width="98.6667" height="28" rx="5"/>
+<text class="nt" x="464.167" y="259" text-anchor="middle">50</text>
+<rect class="o" x="516.5" y="240" width="98.6667" height="28" rx="5"/>
+<text class="wh" x="565.833" y="259" text-anchor="middle">B</text>
+<rect class="o" x="618.167" y="240" width="98.6667" height="28" rx="5"/>
+<text class="wh" x="667.5" y="259" text-anchor="middle">B</text>
+<rect class="nb" x="719.833" y="240" width="98.6667" height="28" rx="5"/>
+<text class="nt" x="769.167" y="259" text-anchor="middle">50</text>
+<text class="t" x="120" y="295">2 of 3</text>
+<rect class="nb" x="211.5" y="276" width="98.6667" height="28" rx="5"/>
+<text class="nt" x="260.833" y="295" text-anchor="middle">67</text>
+<rect class="o" x="313.167" y="276" width="98.6667" height="28" rx="5"/>
+<text class="wh" x="362.5" y="295" text-anchor="middle">A</text>
+<rect class="nb" x="414.833" y="276" width="98.6667" height="28" rx="5"/>
+<text class="nt" x="464.167" y="295" text-anchor="middle">33</text>
+<rect class="nb" x="516.5" y="276" width="98.6667" height="28" rx="5"/>
+<text class="nt" x="565.833" y="295" text-anchor="middle">67</text>
+<rect class="o" x="618.167" y="276" width="98.6667" height="28" rx="5"/>
+<text class="wh" x="667.5" y="295" text-anchor="middle">B</text>
+<rect class="nb" x="719.833" y="276" width="98.6667" height="28" rx="5"/>
+<text class="nt" x="769.167" y="295" text-anchor="middle">33</text>
+<text class="t" x="36" y="347">120 Hz</text>
+<text class="t" x="120" y="347">1 of 5</text>
+<rect class="o" x="211.5" y="328" width="58" height="28" rx="5"/>
+<text class="wh" x="240.5" y="347" text-anchor="middle">A</text>
+<rect class="o" x="272.5" y="328" width="58" height="28" rx="5"/>
+<text class="wh" x="301.5" y="347" text-anchor="middle">A</text>
+<rect class="o" x="333.5" y="328" width="58" height="28" rx="5"/>
+<text class="wh" x="362.5" y="347" text-anchor="middle">A</text>
+<rect class="o" x="394.5" y="328" width="58" height="28" rx="5"/>
+<text class="wh" x="423.5" y="347" text-anchor="middle">A</text>
+<rect class="nb" x="455.5" y="328" width="58" height="28" rx="5"/>
+<text class="nt" x="484.5" y="347" text-anchor="middle">50</text>
+<rect class="o" x="516.5" y="328" width="58" height="28" rx="5"/>
+<text class="wh" x="545.5" y="347" text-anchor="middle">B</text>
+<rect class="o" x="577.5" y="328" width="58" height="28" rx="5"/>
+<text class="wh" x="606.5" y="347" text-anchor="middle">B</text>
+<rect class="o" x="638.5" y="328" width="58" height="28" rx="5"/>
+<text class="wh" x="667.5" y="347" text-anchor="middle">B</text>
+<rect class="o" x="699.5" y="328" width="58" height="28" rx="5"/>
+<text class="wh" x="728.5" y="347" text-anchor="middle">B</text>
+<rect class="nb" x="760.5" y="328" width="58" height="28" rx="5"/>
+<text class="nt" x="789.5" y="347" text-anchor="middle">50</text>
+<text class="t" x="120" y="383">2 of 5</text>
+<rect class="o" x="211.5" y="364" width="58" height="28" rx="5"/>
+<text class="wh" x="240.5" y="383" text-anchor="middle">A</text>
+<rect class="o" x="272.5" y="364" width="58" height="28" rx="5"/>
+<text class="wh" x="301.5" y="383" text-anchor="middle">A</text>
+<rect class="o" x="333.5" y="364" width="58" height="28" rx="5"/>
+<text class="wh" x="362.5" y="383" text-anchor="middle">A</text>
+<rect class="nb" x="394.5" y="364" width="58" height="28" rx="5"/>
+<text class="nt" x="423.5" y="383" text-anchor="middle">50</text>
+<rect class="nb" x="455.5" y="364" width="58" height="28" rx="5"/>
+<text class="nt" x="484.5" y="383" text-anchor="middle">50</text>
+<rect class="o" x="516.5" y="364" width="58" height="28" rx="5"/>
+<text class="wh" x="545.5" y="383" text-anchor="middle">B</text>
+<rect class="o" x="577.5" y="364" width="58" height="28" rx="5"/>
+<text class="wh" x="606.5" y="383" text-anchor="middle">B</text>
+<rect class="o" x="638.5" y="364" width="58" height="28" rx="5"/>
+<text class="wh" x="667.5" y="383" text-anchor="middle">B</text>
+<rect class="nb" x="699.5" y="364" width="58" height="28" rx="5"/>
+<text class="nt" x="728.5" y="383" text-anchor="middle">50</text>
+<rect class="nb" x="760.5" y="364" width="58" height="28" rx="5"/>
+<text class="nt" x="789.5" y="383" text-anchor="middle">50</text>
+<text class="t" x="120" y="419">3 of 5</text>
+<rect class="o" x="211.5" y="400" width="58" height="28" rx="5"/>
+<text class="wh" x="240.5" y="419" text-anchor="middle">A</text>
+<rect class="o" x="272.5" y="400" width="58" height="28" rx="5"/>
+<text class="wh" x="301.5" y="419" text-anchor="middle">A</text>
+<rect class="nb" x="333.5" y="400" width="58" height="28" rx="5"/>
+<text class="nt" x="362.5" y="419" text-anchor="middle">25</text>
+<rect class="nb" x="394.5" y="400" width="58" height="28" rx="5"/>
+<text class="nt" x="423.5" y="419" text-anchor="middle">50</text>
+<rect class="nb" x="455.5" y="400" width="58" height="28" rx="5"/>
+<text class="nt" x="484.5" y="419" text-anchor="middle">75</text>
+<rect class="o" x="516.5" y="400" width="58" height="28" rx="5"/>
+<text class="wh" x="545.5" y="419" text-anchor="middle">B</text>
+<rect class="o" x="577.5" y="400" width="58" height="28" rx="5"/>
+<text class="wh" x="606.5" y="419" text-anchor="middle">B</text>
+<rect class="nb" x="638.5" y="400" width="58" height="28" rx="5"/>
+<text class="nt" x="667.5" y="419" text-anchor="middle">25</text>
+<rect class="nb" x="699.5" y="400" width="58" height="28" rx="5"/>
+<text class="nt" x="728.5" y="419" text-anchor="middle">50</text>
+<rect class="nb" x="760.5" y="400" width="58" height="28" rx="5"/>
+<text class="nt" x="789.5" y="419" text-anchor="middle">75</text>
+<text class="t" x="120" y="455">4 of 5</text>
+<rect class="nb" x="211.5" y="436" width="58" height="28" rx="5"/>
+<text class="nt" x="240.5" y="455" text-anchor="middle">60</text>
+<rect class="nb" x="272.5" y="436" width="58" height="28" rx="5"/>
+<text class="nt" x="301.5" y="455" text-anchor="middle">80</text>
+<rect class="o" x="333.5" y="436" width="58" height="28" rx="5"/>
+<text class="wh" x="362.5" y="455" text-anchor="middle">A</text>
+<rect class="nb" x="394.5" y="436" width="58" height="28" rx="5"/>
+<text class="nt" x="423.5" y="455" text-anchor="middle">20</text>
+<rect class="nb" x="455.5" y="436" width="58" height="28" rx="5"/>
+<text class="nt" x="484.5" y="455" text-anchor="middle">40</text>
+<rect class="nb" x="516.5" y="436" width="58" height="28" rx="5"/>
+<text class="nt" x="545.5" y="455" text-anchor="middle">60</text>
+<rect class="nb" x="577.5" y="436" width="58" height="28" rx="5"/>
+<text class="nt" x="606.5" y="455" text-anchor="middle">80</text>
+<rect class="o" x="638.5" y="436" width="58" height="28" rx="5"/>
+<text class="wh" x="667.5" y="455" text-anchor="middle">B</text>
+<rect class="nb" x="699.5" y="436" width="58" height="28" rx="5"/>
+<text class="nt" x="728.5" y="455" text-anchor="middle">20</text>
+<rect class="nb" x="760.5" y="436" width="58" height="28" rx="5"/>
+<text class="nt" x="789.5" y="455" text-anchor="middle">40</text>
+<path class="e" d="M20 488H840"/>
+<rect class="o" x="37.5" y="504" width="27" height="28" rx="5"/>
+<text class="wh" x="51" y="523" text-anchor="middle">A</text>
+<text class="t" x="76" y="516">Film frame</text>
+<text class="s" x="76" y="533">untouched</text>
+<rect class="nb" x="237.5" y="504" width="37" height="28" rx="5"/>
+<text class="nt" x="256" y="523" text-anchor="middle">50</text>
+<text class="t" x="286" y="516">Interpolated frame</text>
+<text class="s" x="286" y="533">the lower the relative strength, the less it is moved</text>
+</svg>

@@ -31,8 +31,9 @@ interpolation whose strength could be set freely. FilmFI closes that gap:
   - cuts are detected and never blended, and lightning is not taken for a cut
     (see [Cuts and flashes](#cuts-and-flashes));
   - pairs whose motion the network cannot match show a source frame instead of a smeared frame;
-  - very fast motion is analysed at a lower network resolution, where large displacements are
-    found reliably.
+  - very fast scenes are treated on their own: the borders of moving objects are softened, and
+    interpolation can be reduced down to showing only film frames
+    (see [Fast scenes](#fast-scenes)).
 - **Exact timing.** Output frames are placed on the exact grid of the display's refresh rate
   (23.976 fps → 59.94 Hz is a ratio of 2.5), with no uneven cadence. FilmFI even measures how far the
   clocks of the display and the sound device are apart, so that no frame is repeated or dropped because of it
@@ -60,6 +61,80 @@ judder that remains.
 
 The ratio is 2.5, so only every second source frame is shown itself. The steps are 20%, 20%, 70%, 20% and
 70% instead of 40% each.
+
+## Fast scenes
+
+Very fast motion is the hardest case for every interpolation. Within one film frame the picture moves by hundreds of
+pixels, everything is blurred by the exposure, and behind moving objects new background appears that the other frame
+does not show. There the motion network makes mistakes: smears, torn edges, and ghosts beside thin objects. FilmFI
+recognises such scenes by the measured motion and has three settings against it:
+
+| Setting | What it does | Price |
+|---|---|---|
+| [Soften motion borders](#soften-motion-borders) | softens the borders between two motions | a little less sharpness there, a little GPU time |
+| [Reduced interpolation](#reduced-interpolation) | shows film frames instead of interpolated ones, or interpolates only partly | more judder in these scenes |
+| [Reduced network resolution](#reduced-network-resolution) (not recommended, off by default) | searches the motion at a lower network resolution, which finds large movements more reliably | parts of objects flicker visibly more |
+
+All other scenes stay as they are. "Reduced interpolation" steps in only where most of the picture moves very fast, from about 3% of
+the picture's width per film frame at the start of a shot, or 5% within one. The other two begin a little earlier.
+
+### Soften motion borders
+
+<p align="center"><img src="docs/fast-soft-edges.svg" alt="Soft edges: at the border between an object that stands almost still and a fast background, a pixel is rendered as the mean of several places around it; a wrong border then fades instead of showing as a hard contour" width="860"></p>
+
+Around an object that the camera follows, two motions meet, and the network rarely finds the border exactly. In every
+output frame it is wrong in another way, which shows as a flickering contour. FilmFI therefore renders each pixel there
+as the mean of several places around it. The mistake stays, but with soft edges it is much less visible. Areas with only
+one motion keep their sharpness.
+
+### Reduced interpolation
+
+What is not interpolated cannot have interpolation errors. Two sliders set how much is interpolated in very fast scenes. By
+default about half of the output frames are made there, as strongly as in all other scenes, and the others are untouched
+film frames.
+
+With the relative strength at Off, FilmFI shows only film frames, each for the same time:
+
+<p align="center"><img src="docs/fast-blend.svg" alt="Output frames during two film frames without interpolation: 24 fps to 48 Hz shows each film frame twice; 24 fps to 60 Hz would repeat them unevenly, three times and twice; FilmFI blends the output frame in which the film frame changes, so that each film frame lasts 2.5 output frames" width="860"></p>
+
+- **Whole ratios** such as 24 to 48 or 120 Hz and 25 to 50 Hz need no blend: every film frame is repeated equally often.
+- **Other ratios** such as 24 to 60 Hz would give an uneven rhythm. There the output frame in which the film frame changes is
+  a blend of both.
+
+The judder is that of the film itself. The two sliders set the balance between this and full interpolation.
+
+**Interpolated frames** sets how many of the output frames are made. The others are untouched film frames:
+
+<p align="center"><img src="docs/fast-levels.svg" alt="Levels of the slider: at 48 Hz 1 of 2 output frames is made; at 60 Hz 2 or 4 of 5; at 72 Hz 1 or 2 of 3; at 120 Hz 1, 2, 3 or 4 of 5; the numbers in the made frames show their place between two film frames in percent" width="860"></p>
+
+The slider only offers levels that fit the film and the display, and keeps its position for each ratio. Fewer made frames mean
+fewer frames with artifacts, more of them mean smoother motion. The default is about
+the middle: 2 of 5 at 60 and 120 Hz, 1 of 3 at 72 Hz. At twice the film's rate there is only one level.
+
+**Relative strength** sets how far the made frames move, as a share of the strength that applies to all scenes:
+
+<p align="center"><img src="docs/fast-strength.svg" alt="A made frame halfway between film frames A and B at relative strength Off, 50 and 100 percent: at 24 fps to 48 Hz film frame A is moved by nothing, a quarter and half of the way; at 24 fps to 60 Hz both film frames are moved towards each other and blended, until they meet halfway at 100 percent" width="860"></p>
+
+- **Off** moves nothing. Only film frames and their blends are shown, whatever the other slider says.
+- **In between** the motion gets smoother step by step, and artifacts come back.
+- **100%** (default) is as strong as in all other scenes. With all frames made, the highest level, "Reduced interpolation" then
+  changes nothing; at twice the film's rate that is the only level.
+
+With a strength of 60%, a relative strength of 50% gives 30%; the property page shows the result in brackets.
+
+### Reduced network resolution
+
+**Not recommended, and off by default:** parts of objects flicker visibly more, because the small network often
+breaks up thin and small details.
+
+The network finds motion only over a limited distance, counted in its own pixels. At a high network resolution very fast
+motion can be longer than that, which leaves smears. With this setting FilmFI uses a smaller network for fast pairs, 480 pixels
+wide, and returns to the set one when the motion gets slower. If the set network is already that small, the setting changes nothing.
+
+### Which scenes count as fast
+
+To see where FilmFI takes a scene as very fast, switch on "Show the kind of every frame" on the property page: most
+frames are then named "fast scene". The exact rules are in the [technical notes](filter/README.md#decisions-per-pair).
 
 ## Cuts and flashes
 
@@ -215,8 +290,11 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | Double the network size for FHD and smaller | on (default): the same network as for UHD, at 0.25 960 pixels wide / off: half of that, less GPU load |
 | Maximum output rate | 60 (default), 120 or 144 fps |
 | Stable pans | on (default) / off |
-| Fewer smears | on (default) / off |
-| No artifacts in fast scenes | on (default) / off |
+| Fast scenes: Soften motion borders | on (default) / off. Works with and without "Reduced network resolution" (see [there](#soften-motion-borders)) |
+| Fast scenes: Reduced interpolation | on (default) / off (see [there](#reduced-interpolation)) |
+| … Interpolated frames | how many of the output frames are made in very fast scenes, for example 2 or 4 of 5 from 24 fps to 60 Hz. The default is about the middle, here 2 of 5. Disabled without a video, where there is only one level, and with the relative strength at Off |
+| … Relative strength | Off, 10% to 100% (default) of the strength at the top: how far these frames move |
+| Fast scenes: Reduced network resolution | off (default) / on: not recommended, parts of objects flicker visibly more (see [there](#reduced-network-resolution)) |
 | D3D11 native: input, output | on (default) / off, each: decoded frames come from LAV Video, and finished frames go to madVR, as textures on the GPU instead of through memory, which costs less time per frame. The input needs LAV's hardware decoder "D3D11" with the device "Automatic (Native)". Where the other side does not support it, the frames go through memory. Counts from the next video on |
 | Debugging | show the kind of every frame, colour cuts red: both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |

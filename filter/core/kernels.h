@@ -52,9 +52,17 @@ void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& 
 
 // Intermediate frame: flows + mask (5 planes pw x ph, only the nw x nh crop is used) upsampled to
 // the Y and the CbCr plane, backward warping of both source frames, blending, rounding to the
-// format's bit depth.
+// format's bit depth. mean (LaunchSoftFlowMask, of the same fm; or null): every pixel is the weighted mean over the
+// flows + masks at nine places around it, which softens the hard contours where two motions meet. The places
+// reach 0.21 % of the picture's width far, and at least 2 network pixels; where the motion jumps they are 25 (chroma: nine)
+// and reach up to 0.42 %. Where that makes no difference, one place with the mean flow and mask is enough.
 void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g,
-                   const YuvFrame& out, cudaStream_t s);
+                   const YuvFrame& out, cudaStream_t s, const float* mean = nullptr);
+
+// For soft edges, 12 planes pw x ph: 0-4 flows + masks averaged over the nine places; 5 where the picture needs all places
+// (> 0), tried at one pixel per network pixel; 6 scratch; 7 how far the places reach (network pixels); 8-11 the
+// flows of fm as one float4 per pixel. a, b: as for LaunchWarpYuv.
+void LaunchSoftFlowMask(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g, float* mean, cudaStream_t s);
 
 // Transfer function of the samples, for blending in linear light.
 enum class Curve { Gamma, PQ, HLG };

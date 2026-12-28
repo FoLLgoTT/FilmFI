@@ -104,6 +104,7 @@ def main():
         for t in ts:
             name = f"out_t{t:.2f}.p010"
             write_p010(os.path.join(d, name), core.synth(a, b, fm05, t))
+            write_p010(os.path.join(d, "soft_" + name[4:]), core.synth(a, b, fm05, t, soft=True))
             outs.append({"t": t, "file": name})
         meta["cases"].append({"dir": os.path.basename(d), "frame": f, "outputs": outs,
                               "stats": {k: v for k, v in st.__dict__.items() if k != "cut"},

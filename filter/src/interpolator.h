@@ -129,7 +129,8 @@ public:
     static constexpr int kMaxCarry = kLookahead + 3;
     bool Render(int64_t pair, double t, const FrameTarget& dst, int64_t motion = -1);
     // The pair's two source frames blended without motion, w = share of the later one.
-    bool RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst);
+    // ta, tb: moved to these times of the pair first (0 and 1: as they are).
+    bool RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst, double ta = 0.0, double tb = 1.0);
     // A pushed source frame from the GPU copy.
     bool RenderSource(uint64_t seq, const FrameTarget& dst);
     // Debugging: the frames rendered from here on are tinted red.
@@ -167,12 +168,21 @@ private:
     bool fast_blend_ = true;          // Settings::fast_blend
     ShotPolicy policy_;
     CutDetector cuts_;
-    ResolutionSwitch switch_;         // network set of the next pair
+    ResolutionSwitch switch_;         // very fast motion: network set of the next pair, soft edges
     double fast_res_ = 0;
     std::atomic<uint64_t> pair_count_{0}, fast_count_{0};
     bool log_pairs_ = false;          // FILMFI_LOG_PAIRS: statistics and decision of every pair
+    bool soft_edges_ = true;          // Settings::soft_edges
     bool camera_ = true;              // camera-motion fit per pair (Settings::camera)
     bool tint_ = false;
+    // What the core's output picture shows: an output frame with the same picture (SharedTime: halfway, several times
+    // in a row) is not computed again. pair -1: unknown.
+    struct Made {
+        int64_t pair = -1;
+        double w = -1, ta = 0, tb = 0;  // w -1: intermediate frame at ta
+        bool operator==(const Made& o) const { return pair == o.pair && w == o.w && ta == o.ta && tb == o.tb; }
+    };
+    Made made_;
     bool final_ = false;              // Finish() called
     mutable std::mutex err_mu_;
     std::string last_error_;
@@ -208,6 +218,7 @@ private:
     };
     uint64_t frame_seq_[kFrameSlots] = {};
     bool frame_valid_[kFrameSlots] = {};
+    bool pair_fast_[kPairSlots] = {};  // pair of very fast motion (switch_)
     std::vector<PairInfo> pairs_;     // not yet released, in order
     int next_frame_ = 0;
     int last_frame_ = -1;             // slot of the last pushed frame (-1: none since Reset)

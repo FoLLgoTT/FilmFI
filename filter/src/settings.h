@@ -3,7 +3,8 @@
 //   FILMFI_MODE (off/1-5/custom), FILMFI_CUSTOM (strength 0.05-1), FILMFI_NETWORK_RES, FILMFI_MAX_FPS, FILMFI_LOG (log file path),
 //   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1), FILMFI_DOUBLE_FHD (0/1),
 //   FILMFI_FAST_BLEND (0/1), FILMFI_SHOW_KIND (0/1), FILMFI_TINT_CUTS (0/1),
-//   FILMFI_NATIVE_INPUT (0/1), FILMFI_NATIVE_OUTPUT (0/1), FILMFI_CLOCK_SYNC (0/1).
+//   FILMFI_NATIVE_INPUT (0/1), FILMFI_NATIVE_OUTPUT (0/1), FILMFI_CLOCK_SYNC (0/1),
+//   FILMFI_SOFT_EDGES (0/1), FILMFI_BLEND_MOTION (0-1), FILMFI_BLEND_SHARE (0-1, for every ratio of the rates).
 // The motion network is always IFRNet-L.
 // The filter reads the settings at every playback start, seek and new segment; the property page
 // writes them.
@@ -20,15 +21,25 @@ namespace filmfi {
 constexpr double kMaxFpsChoices[] = {60.0, 120.0, 144.0};
 constexpr int kMaxFpsCount = 3;
 
+constexpr double kBlendMotionMax = 1.0;
+
 struct Settings {
     Mode mode = Mode::Level3;
     double network_res = 0.25; // network size relative to UHD, or to FHD for FHD and smaller: 0.5, 0.375, 0.25 or 0.1875
     bool double_fhd = true;    // twice network_res for FHD and smaller: the same network as UHD
-    bool adaptive_res = true;  // very fast motion at kFastNetworkRes (fewer smears), see ResolutionSwitch
+    bool adaptive_res = false; // very fast motion at kFastNetworkRes: fewer smears, but parts of objects flicker; see ResolutionSwitch
+    bool soft_edges = true;    // edges between two motions are softened on very fast motion (ResolutionSwitch; also
+                               // without adaptive_res)
     double max_fps = 60.0;     // cap of the output rate: kMaxFpsChoices (the refresh rate divided by the smallest
                                // integer that keeps it at or below the cap, see CapRate)
     bool camera = true;        // camera-motion fit: steady slow pans at reduced network resolution
     bool fast_blend = true;    // scenes that move very fast: film frames, evenly blended, instead of interpolation
+    double blend_motion = 1.0; // with fast_blend: these film frames move at this share of the strength,
+                               // 0 (stand still)..kBlendMotionMax (as far as in other scenes)
+    RatioShares blend_shares;  // with fast_blend: share of the output frames that are made, the others are
+                               // untouched film frames; one for each ratio of the rates, rounded to its levels (PickShare)
+    double blend_share_all = 0;  // tests (FILMFI_BLEND_SHARE): for every ratio, 0: blend_shares
+    double BlendShare(double step) const { return blend_share_all > 0 ? blend_share_all : blend_shares.Get(step); }
     bool show_kind = false;    // debugging: name what each output frame shows, in the picture at the top right
     bool tint_cuts = false;    // debugging: the last film frame before every detected cut in red
     bool native_input = true;  // decoded frames as D3D11 textures, if the decoder has them (read at the connection)

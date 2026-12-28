@@ -6,11 +6,11 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 316
+IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 383
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 194
+    GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 261
     LTEXT           "Strength:", -1, 12, 18, 90, 8
     CONTROL         "", IDC_STRENGTH, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 106, 14, 124, 18
     LTEXT           "", IDC_STRENGTH_TEXT, 232, 18, 38, 8
@@ -20,23 +20,31 @@ BEGIN
     COMBOBOX        IDC_MAX_FPS, 110, 51, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     AUTOCHECKBOX    "Double the network size for FHD and smaller", IDC_DOUBLE_FHD, 12, 68, 256, 10
     AUTOCHECKBOX    "Stable pans (fits the camera motion)", IDC_CAMERA, 12, 82, 256, 10
-    AUTOCHECKBOX    "Fewer smears (lower network resolution on fast motion)", IDC_ADAPTIVE_RES, 12, 96, 256, 10
-    AUTOCHECKBOX    "No artifacts in fast scenes (blends film frames instead of interpolating)", IDC_FAST_BLEND, 12, 110, 256, 10
-    LTEXT           "D3D11 native (faster; from the next video on):", -1, 12, 125, 158, 8
-    AUTOCHECKBOX    "Input", IDC_NATIVE_INPUT, 172, 124, 40, 10
-    AUTOCHECKBOX    "Output", IDC_NATIVE_OUTPUT, 218, 124, 50, 10
-    AUTOCHECKBOX    "Write a log file", IDC_LOG, 12, 138, 100, 10
-    AUTOCHECKBOX    "Log every frame pair", IDC_LOG_PAIRS, 110, 138, 100, 10
-    PUSHBUTTON      "Open folder", IDC_OPEN_LOG, 218, 136, 50, 14
-    LTEXT           "Debugging:", -1, 12, 153, 44, 8
-    AUTOCHECKBOX    "Show the kind of every frame", IDC_SHOW_KIND, 58, 152, 112, 10
-    AUTOCHECKBOX    "Colour cuts red", IDC_TINT_CUTS, 178, 152, 90, 10
-    LTEXT           "Apply takes effect at once; the picture re-syncs briefly.", -1, 12, 167, 256, 8
-    LTEXT           "", IDC_OVERRIDES, 12, 177, 256, 16
-    GROUPBOX        "Status", -1, 4, 198, 272, 114
-    LTEXT           "", IDC_STATUS, 12, 209, 256, 80
-    PUSHBUTTON      "Build engines now", IDC_PREBUILD, 12, 292, 76, 14
-    CONTROL         "", IDC_BUILD_PROGRESS, "msctls_progress32", WS_BORDER, 94, 295, 174, 8
+    GROUPBOX        "Fast scenes", -1, 8, 96, 264, 91
+    AUTOCHECKBOX    "Soften motion borders", IDC_SOFT_EDGES, 14, 108, 252, 10
+    AUTOCHECKBOX    "Reduced interpolation", IDC_FAST_BLEND, 14, 122, 252, 10
+    LTEXT           "Interpolated frames:", -1, 24, 138, 114, 8
+    CONTROL         "", IDC_BLEND_SHARE, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 134, 80, 18
+    LTEXT           "", IDC_BLEND_SHARE_TEXT, 220, 138, 50, 8
+    LTEXT           "Relative strength:", -1, 24, 154, 114, 8
+    CONTROL         "", IDC_BLEND_MOTION, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 150, 80, 18
+    LTEXT           "", IDC_BLEND_MOTION_TEXT, 220, 154, 50, 8
+    AUTOCHECKBOX    "Reduced network resolution (not recommended)", IDC_ADAPTIVE_RES, 14, 171, 252, 10
+    LTEXT           "D3D11 native (faster; from the next video on):", -1, 12, 192, 158, 8
+    AUTOCHECKBOX    "Input", IDC_NATIVE_INPUT, 172, 191, 40, 10
+    AUTOCHECKBOX    "Output", IDC_NATIVE_OUTPUT, 218, 191, 50, 10
+    AUTOCHECKBOX    "Write a log file", IDC_LOG, 12, 205, 100, 10
+    AUTOCHECKBOX    "Log every frame pair", IDC_LOG_PAIRS, 110, 205, 100, 10
+    PUSHBUTTON      "Open folder", IDC_OPEN_LOG, 218, 203, 50, 14
+    LTEXT           "Debugging:", -1, 12, 220, 44, 8
+    AUTOCHECKBOX    "Show the kind of every frame", IDC_SHOW_KIND, 58, 219, 112, 10
+    AUTOCHECKBOX    "Colour cuts red", IDC_TINT_CUTS, 178, 219, 90, 10
+    LTEXT           "Apply takes effect at once; the picture re-syncs briefly.", -1, 12, 234, 256, 8
+    LTEXT           "", IDC_OVERRIDES, 12, 244, 256, 16
+    GROUPBOX        "Status", -1, 4, 265, 272, 114
+    LTEXT           "", IDC_STATUS, 12, 276, 256, 80
+    PUSHBUTTON      "Build engines now", IDC_PREBUILD, 12, 359, 76, 14
+    CONTROL         "", IDC_BUILD_PROGRESS, "msctls_progress32", WS_BORDER, 94, 362, 174, 8
 END
 
 VS_VERSION_INFO VERSIONINFO

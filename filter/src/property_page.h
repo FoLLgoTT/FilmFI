@@ -5,6 +5,7 @@
 #include <streams.h>
 
 #include "filmfi_status.h"
+#include "policy.h"  // RatioShares
 
 namespace filmfi {
 
@@ -24,8 +25,12 @@ private:
 
     void SetDirty();
     void UpdateStatus();
+    void ShowShare();  // slider and text of Settings::blend_shares for the rates being played
 
     IFilmFIStatus* status_ = nullptr;
+    RatioShares shares_;        // as set on the page
+    double share_step_ = -1;    // rates the slider was filled for: source / output, 0: no video
+    bool share_moved_ = false;
     bool loading_ = false;  // filling the controls; no dirty flag
 };
 

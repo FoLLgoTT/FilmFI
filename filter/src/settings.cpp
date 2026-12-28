@@ -20,12 +20,12 @@ std::wstring Env(const wchar_t* name) {
 }
 
 bool ReadString(HKEY key, const wchar_t* name, std::wstring* out) {
-    wchar_t buf[64];
+    wchar_t buf[512];
     DWORD size = sizeof(buf), type = 0;
     if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(buf), &size) != ERROR_SUCCESS ||
         type != REG_SZ)
         return false;
-    buf[std::min<size_t>(size / sizeof(wchar_t), 63)] = 0;
+    buf[std::min<size_t>(size / sizeof(wchar_t), 511)] = 0;
     *out = buf;
     return true;
 }
@@ -38,6 +38,9 @@ bool ReadDword(HKEY key, const wchar_t* name, DWORD* out) {
 
 // Custom strength: kCustomMin..kCustomMax.
 double ValidCustom(double v, double fallback) { return v >= kCustomMin && v <= kCustomMax ? v : fallback; }
+
+// 0..max, else the fallback
+double ValidRange(double v, double max, double fallback) { return v >= 0.0 && v <= max ? v : fallback; }
 
 double ValidRes(double r, double fallback) {
     for (double v : kNetworkResolutions)
@@ -85,6 +88,9 @@ Settings Settings::LoadStored() {
     if (ReadDword(key, L"Log", &d)) s.log = d != 0;
     if (ReadDword(key, L"LogPairs", &d)) s.log_pairs = d != 0;
     if (ReadDword(key, L"AdaptiveResolution", &d)) s.adaptive_res = d != 0;
+    if (ReadDword(key, L"SoftEdges", &d)) s.soft_edges = d != 0;
+    if (ReadString(key, L"BlendMotion", &v)) s.blend_motion = ValidRange(_wtof(v.c_str()), kBlendMotionMax, s.blend_motion);
+    if (ReadString(key, L"BlendShares", &v)) s.blend_shares = RatioShares::Parse(v);
     if (ReadDword(key, L"DoubleFhdNetwork", &d)) s.double_fhd = d != 0;
     if (ReadDword(key, L"CameraFit", &d)) s.camera = d != 0;
     if (ReadDword(key, L"FastBlend", &d)) s.fast_blend = d != 0;
@@ -111,6 +117,9 @@ Settings Settings::Load() {
     }
     if (!Env(L"FILMFI_LOG_PAIRS").empty()) s.log_pairs = true;
     if (std::wstring v = Env(L"FILMFI_ADAPTIVE_RES"); !v.empty()) s.adaptive_res = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_SOFT_EDGES"); !v.empty()) s.soft_edges = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_BLEND_MOTION"); !v.empty()) s.blend_motion = ValidRange(_wtof(v.c_str()), kBlendMotionMax, s.blend_motion);
+    if (std::wstring v = Env(L"FILMFI_BLEND_SHARE"); !v.empty()) s.blend_share_all = ValidRange(_wtof(v.c_str()), 1.0, 0.0);
     if (std::wstring v = Env(L"FILMFI_DOUBLE_FHD"); !v.empty()) s.double_fhd = v != L"0";
     if (std::wstring v = Env(L"FILMFI_CAMERA"); !v.empty()) s.camera = v != L"0";
     if (std::wstring v = Env(L"FILMFI_FAST_BLEND"); !v.empty()) s.fast_blend = v != L"0";
@@ -143,6 +152,10 @@ bool Settings::Save() const {
     ok &= put_d(L"Log", log ? 1 : 0);
     ok &= put_d(L"LogPairs", log_pairs ? 1 : 0);
     ok &= put_d(L"AdaptiveResolution", adaptive_res ? 1 : 0);
+    ok &= put_d(L"SoftEdges", soft_edges ? 1 : 0);
+    ok &= put_s(L"BlendMotion", Format(blend_motion));
+    RegDeleteValueW(key, L"BlendMix");  // a test version had it
+    ok &= put_s(L"BlendShares", blend_shares.Text());
     ok &= put_d(L"DoubleFhdNetwork", double_fhd ? 1 : 0);
     ok &= put_d(L"CameraFit", camera ? 1 : 0);
     ok &= put_d(L"FastBlend", fast_blend ? 1 : 0);
@@ -154,7 +167,7 @@ bool Settings::Save() const {
     ok &= put_s(L"CustomStrength", Format(custom));
     // values of earlier versions (per-shot modes, choice of motion network, static check, split mode)
     for (const wchar_t* old : {L"FullStrengthSlow", L"CustomFast", L"CustomSlow", L"CustomAllShots", L"Model", L"StillObjects", L"MotionNetwork",
-                               L"LargeNetwork", L"CameraFullStrength", L"ShowObjectMask"})
+                               L"LargeNetwork", L"CameraFullStrength", L"ShowObjectMask", L"BlendShare"})
         RegDeleteValueW(key, old);
     RegCloseKey(key);
     return ok;

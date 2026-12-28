@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 
-from .ops import backwarp, luma, warp_full
+from .ops import backwarp, luma, warp_full, warp_soft
 
 
 @dataclass
@@ -362,7 +362,7 @@ class RealtimeVFI:
                  cut_raw_err: float = 0.12, cut_hist: float = 0.6, camera: bool = False,
                  static: bool = False, fallback: str | None = None,
                  temporal: bool = False, search: int = 0, tex: tuple = (0.0, 0.0), guided: bool = False,
-                 edge_blur: bool = False):
+                 edge_blur: bool = False, soft: bool = False):
         from .ifrnet import Ifrnet
         self.net = Ifrnet(width, height, version, res=res)
         self.w, self.h, self.res, self.reuse, self.camera = width, height, res, reuse, camera
@@ -370,6 +370,7 @@ class RealtimeVFI:
         self.fallback = fallback    # None, side or src: nearer frame where the blend disagrees
         self.tex = tex              # still_search: texture condition
         self.edge_blur = edge_blur  # blur along the motion at motion edges (warp_full)
+        self.soft = soft            # soft edges where two motions meet (ops.warp_soft)
         self.guided = guided        # edge-aware upsampling of flow + mask (upsample_guided)
         self.search = search        # with static: small-motion search range (still_search), half-size pixels
         self.temporal = temporal    # temporal consistency with the previous pair (temporal_check)
@@ -419,6 +420,8 @@ class RealtimeVFI:
             fm = derive_flow_mask(p.fm05, t)
         else:
             fm = self.net.flow_mask(p.a[:3], p.b[:3], t)
+        if self.soft and not (self.static or self.fallback or self.guided or self.edge_blur):
+            return warp_soft(p.a[0].float(), p.b[0].float(), fm, self.nw, self.nh, 1.0 / self.res).clamp(0, 1)
         fb = None
         if self.fallback:
             from .ops import fallback_weight
@@ -451,13 +454,14 @@ class AdaptiveVFI:
     """
 
     def __init__(self, base: RealtimeVFI, fast: RealtimeVFI, up: float = 0.025, down: float = 0.018,
-                 hold: int = 3, fuse: bool = False, share: float = 0.2, instant: bool = True):
+                 hold: int = 3, fuse: bool = False, share: float = 0.2, instant: bool = True, soft: bool = True):
         self.base, self.fast, self.up, self.down, self.hold = base, fast, up, down, hold
         self.share = share
         self.fuse = fuse   # fast pairs: run both sets, per region the flow that explains the pair better
         self.instant = instant   # a pair that triggers the switch is analysed again at the fast size
         self.instant_count = 0
         self.fuse_log: list = []
+        fast.soft = soft                         # soft edges on very fast motion, as in the filter
         fast.cuts = base.cuts                    # one cut history for the sequence
         fast.tstate = base.tstate                # one motion history
         fast.bars = base.bars

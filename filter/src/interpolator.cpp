@@ -396,6 +396,8 @@ bool Interpolator::LoadRetryDue() const {
 bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     log_pairs_ = s.log_pairs;
     camera_ = s.camera;
+    if (soft_edges_ != s.soft_edges) Log("interpolation: soft edges on very fast motion %s", s.soft_edges ? "on" : "off");
+    soft_edges_ = s.soft_edges;
     {
         wchar_t buf[32];
         fail_after_ = GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_AFTER", buf, 32) ? _wtol(buf) : 0;
@@ -556,6 +558,7 @@ Interpolator::Uploaded Interpolator::UploadFrame(const FrameSource& frame) {
 }
 
 int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, int height) {
+    made_ = {};
     if (!Ready()) return -2;
     if (width != fmt_.width || height != fmt_.height || frame.stride < width * (fmt_.nv12 ? 1 : 2)) {
         Reset();
@@ -590,12 +593,17 @@ int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, in
                 p.jump = true;
             }
             last_cut_slot_ = p.cut ? ps : -1;
-            if (core_->has_fast() && !p.jump) {
+            // Without a fast set the switch only decides on the soft edges.
+            pair_fast_[ps] = switch_.fast();
+            if (!p.jump) {
                 // Very fast motion begins with this pair: analyse it again with the fast set. The cut
                 // decision stays (the cut rule sees every pair once).
                 if (switch_.Retry(p.st, p.cut)) {
-                    core_->Analyze(last_frame_, slot, ps, 1);
-                    p.st = core_->Stats(ps);
+                    pair_fast_[ps] = true;
+                    if (core_->has_fast()) {
+                        core_->Analyze(last_frame_, slot, ps, 1);
+                        p.st = core_->Stats(ps);
+                    }
                 }
                 switch_.Push(p.st, p.cut);
             }
@@ -676,6 +684,7 @@ void Interpolator::Upload(int slot, const FrameSource& frame) {
 void Interpolator::Output(int slot, const FrameTarget& dst) {
     if (tint_) {
         core_->Tint(slot);
+        made_ = {};
         slot = -1;
     }
     if (dst.texture && dst.writer->Takes(fmt_.width, fmt_.height, fmt_.nv12)) {
@@ -709,8 +718,14 @@ bool Interpolator::Render(int64_t pair, double t, const FrameTarget& dst, int64_
     }
     try {
         const int later = from >= 0 ? static_cast<int>(pair - motion) - 1 : 0;
-        if (from >= 0) core_->Synthesize(from, t + later, p->a, later);
-        else core_->Synthesize(p->slot, t);
+        const bool soft = soft_edges_ && pair_fast_[from >= 0 ? from : p->slot];
+        const Made made{from >= 0 ? -1 : pair, -1, t, 0};
+        if (made.pair < 0 || !(made == made_)) {
+            made_ = {};
+            if (from >= 0) core_->Synthesize(from, t + later, p->a, later, soft);
+            else core_->Synthesize(p->slot, t, -1, 0, soft);
+            made_ = made;
+        }
         Output(-1, dst);
         return true;
     } catch (const std::exception& e) {
@@ -719,7 +734,7 @@ bool Interpolator::Render(int64_t pair, double t, const FrameTarget& dst, int64_
     }
 }
 
-bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst) {
+bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst, double ta, double tb) {
     const PairInfo* p = FindPair(pair);
     if (!Ready() || !p) return false;
     try {
@@ -728,7 +743,12 @@ bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, const FrameT
         wchar_t buf[32];
         if (GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_BLEND", buf, 32) && ++blends <= _wtol(buf))
             throw CoreError("test failure (FILMFI_TEST_FAIL_BLEND)");
-        core_->Blend(p->slot, w, curve);
+        const Made made{pair, w, ta, tb};
+        if (!(made == made_)) {
+            made_ = {};
+            core_->Blend(p->slot, w, curve, ta, tb, soft_edges_ && pair_fast_[p->slot]);
+            made_ = made;
+        }
         Output(-1, dst);
         return true;
     } catch (const std::exception& e) {

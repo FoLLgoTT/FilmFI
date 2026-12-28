@@ -209,6 +209,7 @@ private:
     void Deliver(const OutputSlot& slot, const SourceFrame& src);
     // Look-ahead path: outputs the held pairs whose decision is known (all of them if final).
     void EmitPending(bool final);
+    double SourceRate();   // measured, or the header's until enough frames are known
     bool FilmFramesFit();  // every film frame lasts a whole number of output frames
     void CheckSourceRate();  // mode off: loads the core if the measured rate turns out not to fit
     // One output frame of a held pair: a source frame from the GPU copy, or (interp_t >= 0) the
@@ -216,7 +217,16 @@ private:
     // False if nothing was sent (the picture is gone, or stopping).
     // kind: name of the picture for DrawKind.
     bool DeliverHeld(const OutputSlot& slot, const HeldFrame& src, const wchar_t* kind, int64_t pair = -1, double interp_t = -1.0,
-                     bool blend = false);  // blend: interp_t is the share of the pair's later frame, no motion
+                     bool blend = false, double ta = 0.0, double tb = 1.0);  // blend: interp_t is the share of the pair's later frame, no motion; ta, tb: Interpolator::RenderBlend
+    // Share of the true speed at which film frames move in very fast motion; 0 with the strength off.
+    double FastMotion() const { return settings_.blend_motion * ModeStrength(settings_.mode, settings_.custom); }
+    // One output frame of a pair of very fast motion with Settings::blend_motion > 0, unless it is shown as in other
+    // scenes. level: which are made (PickShare); step: output frame in film frames; whole: FilmFramesFit.
+    void DeliverMovingBlend(const OutputSlot& slot, const PendingPair& e, const ShareLevel& level, double step, bool whole,
+                            const wchar_t* original);
+    // The pair after it has no usable motion (cut, flash or jump, veto), at a level other than "all": the earlier film
+    // frame moves on as before.
+    void DeliverMovingOn(const OutputSlot& slot, const PendingPair& e, const ShareLevel& level, const wchar_t* original, const wchar_t* kind);
     // Output sample for a slot (applies media type changes); null if stopping. dst: its buffer or texture.
     IMediaSample* NewOutput(const OutputSlot& slot, uint64_t src_seq, REFERENCE_TIME start, REFERENCE_TIME stop,
                             FrameTarget* dst);
@@ -354,6 +364,7 @@ private:
     // strength, and the same pair of the shot before the last cut, in case that was a flash.
     int64_t motion_pair_ = -1, motion_before_cut_ = -1;
     double motion_strength_ = 0;
+    bool motion_shared_ = false;  // motion_pair_ was very fast motion with only some output frames made (Settings::blend_shares)
     std::shared_ptr<HeldFrame> last_held_;
 
     // Time spent per step on the output thread (logged at stop).

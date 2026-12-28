@@ -27,6 +27,21 @@ std::wstring StrengthLabel(int pos) {
 }
 int StrengthSel(HWND dlg) { return static_cast<int>(SendDlgItemMessageW(dlg, IDC_STRENGTH, TBM_GETPOS, 0, 0)); }
 void ShowStrength(HWND dlg) { SetDlgItemTextW(dlg, IDC_STRENGTH_TEXT, StrengthLabel(StrengthSel(dlg)).c_str()); }
+// The slider for the motion of very fast scenes, only with the even blend: steps of 10 %.
+constexpr int kBlendSteps = 10, kBlendMax = 10;
+static_assert(kBlendMotionMax == static_cast<double>(kBlendMax) / kBlendSteps);
+int BlendPos(double v) { return std::clamp(static_cast<int>(std::lround(v * kBlendSteps)), 0, kBlendMax); }
+int BlendSel(HWND dlg) { return static_cast<int>(SendDlgItemMessageW(dlg, IDC_BLEND_MOTION, TBM_GETPOS, 0, 0)); }
+void ShowBlend(HWND dlg) {
+    // Relative to the strength; what comes out of it follows in brackets if it differs.
+    const int pos = BlendSel(dlg), strength = StrengthSel(dlg);
+    std::wstring text = pos <= 0 ? L"Off" : std::to_wstring(pos * 100 / kBlendSteps) + L"%";
+    if (pos > 0 && strength > 0 && strength < kSliderMax)
+        text += L" (" + std::to_wstring(std::lround(100.0 * pos * strength / (kBlendSteps * kSliderMax))) + L"%)";
+    SetDlgItemTextW(dlg, IDC_BLEND_MOTION_TEXT, text.c_str());
+    const BOOL on = IsDlgButtonChecked(dlg, IDC_FAST_BLEND) == BST_CHECKED;
+    for (const int id : {IDC_BLEND_MOTION, IDC_BLEND_MOTION_TEXT}) EnableWindow(GetDlgItem(dlg, id), on);
+}
 const wchar_t* const kResNames[] = {L"0.5 (UHD: 1920, FHD: 960 wide)", L"0.375 (UHD: 1440, FHD: 720 wide)",
                                     L"0.25 (UHD: 960, FHD: 480 wide, default)", L"0.1875 (UHD: 720, FHD: 360 wide)"};
 // With the size for FHD doubled.
@@ -50,7 +65,7 @@ void FillRes(HWND dlg, int sel, bool double_fhd) {
 
 std::wstring EnvOverrides() {
     std::wstring s;
-    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC"}) {
+    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC", L"FILMFI_SOFT_EDGES", L"FILMFI_BLEND_MOTION", L"FILMFI_BLEND_SHARE"}) {
         wchar_t buf[MAX_PATH];
         if (GetEnvironmentVariableW(name, buf, MAX_PATH)) {
             s += s.empty() ? L"Environment variables override these settings: " : L", ";
@@ -120,6 +135,16 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     CheckDlgButton(m_Dlg, IDC_ADAPTIVE_RES, s.adaptive_res ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_CAMERA, s.camera ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_FAST_BLEND, s.fast_blend ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(m_Dlg, IDC_SOFT_EDGES, s.soft_edges ? BST_CHECKED : BST_UNCHECKED);
+    SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETRANGE, FALSE, MAKELPARAM(0, kBlendMax));
+    SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPAGESIZE, 0, 1);
+    SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPOS, TRUE, BlendPos(s.blend_motion));
+    SendDlgItemMessageW(m_Dlg, IDC_BLEND_SHARE, TBM_SETPAGESIZE, 0, 1);
+    ShowBlend(m_Dlg);
+    shares_ = s.blend_shares;
+    share_step_ = -1;  // fills the slider
+    share_moved_ = false;
+    ShowShare();
     CheckDlgButton(m_Dlg, IDC_SHOW_KIND, s.show_kind ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_TINT_CUTS, s.tint_cuts ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_NATIVE_INPUT, s.native_input ? BST_CHECKED : BST_UNCHECKED);
@@ -151,6 +176,10 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     s.log = IsDlgButtonChecked(m_Dlg, IDC_LOG) == BST_CHECKED;
     s.log_pairs = IsDlgButtonChecked(m_Dlg, IDC_LOG_PAIRS) == BST_CHECKED;
     s.adaptive_res = IsDlgButtonChecked(m_Dlg, IDC_ADAPTIVE_RES) == BST_CHECKED;
+    s.soft_edges = IsDlgButtonChecked(m_Dlg, IDC_SOFT_EDGES) == BST_CHECKED;
+    if (const int pos = BlendSel(m_Dlg); pos != BlendPos(s.blend_motion)) s.blend_motion = static_cast<double>(pos) / kBlendSteps;
+    if (share_moved_) s.blend_shares = shares_;
+    share_moved_ = false;
     s.camera = IsDlgButtonChecked(m_Dlg, IDC_CAMERA) == BST_CHECKED;
     s.fast_blend = IsDlgButtonChecked(m_Dlg, IDC_FAST_BLEND) == BST_CHECKED;
     s.show_kind = IsDlgButtonChecked(m_Dlg, IDC_SHOW_KIND) == BST_CHECKED;
@@ -178,8 +207,12 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
                 SetDirty();
                 return TRUE;
             }
-            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_CAMERA || id == IDC_FAST_BLEND || id == IDC_SHOW_KIND || id == IDC_TINT_CUTS ||
+            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_SOFT_EDGES || id == IDC_CAMERA || id == IDC_FAST_BLEND || id == IDC_SHOW_KIND || id == IDC_TINT_CUTS ||
                                                                               id == IDC_NATIVE_INPUT || id == IDC_NATIVE_OUTPUT))) {
+                if (id == IDC_FAST_BLEND) {
+                    ShowBlend(hwnd);
+                    ShowShare();
+                }
                 SetDirty();
                 return TRUE;
             }
@@ -213,6 +246,23 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_HSCROLL:
             if (lparam && reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, IDC_STRENGTH)) {
                 ShowStrength(hwnd);
+                ShowBlend(hwnd);
+                SetDirty();
+                return TRUE;
+            }
+            if (lparam && reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, IDC_BLEND_MOTION)) {
+                ShowBlend(hwnd);
+                ShowShare();
+                SetDirty();
+                return TRUE;
+            }
+            if (lparam && reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, IDC_BLEND_SHARE)) {
+                const std::vector<ShareLevel> levels = ShareLevels(share_step_);
+                const size_t pos = static_cast<size_t>(SendMessageW(reinterpret_cast<HWND>(lparam), TBM_GETPOS, 0, 0));
+                if (levels.size() < 2 || pos >= levels.size()) return TRUE;
+                shares_.Set(share_step_, levels[pos].share);
+                share_moved_ = true;
+                ShowShare();
                 SetDirty();
                 return TRUE;
             }
@@ -227,7 +277,39 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
     return CBasePropertyPage::OnReceiveMessage(hwnd, msg, wparam, lparam);
 }
 
+void FilmFIPropertyPage::ShowShare() {
+    // One position per level of the rates being played, each ratio with its own setting. Without a video there is none.
+    FilmFIStatus st;
+    double step = 0;
+    if (status_ && SUCCEEDED(status_->GetStatus(&st)) && st.streaming && st.converting && st.output_fps > 0)
+        step = (st.film_fps > 0 ? st.film_fps : st.source_fps) / st.output_fps;
+    const std::vector<ShareLevel> levels = ShareLevels(step);
+    const ShareLevel level = PickShare(shares_.Get(step), step);
+    const int last = static_cast<int>(levels.size()) - 1;
+    if (std::fabs(step - share_step_) > 0.002 * step || (step <= 0) != (share_step_ <= 0) || share_step_ < 0) {
+        share_step_ = step;
+        int pos = last;
+        for (int i = 0; i < last; ++i)
+            if (levels[i].share == level.share) pos = i;
+        // A single level: the slider stands at the right end, disabled.
+        SendDlgItemMessageW(m_Dlg, IDC_BLEND_SHARE, TBM_SETRANGE, TRUE, MAKELPARAM(0, std::max(last, 1)));
+        SendDlgItemMessageW(m_Dlg, IDC_BLEND_SHARE, TBM_SETPOS, TRUE, last ? pos : 1);
+    }
+    const bool all = level.share >= 1;
+    std::wstring text = step > 0 ? L"All" : L"no video";
+    if (step > 0 && level.of) text = std::to_wstring(level.made) + L" of " + std::to_wstring(level.of);
+    else if (!all) text = std::to_wstring(std::lround(level.share * 100)) + L"%";
+    wchar_t old[32] = L"";
+    GetDlgItemTextW(m_Dlg, IDC_BLEND_SHARE_TEXT, old, 32);
+    if (text != old) SetDlgItemTextW(m_Dlg, IDC_BLEND_SHARE_TEXT, text.c_str());
+    const BOOL on = IsDlgButtonChecked(m_Dlg, IDC_FAST_BLEND) == BST_CHECKED;
+    const BOOL moves = on && BlendSel(m_Dlg) > 0;  // else no frame is made
+    EnableWindow(GetDlgItem(m_Dlg, IDC_BLEND_SHARE), moves && last > 0);
+    EnableWindow(GetDlgItem(m_Dlg, IDC_BLEND_SHARE_TEXT), moves);
+}
+
 void FilmFIPropertyPage::UpdateStatus() {
+    ShowShare();
     FilmFIStatus st;
     std::wstring text;
     const Interpolator::PrebuildStatus pb = Interpolator::PrebuildState();

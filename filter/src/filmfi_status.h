@@ -17,6 +17,7 @@ struct FilmFIStatus {
     int mode = 0;            // Mode (0 off, 1-5 levels, 6 custom) in use
     double strength = 0;     // of this mode, 0..1
     double network_res = 0;
+    double film_fps = 0;     // source rate measured from the frame times, or the header's; 0: no frame yet
     double source_fps = 0, output_fps = 0, display_hz = 0;
     int width = 0, height = 0, net_width = 0, net_height = 0;
     unsigned long long delivered = 0, interpolated = 0, held_back = 0;
