@@ -9,8 +9,6 @@ FilmFI is a DirectShow video filter for Windows. It sits between the decoder (LA
 video renderer and adds intermediate frames, computed on an NVIDIA GPU with a neural motion
 network.
 
-## Motivation
-
 Films run at 24 frames per second. On a large screen, camera pans and fast motion judder visibly,
 and the larger the picture, the more it shows. Full motion interpolation smooths the judder away,
 but turns the picture into the "soap opera" look. TVs and other displays therefore offer their
@@ -18,29 +16,27 @@ interpolation in several strengths, so that some of the film's motion character 
 fast scenes, though, their interpolation smears, tears and adds halos around moving objects.
 
 On the PC, frame interpolation in the player so far meant full smoothness or none: there was no
-interpolation whose strength could be set freely. FilmFI closes that gap:
+interpolation whose strength could be set freely. FilmFI closes that gap.
 
-- **Adjustable smoothness.** The strength sets how far the intermediate frames move towards full
-  smoothness: any value from 5% to 100% in steps of 5%. At
-  low strengths more of the film's motion character and judder is kept. At full
-  strength motion is completely fluid. The strength is fixed for the whole film,
-  so nothing switches between scenes (see [What the strength does](#what-the-strength-does)).
-- **As few artefacts as possible.** The motion network is IFRNet-L, which handles real footage
-  with grain, motion blur and large motion far better than classic block matching. Around it,
-  FilmFI avoids the typical failures:
-  - cuts are detected and never blended, and lightning is not taken for a cut
-    (see [Cuts and flashes](#cuts-and-flashes));
-  - pairs whose motion the network cannot match show a source frame instead of a smeared frame;
-  - very fast scenes are treated on their own: the borders of moving objects are softened, and
-    interpolation can be reduced down to showing only film frames
-    (see [Fast scenes](#fast-scenes)).
-- **Exact timing.** Output frames are placed on the exact grid of the display's refresh rate
-  (23.976 fps → 59.94 Hz is a ratio of 2.5), with no uneven cadence. FilmFI even measures how far the
-  clocks of the display and the sound device are apart, so that no frame is repeated or dropped because of it
+## Features
+
+- **Adjustable smoothness:** any strength from 5% to 100% in steps of 5%. Low strengths keep more of the film's motion
+  character and judder, full strength is completely fluid. It is fixed for the whole film, so nothing switches between
+  scenes (see [What the strength does](#what-the-strength-does)).
+- **Neural motion network:** IFRNet-L handles real footage with grain, motion blur and large motion far better than
+  classic block matching. Pairs whose motion it cannot match show a source frame instead of a smeared frame.
+- **Fast scenes** are treated on their own: the borders of moving objects are softened, and interpolation can be reduced
+  down to showing only film frames (see [Fast scenes](#fast-scenes)).
+- **Film grain stays in place:** grain is detected and separated from the picture, so that it neither moves along with
+  the objects nor gets weaker in the intermediate frames (see [Film grain](#film-grain)).
+- **Cuts and flashes:** cuts are detected and never blended, and lightning is not taken for a cut
+  (see [Cuts and flashes](#cuts-and-flashes)).
+- **Exact timing:** output frames are placed on the exact grid of the display's refresh rate (23.976 fps → 59.94 Hz is a
+  ratio of 2.5), with no uneven cadence. FilmFI even measures how far the clocks of the display and the sound device are
+  apart, so that no frame is repeated or dropped because of it
   (see [Video clock and audio clock](#video-clock-and-audio-clock)).
-- **The picture stays intact.** HDR10, HDR10+ and Dolby Vision metadata and the colour
-  information pass through to the renderer. Output frames that fall on a source frame show it
-  unchanged.
+- **The picture stays intact:** HDR10, HDR10+ and Dolby Vision metadata and the colour information pass through to the
+  renderer. Output frames that fall on a source frame show it unchanged.
 
 ## What the strength does
 
@@ -138,6 +134,27 @@ wide, and returns to the set one when the motion gets slower. If the set network
 To see where FilmFI takes a scene as very fast, switch on "Show the kind of every frame" on the property page: most
 frames are then named "fast scene". The exact rules are in the [technical notes](filter/README.md#decisions-per-pair).
 
+## Film grain
+
+Film grain is a new random pattern in every film frame. It does not move with the picture. Interpolation does not know that: it
+moves the grain along with the objects and averages the patterns of two film frames. In grainy films the grain then seems to stick
+to moving objects, and it is weaker in the intermediate frames than in the film frames.
+
+With "Detect film grain" FilmFI separates the grain from the picture. Only the picture is moved. The grain of both film frames stays
+where it is on the screen, and is mixed so that it keeps its strength:
+
+<p align="center"><img src="docs/film-grain.svg" alt="Film grain: film frames A and B are each split into picture and grain; the picture is moved to the middle, the grain of both stays in place, and together they make the intermediate frame with grain as strong as in the film; without the option the grain moves along with the object and gets weaker" width="860"></p>
+
+- **What counts as grain:** FilmFI measures the strength of the grain for every pair of film frames, separately for dark and bright
+  parts. Fine structure that moves along with the picture is detail, not grain, and is interpolated as usual.
+- **Colour grain** is treated the same way, except where the motion is very fast.
+- **Very strong noise** also has coarse blotches. A second round separates those too.
+- **Hardly any grain:** the picture is interpolated as without the option.
+
+The option is on by default. It costs a little GPU time. Whether it is at work is shown in the picture by "Show the kind of
+every frame" on the property page: "film grain: detected", "detected, coarse" for very strong noise, or "too little". The exact
+rules are in the [technical notes](filter/README.md#film-grain).
+
 ## Cuts and flashes
 
 At a cut the next source frame shows something else, so there is nothing to interpolate: a blend of both would
@@ -233,7 +250,7 @@ files with everything the filter needs; you can also build it and export the net
   cards such as the GTX 10 series do not work; FilmFI then shows the reason in the picture for the
   first 15 seconds and repeats the source frames. 4K needs a strong GPU, and
   the renderer needs GPU time as well. 1080p uses the same network as 4K by default. If playback is
-  not smooth, set a smaller network resolution.
+  not smooth, set a smaller network resolution or switch off "Detect film grain".
 - Interpolated formats: P010 and P016 (10-bit, HDR), NV12 (8-bit). Other formats pass through
   with repeated frames.
 
@@ -293,6 +310,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | Double the network size for FHD and smaller | on (default): the same network as for UHD, at 0.25 960 pixels wide / off: half of that, less GPU load |
 | Maximum output rate | 60 (default), 120 or 144 fps |
 | Stable pans | on (default) / off |
+| Detect film grain | on (default) / off. Keeps film grain in place (see [Film grain](#film-grain)); costs a little GPU time |
 | Fast scenes: Soften motion borders | on (default) / off. Works with and without "Reduced network resolution" (see [there](#soften-motion-borders)) |
 | Fast scenes: Reduced interpolation | on (default) / off (see [there](#reduced-interpolation)) |
 | … Interpolated frames | how many of the output frames are made in very fast scenes, for example 2 or 4 of 5 from 24 fps to 60 Hz. The default is about the middle, here 2 of 5. Disabled without a video, where there is only one level, and with the relative strength at Off |

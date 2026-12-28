@@ -7,6 +7,8 @@ Decodes P010 frames with ffmpeg, runs filmvfi.core_ref (IFRNet-L in PyTorch fp32
   out_t<t>.p010             expected intermediate frames
   soft_t<t>.p010            the same with soft edges as for very fast motion
   borders_t<t>.p010         the same with soft edges only where two motions meet
+  grain_t<t>.p010           the same (without soft edges) with the film grain kept in place
+  coarse_t<t>.p010          that, with the second round for coarse noise
 and meta.json with sizes, settings and the list of cases.
 
   python python/export_core_ref.py <video> [--start 1065] [--frames 45,50,100,330,460] [--t 0.2,0.5,0.8]
@@ -108,6 +110,8 @@ def main():
             write_p010(os.path.join(d, name), core.synth(a, b, fm05, t))
             write_p010(os.path.join(d, "soft_" + name[4:]), core.synth(a, b, fm05, t, soft=True))
             write_p010(os.path.join(d, "borders_" + name[4:]), core.synth(a, b, fm05, t, borders=True))
+            write_p010(os.path.join(d, "grain_" + name[4:]), core.synth(a, b, fm05, t, grain=True))
+            write_p010(os.path.join(d, "coarse_" + name[4:]), core.synth(a, b, fm05, t, grain="coarse"))
             outs.append({"t": t, "file": name})
         meta["cases"].append({"dir": os.path.basename(d), "frame": f, "outputs": outs,
                               "stats": {k: v for k, v in st.__dict__.items() if k != "cut"},

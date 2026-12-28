@@ -398,6 +398,8 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     camera_ = s.camera;
     if (soft_edges_ != s.soft_edges) Log("interpolation: soft edges on fast motion %s", s.soft_edges ? "on" : "off");
     soft_edges_ = s.soft_edges;
+    if (keep_grain_ != s.keep_grain) Log("interpolation: film grain %s", s.keep_grain ? "kept in place" : "moves with the picture");
+    keep_grain_ = s.keep_grain;
     {
         wchar_t buf[32];
         fail_after_ = GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_AFTER", buf, 32) ? _wtol(buf) : 0;
@@ -491,6 +493,7 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
             const auto t0 = GetTickCount64();
             auto core = std::make_unique<FilmCore>();
             core->Init(cfg, [](const std::string& m) { Log("%s", m.c_str()); });
+            core->test_fail_grain = GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_GRAIN", buf, 32) != 0;
             core_matrix_ = cfg.matrix;
             core_ = std::move(core);
             Log("interpolation ready after %.1f s", (GetTickCount64() - t0) / 1000.0);
@@ -727,8 +730,11 @@ bool Interpolator::Render(int64_t pair, double t, const FrameTarget& dst, int64_
         const Made made{from >= 0 ? -1 : pair, -1, t, 0};
         if (made.pair < 0 || !(made == made_)) {
             made_ = {};
+            core_->SetGrain(keep_grain_);
             if (from >= 0) core_->Synthesize(from, t + later, p->a, later, soft);
             else core_->Synthesize(p->slot, t, -1, 0, soft);
+            CheckGrain();
+            if (from < 0) LogGrain(pair);
             made_ = made;
         }
         Output(-1, dst);
@@ -737,6 +743,35 @@ bool Interpolator::Render(int64_t pair, double t, const FrameTarget& dst, int64_
         Fail("render", e);
         return false;
     }
+}
+
+Interpolator::Grain Interpolator::GrainUse(int64_t pair) {
+    const PairInfo* p = FindPair(pair);
+    if (!keep_grain_ || !Ready() || !p) return Grain::Unknown;
+    try {
+        core_->SetGrain(true);
+        if (!core_->GrainError().empty()) return Grain::Unused;
+        switch (core_->PlanGrain(p->slot)) {
+        case FilmCore::GrainUse::Little: return Grain::Little;
+        case FilmCore::GrainUse::Fine: return Grain::Fine;
+        case FilmCore::GrainUse::Coarse: return Grain::Coarse;
+        }
+    } catch (const std::exception& e) {
+        Fail("grain", e);
+    }
+    return Grain::Unknown;
+}
+
+void Interpolator::CheckGrain() {
+    const bool off = !core_->GrainError().empty();
+    if (off && !grain_off_) Log("interpolation: film grain not separated: %s", core_->GrainError().c_str());
+    grain_off_ = off;
+}
+
+void Interpolator::LogGrain(int64_t pair) {
+    if (!log_pairs_ || !keep_grain_ || grain_off_ || grain_logged_ == pair) return;
+    grain_logged_ = pair;
+    Log("pair %lld: grain %.2f / 255", static_cast<long long>(pair), 255.0 * core_->GrainLevel());
 }
 
 bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst, double ta, double tb) {
@@ -751,7 +786,9 @@ bool Interpolator::RenderBlend(int64_t pair, double w, Curve curve, const FrameT
         const Made made{pair, w, ta, tb};
         if (!(made == made_)) {
             made_ = {};
+            core_->SetGrain(keep_grain_);
             core_->Blend(p->slot, w, curve, ta, tb, soft_edges_ ? pair_soft_[p->slot] : SoftEdges::Off);
+            CheckGrain();
             made_ = made;
         }
         Output(-1, dst);

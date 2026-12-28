@@ -54,15 +54,23 @@ void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& 
 // meet, the rest as without them, so that a calm background keeps its sharpness.
 enum class SoftEdges { Off, Borders, All };
 
+// Grain added to an intermediate frame: both source frames minus their pictures without grain (a, b of LaunchWarpYuv,
+// LaunchSplitGrain), in place, with these weights. a.y null: none.
+struct GrainMix {
+    YuvFrame a, b;
+    float wa = 0.0f, wb = 0.0f;
+};
+
 // Intermediate frame: flows + mask (5 planes pw x ph, only the nw x nh crop is used) upsampled to
 // the Y and the CbCr plane, backward warping of both source frames, blending, rounding to the
 // format's bit depth. mean (LaunchSoftFlowMask, of the same fm; or null): every pixel is the weighted mean over the
 // flows + masks at nine places around it, which softens the hard contours where two motions meet. The places
 // reach 0.21 % of the picture's width far, and at least 2 network pixels; where the motion jumps they are 25 (chroma: nine)
 // and reach up to 0.42 %. Where that makes no difference, one place with the mean flow and mask is enough.
-// soft as for LaunchSoftFlowMask.
+// soft as for LaunchSoftFlowMask. grain: a and b are without grain, and it is added here.
 void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g,
-                   const YuvFrame& out, cudaStream_t s, const float* mean = nullptr, SoftEdges soft = SoftEdges::Off);
+                   const YuvFrame& out, cudaStream_t s, const float* mean = nullptr, SoftEdges soft = SoftEdges::Off,
+                   const GrainMix& grain = {});
 
 // For soft edges, 12 planes pw x ph: 0-4 flows + masks averaged over the nine places; 5 where the picture needs all places
 // (> 0), tried at one pixel per network pixel; 6 scratch; 7 how far the places reach (network pixels); 8-11 the
@@ -70,6 +78,35 @@ void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const 
 // without them comes from fm itself. a, b: as for LaunchWarpYuv.
 void LaunchSoftFlowMask(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g, SoftEdges soft, float* mean,
                         cudaStream_t s);
+
+// Film grain (split_grain in filmvfi/core_ref.py). Interpolation moves the grain along with the picture and averages two
+// patterns, which makes it weaker. So the picture is moved without it, and the grain of both frames stays in place.
+// Statistics on blocks of `block` pixels of the luma or chroma plane: 4 in 4K, 2 in FHD.
+struct GrainGeometry {
+    int block = 1, bw = 0, bh = 0;  // bw x bh blocks
+    size_t blocks() const { return static_cast<size_t>(bw) * bh; }
+};
+GrainGeometry MakeGrainGeometry(const NetGeometry& g);  // of the luma
+constexpr int kGrainSteps = 12;     // steps of brightness
+constexpr int kGrainBins = 240;     // of the local variance, eight per power of two from 2^-30 on
+constexpr int kGrainSpread = 6;     // bins from the 10 % to the 40 % quantile at most (1.3 times the standard deviation; real grain: 1.1 to 1.3)
+struct GrainStats {
+    unsigned int hist[2][kGrainSteps][kGrainBins];  // of the frame alone, of the difference to the other one along the motion
+    float variance[kGrainSteps];    // of the grain, picture 0..1
+    float level;                    // its standard deviation, mean over the picture
+};
+constexpr int kGrainStats = 6;      // number of them for the launches: luma of both frames, and four in use for the other planes
+// Floats of the scratch memory for both launches.
+size_t GrainScratchFloats(const GrainGeometry& gg);
+// Grain in the luma of the pair's frames (first: 0, second: 1) by brightness into stats[0] and [1], and the maps that
+// LaunchSplitGrain needs (measure: without them).
+void LaunchGrainStats(const YuvFrame& a, const YuvFrame& b, const float* fm05, const NetGeometry& g, const GrainGeometry& gg, GrainStats* stats,
+                      float* scratch, bool measure, cudaStream_t s);
+// Both frames without grain (P010 keeps 6 more bits than the frame). fm05: flows + mask at t = 0.5; detail that both frames
+// have in common along the motion is no grain. grain = frame - result. coarse: a second round with the block means, for noise
+// with large blobs.
+void LaunchSplitGrain(const YuvFrame& a, const YuvFrame& b, const float* fm05, const NetGeometry& g, const GrainGeometry& gg,
+                      GrainStats* stats, float* scratch, bool coarse, const YuvFrame& out_a, const YuvFrame& out_b, cudaStream_t s);
 
 // Transfer function of the samples, for blending in linear light.
 enum class Curve { Gamma, PQ, HLG };

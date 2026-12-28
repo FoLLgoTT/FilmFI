@@ -345,11 +345,13 @@ private:
     void DrawOverlay(BYTE* frame);
     // Settings::show_kind: what the output frame shows, at the top right. seq: source frame; offset: how far
     // the picture is from it towards the next one (negative: it is the source frame itself).
-    // Two more lines tell what the display clock does (ApplyClock).
+    // With Settings::keep_grain a line tells what becomes of the film grain (grain_), and two more what the display clock
+    // does (ApplyClock).
     // Into the memory; for a texture as part of the next picture written to it (with_next), or at once
     // (throws TextureError).
     void DrawKind(const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next = false);
     BuildOverlay kind_overlay_;
+    Interpolator::Grain grain_ = Interpolator::Grain::Unknown;  // in the last frame made; source frames leave it
     std::vector<uint8_t> kind_part_;
     uint64_t shown_seq_ = UINT64_MAX;  // source frame shown last, UINT64_MAX: none or a new picture
     BuildOverlay overlay_;           // engine build progress or error message drawn into the frames

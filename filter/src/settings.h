@@ -4,7 +4,7 @@
 //   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1), FILMFI_DOUBLE_FHD (0/1),
 //   FILMFI_FAST_BLEND (0/1), FILMFI_SHOW_KIND (0/1), FILMFI_TINT_CUTS (0/1),
 //   FILMFI_NATIVE_INPUT (0/1), FILMFI_NATIVE_OUTPUT (0/1), FILMFI_CLOCK_SYNC (0/1),
-//   FILMFI_SOFT_EDGES (0/1), FILMFI_BLEND_MOTION (0-1), FILMFI_BLEND_SHARE (0-1, for every ratio of the rates).
+//   FILMFI_SOFT_EDGES (0/1), FILMFI_KEEP_GRAIN (0/1), FILMFI_BLEND_MOTION (0-1), FILMFI_BLEND_SHARE (0-1, for every ratio of the rates).
 // The motion network is always IFRNet-L.
 // The filter reads the settings at every playback start, seek and new segment; the property page
 // writes them.
@@ -30,6 +30,7 @@ struct Settings {
     bool adaptive_res = false; // very fast motion at kFastNetworkRes: fewer smears, but parts of objects flicker; see ResolutionSwitch
     bool soft_edges = true;    // edges between two motions are softened on fast motion (ResolutionSwitch; also
                                // without adaptive_res)
+    bool keep_grain = true;    // film grain stays in place in intermediate frames instead of moving along (FilmCore::SetGrain)
     double max_fps = 60.0;     // cap of the output rate: kMaxFpsChoices (the refresh rate divided by the smallest
                                // integer that keeps it at or below the cap, see CapRate)
     bool camera = true;        // camera-motion fit: steady slow pans at reduced network resolution

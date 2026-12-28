@@ -98,6 +98,11 @@ struct PairStats {
 // motion when lightning changes the light. Black bars are left out. The upper 60 % of the picture have to confirm the
 // match (at most 1.6 times their own value): subtitles in the picture stay across a cut. -1: too little picture.
 double Anchor(const float* a, const float* b, int width, int rows);
+// The same picture in other light: second frame = gain * first + offset at this size (correlation at least 0.93, the rest at
+// most 3 / 255, gain 0.6 to 1.67; samples up to 20 / 255 do not count), also in the upper 60 % alone (subtitles). A fade in strong noise (TV static) hides the structure
+// from the small windows, but not from this. Fades in six such logos: at least 0.96 and at most 2.4 / 255; cuts at most 0.52,
+// at least 5.7 / 255.
+bool SameButLight(const float* a, const float* b, int width, int rows);
 constexpr double kAnchorRaw = 0.03, kAnchorHist = 0.6, kAnchorStructure = 0.43;
 PairStats FinishPairStats(const PairStatsRaw& raw);
 
@@ -178,6 +183,28 @@ public:
     // ta, tb: the earlier frame moved on to time ta and the later one back to tb first (0 and 1: as they are), with
     // soft edges as in Synthesize.
     void Blend(int pair, double w, Curve curve, double ta = 0.0, double tb = 1.0, SoftEdges soft = SoftEdges::Off);
+    // Film grain (Settings::keep_grain): intermediate frames move the picture without its grain, and the grain of both frames
+    // stays where it is (LaunchSplitGrain). Left out for a pair if the grain of the last one measured is weaker
+    // than `least`; then only every fourth pair is measured.
+    // The second round for coarse noise comes in if it was at least `coarse`. In pairs that follow each other what is on stays
+    // on for less: the split down to 0.75 of `least`, the second round down to a fifth of `coarse` (fades).
+    // Without enough video memory for it, frames are made as without the option (GrainError).
+    void SetGrain(bool on, double least = kGrainMin, double coarse = kGrainCoarse) {
+        if (grain_ == on && grain_min_ == least && grain_coarse_ == coarse) return;
+        grain_ = on;
+        grain_min_ = least;
+        grain_coarse_ = coarse;
+        coarse_on_ = false;
+        grain_pair_ = -1;
+        grain_error_.clear();
+    }
+    const std::string& GrainError() const { return grain_error_; }  // empty: none
+    bool test_fail_grain = false;  // tests: its memory cannot be had
+    // Strength of the grain in the last pair rendered with SetGrain (standard deviation, picture 0..1), or -1.
+    double GrainLevel();
+    // What SetGrain does with this pair (Synthesize with t below 1): too little grain, one round, or two for coarse noise.
+    enum class GrainUse { Little, Fine, Coarse };
+    GrainUse PlanGrain(int pair);
     // The output buffer (-1) or a source frame tinted red, into the output buffer.
     void Tint(int slot);
     // Copies the output buffer, or a source frame, to the host and waits for the render stream.
@@ -192,9 +219,12 @@ public:
     const float* pair_flow(int pair = 0) const { return pairs_.at(pair).fm05.get(); }
 
     static constexpr int kNetSlots = 3;
+    static constexpr double kGrainMin = 0.8 / 255.0;
+    static constexpr double kGrainCoarse = 6.5 / 255.0;  // noise like TV static, more than in grainy films: costs time and a little detail
 
 private:
     void SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, int later, SoftEdges soft);
+    bool SplitGrain(int pair);
     struct Slot {
         DevicePlane y, uv;
         YuvFrame frame() const;
@@ -253,6 +283,21 @@ private:
     PinnedBuffer stats_host_;      // one PairStatsRaw per pair slot
     DevicePlane out_y_, out_uv_;
     DevicePlane mix_y_, mix_uv_;   // the moved earlier frame of a Blend
+    // Film grain: only of the pair rendered last. The memory is taken at the first use.
+    bool grain_ = false;
+    double grain_min_ = kGrainMin, grain_coarse_ = kGrainCoarse;
+    bool coarse_on_ = false;       // second round for the last pair
+    int grain_last_ = -1;          // its second frame (slot)
+    int grain_pair_ = -1;          // pair in pic_y_, pic_uv_
+    bool grain_split_ = false;     // false: grain_pair_ has too little grain
+    int grain_skipped_ = 0;        // pairs without a measurement up to grain_pair_
+    bool grain_measured_ = false;  // grain_host_ holds (or gets, grain_ready_) a measurement
+    DeviceBuffer<float> grain_maps_;
+    DeviceBuffer<GrainStats> grain_dev_;
+    PinnedBuffer grain_host_;      // two GrainStats
+    cudaEvent_t grain_ready_ = nullptr;
+    std::string grain_error_;      // its memory could not be had: left out until SetGrain changes something
+    DevicePlane pic_y_[2], pic_uv_[2];  // the pair's frames without grain
     FrameDownload download_;
 };
 

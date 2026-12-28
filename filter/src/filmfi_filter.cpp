@@ -1721,6 +1721,15 @@ void FilmFIFilter::DrawKind(const FrameTarget& dst, const OutputSlot& slot, cons
     else swprintf_s(buf, L"%s\nfilm frame %llu + %.2f", kind, static_cast<unsigned long long>(seq), offset);
     shown_seq_ = source ? seq : UINT64_MAX;
     std::wstring text = buf;
+    if (settings_.keep_grain && !sched_.pass_through()) {
+        switch (grain_) {
+        case Interpolator::Grain::Unknown: text += L"\nfilm grain: measuring"; break;
+        case Interpolator::Grain::Unused: text += L"\nfilm grain: not separated"; break;
+        case Interpolator::Grain::Little: text += L"\nfilm grain: too little"; break;
+        case Interpolator::Grain::Fine: text += L"\nfilm grain: detected"; break;
+        case Interpolator::Grain::Coarse: text += L"\nfilm grain: detected, coarse"; break;
+        }
+    }
     if (!sched_.pass_through()) {
         if (refresh_forced_ || !clock_sync_) {
             text += L"\nclock sync off";
@@ -1820,6 +1829,11 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
     const auto name = [&](bool source, bool before) {
         if (!settings_.show_kind || before != (dst.texture != nullptr)) return;
         const bool later = !source && interp_t >= 0.5 && interp_t <= 1.0;
+        if (!source) {
+            // Only where the picture is moved between its two frames: not in plain blends and not past the pair.
+            const bool moved = blend ? ta > 0.0 || tb < 1.0 : interp_t < 1.0;
+            grain_ = moved ? interp_.GrainUse(pair) : Interpolator::Grain::Unused;
+        }
         DrawKind(dst, slot, source && interp_t >= 0 ? L"Original: rendering failed" : kind, later ? src.seq - 1 : src.seq,
                  source ? -1.0 : interp_t > 1.0 ? interp_t - 1.0 : interp_t, before);
     };

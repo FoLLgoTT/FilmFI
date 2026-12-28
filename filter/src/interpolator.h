@@ -131,6 +131,10 @@ public:
     // The pair's two source frames blended without motion, w = share of the later one.
     // ta, tb: moved to these times of the pair first (0 and 1: as they are).
     bool RenderBlend(int64_t pair, double w, Curve curve, const FrameTarget& dst, double ta = 0.0, double tb = 1.0);
+    // What becomes of the film grain in an intermediate frame of the pair, before or after its Render (for Settings::show_kind).
+    // Unknown: the setting is off, or there is no such pair.
+    enum class Grain { Unknown, Unused, Little, Fine, Coarse };
+    Grain GrainUse(int64_t pair);
     // A pushed source frame from the GPU copy.
     bool RenderSource(uint64_t seq, const FrameTarget& dst);
     // Debugging: the frames rendered from here on are tinted red.
@@ -174,6 +178,8 @@ private:
     std::atomic<uint64_t> pair_count_{0}, fast_count_{0};
     bool log_pairs_ = false;          // FILMFI_LOG_PAIRS: statistics and decision of every pair
     bool soft_edges_ = true;          // Settings::soft_edges
+    bool keep_grain_ = false;         // Settings::keep_grain
+    int64_t grain_logged_ = -1;       // last pair whose grain is in the log
     bool camera_ = true;              // camera-motion fit per pair (Settings::camera)
     bool tint_ = false;
     // What the core's output picture shows: an output frame with the same picture (SharedTime: halfway, several times
@@ -184,6 +190,9 @@ private:
         bool operator==(const Made& o) const { return pair == o.pair && w == o.w && ta == o.ta && tb == o.tb; }
     };
     Made made_;
+    void LogGrain(int64_t pair);
+    void CheckGrain();                // logs once if the core has no memory for the film grain
+    bool grain_off_ = false;
     bool final_ = false;              // Finish() called
     mutable std::mutex err_mu_;
     std::string last_error_;

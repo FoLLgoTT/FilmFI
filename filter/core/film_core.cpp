@@ -57,6 +57,7 @@ FilmCore::~FilmCore() {
         for (cudaEvent_t e : *v)
             if (e) cudaEventDestroy(e);
     if (render_idle_) cudaEventDestroy(render_idle_);
+    if (grain_ready_) cudaEventDestroy(grain_ready_);
     if (render_) cudaStreamDestroy(render_);
     if (stream_) cudaStreamDestroy(stream_);
 }
@@ -310,6 +311,7 @@ void FilmCore::PairDone(int a, int b, int pair) {
     p.a = a;
     p.b = b;
     if (motion_pair_ == pair) motion_pair_ = -1;
+    if (grain_pair_ == pair) grain_pair_ = -1;
     cam_done_[pair] = false;
     LaunchPairStats(Net(a, p.level).net.get(), Net(b, p.level).net.get(), p.fm05.get(), levels_[p.level].geo,
                     bars_.Get(levels_[p.level].geo), stats_dev_.get() + pair, stream_);
@@ -368,6 +370,7 @@ void FilmCore::CameraFit(int pair, bool apply) {
     FILMFI_CUDA(cudaEventRecord(cam_ready_[pair], stream_));
     FILMFI_CUDA(cudaEventRecord(pair_ready_[pair], stream_));
     if (motion_pair_ == pair) motion_pair_ = -1;
+    if (grain_pair_ == pair) grain_pair_ = -1;
     cam_done_[pair] = true;
 }
 
@@ -396,6 +399,76 @@ void FilmCore::Synthesize(int pair, double t, int frame, int later, SoftEdges so
     SynthesizeTo(Frame(out_y_, out_uv_), pair, t, frame, later, soft);
 }
 
+double FilmCore::GrainLevel() {
+    if (!grain_measured_) return -1.0;
+    FILMFI_CUDA(cudaEventSynchronize(grain_ready_));
+    const GrainStats* const s = static_cast<const GrainStats*>(grain_host_.get());
+    return 0.5 * (s[0].level + s[1].level);
+}
+
+// The decision comes from the pair before, whose measurement is done, so that the render does not have to wait for the GPU.
+FilmCore::GrainUse FilmCore::PlanGrain(int pair) {
+    if (grain_pair_ == pair) return !grain_split_ ? GrainUse::Little : coarse_on_ ? GrainUse::Coarse : GrainUse::Fine;
+    const double before = GrainLevel();
+    // Within a shot what is on stays on for less grain, so that it does not change to and fro around a limit, and coarse noise
+    // that fades out stays coarse. A cut or a seek leaves a gap between the pairs.
+    const bool goes_on = pairs_.at(pair).a == grain_last_;
+    if (before >= 0.0 && before < (goes_on && grain_split_ ? 0.75 : 1.0) * grain_min_) return GrainUse::Little;
+    return before >= (goes_on && coarse_on_ ? 0.2 : 1.0) * grain_coarse_ ? GrainUse::Coarse : GrainUse::Fine;
+}
+
+// The pair's frames without grain into pic_y_ and pic_uv_. false: too little grain.
+bool FilmCore::SplitGrain(int pair) {
+    if (grain_pair_ == pair) return grain_split_;
+    const Pair& p = pairs_[pair];
+    const NetGeometry& geo = levels_[p.level].geo;
+    const GrainGeometry gg = MakeGrainGeometry(geo);
+    if (!grain_error_.empty()) return false;
+    if (!pic_uv_[1].get()) {
+        try {
+            grain_dev_.Alloc(kGrainStats);
+            grain_host_.Alloc(2 * sizeof(GrainStats));
+            if (!grain_ready_) FILMFI_CUDA(cudaEventCreateWithFlags(&grain_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
+            for (int i = 0; i < 2; ++i) {
+                pic_y_[i].Alloc(out_y_.width_bytes(), out_y_.rows());
+                if (i == 0) pic_uv_[i].Alloc(out_uv_.width_bytes(), out_uv_.rows());
+            }
+            grain_maps_.Alloc(test_fail_grain ? size_t{1} << 45 : GrainScratchFloats(gg));
+            pic_uv_[1].Alloc(out_uv_.width_bytes(), out_uv_.rows());  // the last one: all are there
+        } catch (const CoreError& e) {
+            // Too little video memory: interpolation goes on without this.
+            grain_maps_.Free();
+            for (int i = 0; i < 2; ++i) {
+                pic_y_[i].Free();
+                pic_uv_[i].Free();
+            }
+            cudaGetLastError();  // or the next kernel launch reports it
+            grain_error_ = e.what();
+            return false;
+        }
+    }
+    const GrainUse use = PlanGrain(pair);
+    grain_split_ = use != GrainUse::Little;
+    coarse_on_ = use == GrainUse::Coarse;
+    // Without grain only every fourth pair is measured, as long as the pairs follow each other.
+    grain_skipped_ = !grain_split_ && p.a == grain_last_ && grain_skipped_ < 3 ? grain_skipped_ + 1 : 0;
+    grain_last_ = p.b;
+    if (grain_skipped_) {
+        grain_pair_ = pair;
+        return false;
+    }
+    const YuvFrame a = slots_.at(p.a).frame(), b = slots_.at(p.b).frame();
+    LaunchGrainStats(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), grain_maps_.get(), !grain_split_, render_);
+    FILMFI_CUDA(cudaMemcpyAsync(grain_host_.get(), grain_dev_.get(), 2 * sizeof(GrainStats), cudaMemcpyDeviceToHost, render_));
+    FILMFI_CUDA(cudaEventRecord(grain_ready_, render_));
+    grain_measured_ = true;
+    if (grain_split_)
+        LaunchSplitGrain(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), grain_maps_.get(), coarse_on_, Frame(pic_y_[0], pic_uv_[0]),
+                         Frame(pic_y_[1], pic_uv_[1]), render_);
+    grain_pair_ = pair;
+    return grain_split_;
+}
+
 void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, int later, SoftEdges soft) {
     const Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: Synthesize without Analyze");
@@ -412,13 +485,20 @@ void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, 
     }
     // Past the pair only the second frame counts (mask 0), and with `later` that is `frame`.
     if (later > 0) FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(frame), 0));
-    const YuvFrame a = slots_.at(later > 0 ? frame : p.a).frame(), b = slots_.at(later > 0 ? frame : p.b).frame();
+    YuvFrame a = slots_.at(later > 0 ? frame : p.a).frame(), b = slots_.at(later > 0 ? frame : p.b).frame();
+    GrainMix grain;  // t is at least 1 with `later`, where neither frame of the pair is shown
+    if (grain_ && t < 1.0 && SplitGrain(pair)) {
+        const double n = std::sqrt((1.0 - t) * (1.0 - t) + t * t);  // two patterns mixed keep their strength
+        grain = {a, b, static_cast<float>((1.0 - t) / n), static_cast<float>(t / n)};
+        a = Frame(pic_y_[0], pic_uv_[0]);
+        b = Frame(pic_y_[1], pic_uv_[1]);
+    }
     float* mean = nullptr;
     if (soft != SoftEdges::Off) {
         mean = soft_fm_.get();
         LaunchSoftFlowMask(a, b, fm, geo, soft, mean, render_);
     }
-    LaunchWarpYuv(a, b, fm, geo, out, render_, mean, soft);
+    LaunchWarpYuv(a, b, fm, geo, out, render_, mean, soft, grain);
 }
 
 void FilmCore::Blend(int pair, double w, Curve curve, double ta, double tb, SoftEdges soft) {
@@ -601,6 +681,29 @@ double Anchor(const float* a, const float* b, int width, int rows) {
     return upper < 0 ? all : std::min(all, 1.6 * upper);
 }
 
+bool SameButLight(const float* a, const float* b, int width, int rows) {
+    const auto same = [&](int count, int least) {
+        double n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+        for (int i = 0; i < width * count; ++i) {
+            if (std::max(a[i], b[i]) <= kDark) continue;
+            const double x = a[i], y = b[i];
+            ++n;
+            sa += x;
+            sb += y;
+            saa += x * x;
+            sbb += y * y;
+            sab += x * y;
+        }
+        if (n < least) return false;
+        const double aa = saa / n - sa / n * (sa / n), bb = sbb / n - sb / n * (sb / n), ab = sab / n - sa / n * (sb / n);
+        if (aa <= 0 || ab <= 0 || ab * ab < 0.93 * 0.93 * aa * bb) return false;
+        const double gain = ab / aa;
+        return gain >= 0.6 && gain <= 1.0 / 0.6 && bb - gain * ab <= 3.0 / 255.0 * (3.0 / 255.0);
+    };
+    // A subtitle stays across a cut, and in dark pictures nothing else counts: the upper part has to confirm it.
+    return same(rows, 200) && same(rows * 6 / 10, 120);
+}
+
 void BarHistory::Push(const PairStatsRaw& r, const NetGeometry& g) {
     const int left = g.nw - r.from_left, right = g.nw - r.to_right, top = g.nh - r.from_top, bottom = g.nh - r.to_bottom;
     if (std::max(left, right) > g.nw / 4 || std::max(top, bottom) > g.nh / 4) return;  // dark picture, as in Bars (kernels.cu)
@@ -668,6 +771,8 @@ PairStats FinishPairStats(const PairStatsRaw& r) {
     };
     st.motion_p50 = moving > 0 ? quantile(0.5) : 0.0;
     st.motion_p95 = moving > 0 ? quantile(0.95) : 0.0;
+    if (st.structure < kAnchorStructure && st.motion_p95 < 0.02 && SameButLight(r.thumb[0], r.thumb[1], kAnchorWidth, r.thumb_rows))
+        st.structure = 1.0;
     return st;
 }
 

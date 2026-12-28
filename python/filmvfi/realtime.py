@@ -271,6 +271,28 @@ def anchor(a, b) -> float:
     return whole if upper < 0 else min(whole, 1.6 * upper)
 
 
+def same_light(a, b) -> bool:
+    """As SameButLight() in filter/core/film_core.cpp: b = gain * a + offset for lumas (0..1, numpy) averaged to 80 samples
+    across. A fade in strong noise (TV static): the noise hides the structure, but not at this size."""
+    import numpy as np
+
+    def same(a, b, least):
+        on = np.maximum(a, b) > 20 / 255
+        if on.sum() < least:
+            return False
+        a, b = a[on].astype(np.float64), b[on].astype(np.float64)
+        a, b = a - a.mean(), b - b.mean()
+        aa, bb, ab = (a * a).mean(), (b * b).mean(), (a * b).mean()
+        if aa <= 0 or ab <= 0 or ab * ab < 0.93 ** 2 * aa * bb:
+            return False
+        gain = ab / aa
+        return bool(0.6 <= gain <= 1 / 0.6 and bb - gain * ab <= (3 / 255) ** 2)
+
+    # A subtitle stays across a cut, and in dark pictures nothing else counts: the upper part has to confirm it.
+    upper = len(a) * 6 // 10
+    return same(a, b, 200) and same(a[:upper], b[:upper], 120)
+
+
 def structure(w0: torch.Tensor, w1: torch.Tensor) -> float:
     """Correlation of the warped lumas in windows, without their local mean and contrast, weighted by
     the windows' difference. A flash changes only the light and keeps it high; a cut does not."""
@@ -334,10 +356,12 @@ def pair_stats(x0: torch.Tensor, x1: torch.Tensor, fmc: torch.Tensor, hist_a: to
     ha, hb = hist_a - hist_a.mean(), hist_b - hist_b.mean()
     st.hist_corr = float((ha * hb).sum() / (ha.norm() * hb.norm()).clamp_min(1e-12))
     st.structure = structure(w0, w1)
-    if (st.raw_err > 0.03 or st.hist_corr < 0.6) and st.structure < 0.43:   # kAnchorRaw, kAnchorHist, kAnchorStructure
+    if st.structure < 0.43:                                                 # kAnchorStructure
         rows = min(80, max(1, (nh * 80 + nw // 2) // nw))
         thumb = lambda x: F.adaptive_avg_pool2d(luma(x).reshape(1, 1, nh, nw), (rows, 80))[0, 0].cpu().numpy()
-        st.anchor = anchor(thumb(x0), thumb(x1))
+        ta, tb = thumb(x0), thumb(x1)
+        if st.raw_err > 0.03 or st.hist_corr < 0.6:                         # kAnchorRaw, kAnchorHist
+            st.anchor = anchor(ta, tb)
     st.black_b = float(hist_b[0])
     le, ri, to, bo = (bars or BarHistory()).push(x0, x1)   # black bars stand still and would lower the motion
     mag = (fmc[:, 2:4] - fmc[:, 0:2]).norm(dim=1)[0][to + bh:nh - bo - bh, le + bw:nw - ri - bw].flatten() / nw
@@ -347,6 +371,8 @@ def pair_stats(x0: torch.Tensor, x1: torch.Tensor, fmc: torch.Tensor, hist_a: to
         mag = mag.sort().values[:: (mag.numel() + 15_999_999) // 16_000_000]
     q = torch.quantile(mag.double(), torch.tensor([0.5, 0.95], device=mag.device, dtype=torch.float64))
     st.motion_p50, st.motion_p95 = float(q[0]), float(q[1])
+    if st.structure < 0.43 and st.motion_p95 < 0.02 and same_light(ta, tb):
+        st.structure = 1.0
     return st
 
 

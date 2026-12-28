@@ -12,6 +12,7 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | Double the network size for FHD and smaller | `DoubleFhdNetwork` | `FILMFI_DOUBLE_FHD` (`0`/`1`) | on by default: FHD and smaller get the network of UHD at the same setting (0.25: 960 pixels wide for both), so both share the engines. Off: half of that, for less GPU load |
 | Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
 | Stable pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
+| Detect film grain | `KeepGrain` | `FILMFI_KEEP_GRAIN` (`0`/`1`) | on by default; see "Film grain" |
 | Soften motion borders | `SoftEdges` | `FILMFI_SOFT_EDGES` (`0`/`1`) | on by default, also without "Reduced network resolution"; see "Motion-adaptive network resolution" |
 | Reduced interpolation | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | on by default; see "Decisions per pair" |
 | … Interpolated frames | `BlendShares`, one share per ratio of output to source rate: `2.5=0.4;5=0.6` | `FILMFI_BLEND_SHARE` (for every ratio) | default about the middle (0.45: 2 of 5, 1 of 3, 2 of 4, 3 of 6); only with "Reduced interpolation", see "Decisions per pair" |
@@ -38,10 +39,15 @@ With `ShowFrameKind` every output frame names what it shows. The second line is 
 (counted since the start of the playback) and, for a new picture, how far it is on the way to the next one.
 "(repeated)" follows if the output frame before showed the same film frame.
 
-The lines below it show the display clock (see "Display clock"):
+The lines below it show the film grain (only with `KeepGrain`, see "Film grain") and the display clock (see "Display clock"):
 
 | Text | Meaning |
 |---|---|
+| film grain: detected | the grain is separated and stays in place in the intermediate frames; a film frame shows the text of the last intermediate frame |
+| film grain: detected, coarse | the same with the second round for coarse noise |
+| film grain: too little | the grain is too weak, the picture is interpolated as without the option |
+| film grain: not separated | the frame is a plain blend, or moved on past its pair (cuts); or there is too little video memory (see the log) |
+| film grain: measuring | no intermediate frame yet |
 | clock +0.0159 %, phase 0.50 | measured correction of the output rate, and where between two refreshes the output frames are due: 0.50 is the middle, near 0 or 1 a frame may miss its refresh |
 | clock +0.0159 %, measuring phase | the correction is known and used, the position between two refreshes is not yet: some seconds after a start or a seek |
 | film +2.77 ms | how far the picture is ahead of the sound because of the correction (negative: behind) |
@@ -229,6 +235,7 @@ Diagnostic variables:
 | `FILMFI_TEST_GPU` | simulates a computer that cannot interpolate: `oldgpu`, `newgpu`, `nogpu`, `olddriver`, `nodriver`, `error` |
 | `FILMFI_TEST_FAIL_AFTER` | simulates a GPU error after n source frames |
 | `FILMFI_TEST_FAIL_LOAD` | makes the first n attempts to load the engines fail like too little video memory |
+| `FILMFI_TEST_FAIL_GRAIN` | set: the memory for the film grain cannot be had |
 | `FILMFI_TEST_FAIL_BLEND` | makes the first n even blends fail |
 | `FILMFI_TEST_FAIL_TEXTURE` | makes writing the n-th output texture from CUDA fail |
 | `FILMFI_TEST_FAIL_INPUT` | makes reading the n-th texture of the decoder into CUDA fail |
@@ -345,6 +352,11 @@ brightness: correlation in small windows after warping, weighted by their differ
   median motion below 2.5 % of the width: a strong flash, or a flame towards the camera. Across a real
   cut the flow finds motion everywhere or the structure is lower; jumps in drawn animation (structure up
   to 0.41) keep the light, with a correlation of at least 0.92.
+  Strong noise hides the structure, so that its fade to black would pass for a cut or for motion without a match, pair by pair.
+  Therefore the two frames are also compared at 80 samples across, where the noise is averaged out (`SameButLight`): if the
+  second is the first times a gain plus an offset (correlation at least 0.93, the rest at most 3 / 255, gain 0.6 to 1.67) and
+  the 95th percentile of the motion is below 2 % of the width, and the upper 60 % of the picture alone confirm it (subtitles stay across a cut), the structure counts as kept (1.0). Fades in six excerpts with
+  very strong noise: correlation at least 0.96, rest at most 2.4 / 255.
   A pair that looks like a cut by these rules can still be a jump within the shot: lightning, for which the
   network finds wrong motion, or a new pose in drawn animation. Therefore the two frames are also compared
   without motion estimation (`Anchor`: 80 samples wide, without local mean and contrast, for every shift of
@@ -468,6 +480,38 @@ lies within 3 network pixels; on repeating patterns, where the network can match
 also where its error is small compared with the local texture. Elsewhere (people, water,
 parallax) the network's flow stays. The fit is skipped when less than 30 % of the picture follows
 it.
+
+### Film grain
+
+With `KeepGrain` both source frames are split into picture and grain once per pair (`LaunchSplitGrain`; reference:
+`split_grain` in `python/filmvfi/core_ref.py`). The picture is warped as usual, and the warp kernels add the grain of both
+frames at the output pixel itself, with the weights (1 − t) / n and t / n, n = √((1 − t)² + t²): the patterns are independent,
+so their mix keeps its strength. Luma, Cb and Cr are split one after the other in the same way:
+
+1. Statistics on blocks of 4 × 4 pixels of the plane in UHD, 2 × 2 in FHD: mean and variance over 5 × 5 blocks. The variance of the
+   grain is the 40 % quantile of these variances, at 12 steps of brightness (of the luma, for chroma too); black bars do not count.
+   It is measured twice, and the lower value counts: in the frame alone, where a picture full of fine detail passes for grain, and
+   in the difference to the other frame along the motion, where detail drops out. The difference holds the grain of both frames
+   and is divided accordingly (by 2, or down to 1.25 where the motion ends between pixels, because reading there weakens the grain).
+   The 40 % quantile counts up to 1.3 times (standard deviation) the 10 % quantile: grain is alike everywhere, 1.1 to 1.3 times,
+   while a brightness that only a few detailed places have reaches 2 to 3 times.
+2. A guided filter with the plane as its own guide gives the picture: places with less than 3 times the variance of the grain are
+   flat. The rest, limited to 3.25 standard deviations, is the residual.
+3. The residual of the other frame is read along the motion (one vector per block). Where the two correlate (0.1 to 0.5 over 9 × 9
+   blocks), their mean is detail and goes back into the picture.
+4. Where the residual is much stronger than the grain (edges), it stays in the picture. In chroma it also stays there where the
+   motion is fast (from 2 % of the width per film frame on, completely from 4 %), because fine colour detail got lost.
+
+Noise with coarse blotches passes the filter as picture and swims with the motion that the network finds in noise. If the grain of
+the pair before was at least 6.5 / 255 (grainy films are below), a second round does the same with the block means of the
+result, and its grain is taken out bilinearly. When such noise fades out, the second round stays until 1.3 / 255, as long as the pairs
+follow each other without a cut.
+
+If the grain of the last pair measured was weaker than 0.8 / 255 (standard deviation in the luma), the split is left out, and only
+every fourth pair is measured, or at once after a cut or a seek. Within a shot the split stays on
+down to 0.6 / 255, so that weak grain does not change to and fro. Its memory is taken at the first use; if there is too little
+video memory, interpolation goes on without the split. Source frames shown as they are, also those carried on after a cut, are not touched. The pair log says `grain` with
+the strength.
 
 ### Robustness
 

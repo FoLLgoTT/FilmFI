@@ -24,6 +24,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -146,6 +147,37 @@ static std::vector<uint16_t> BlendRef(const std::vector<uint16_t>& a, const std:
     return out;
 }
 
+// SameButLight on made up pictures: a fade, the same with noise, another picture, a dark one.
+static bool TestSameButLight() {
+    constexpr int w = 80, h = 45;
+    std::vector<float> a(w * h), fade(w * h), noisy(w * h), other(w * h), strong(w * h), dark(w * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const int i = y * w + x;
+            const bool in = x > 25 && x < 55 && y > 15 && y < 30;
+            a[i] = in ? 0.6f : 0.4f;
+            fade[i] = 0.85f * a[i] - 0.03f;
+            noisy[i] = fade[i] + ((x * 7 + y * 13) % 5 - 2) * 0.005f;
+            other[i] = x < 40 ? 0.6f : 0.4f;
+            strong[i] = 0.4f * a[i];
+            dark[i] = 0.05f * a[i];
+        }
+    const auto same = [&](const std::vector<float>& b) { return SameButLight(a.data(), b.data(), w, h); };
+    // Two dark pictures with the same subtitle: a cut.
+    std::vector<float> cut_a(w * h), cut_b(w * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const int i = y * w + x;
+            const bool text = x >= 14 && x < 66 && y >= 36 && y < 42;
+            cut_a[i] = text ? 0.45f + 0.04f * ((x * 7 + y * 13) % 5) : x < 40 ? 0.06f : 0.02f;
+            cut_b[i] = text ? cut_a[i] : y < 20 ? 0.05f : 0.01f;
+        }
+    const bool ok = !SameButLight(cut_a.data(), cut_b.data(), w, h) && same(a) && same(fade) && same(noisy) && !same(other) && !same(strong) && !same(dark) &&
+                    !SameButLight(dark.data(), dark.data(), w, h);
+    std::printf("same picture in other light  %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     fs::path ref = FILMFI_SOURCE_ROOT "/build/refdata";  // export_core_ref.py writes there
     fs::path onnx_dir = FILMFI_SOURCE_ROOT "/models/onnx";
@@ -227,7 +259,7 @@ int main(int argc, char** argv) {
         const size_t plane = static_cast<size_t>(g.pw) * g.ph;
         const size_t pitch = W * sizeof(uint16_t);
         std::vector<uint16_t> out(frame);
-        bool ok = true;
+        bool ok = TestSameButLight();
         double worst_full = 999;
 
         std::vector<fs::path> pairs;
@@ -313,6 +345,31 @@ int main(int argc, char** argv) {
                                 e.psnr_y, e.psnr_uv, e.max_diff, 100 * e.differing, soft_ok ? "ok" : "FAIL");
                 }
             }
+
+            // Film grain kept in place: always, with the second round for coarse noise, and with the grain of a film without any.
+            for (const auto& [t, path] : outs)
+                for (const bool coarse : {false, true}) {
+                    const fs::path file = dir / ((coarse ? "coarse" : "grain") + path.filename().string().substr(3));
+                    if (!fs::exists(file)) continue;  // old export
+                    core.SetGrain(true, 0.0, 1.0);
+                    core.Synthesize(0, t);
+                    if (coarse) {  // decided by the pair before, here the same one
+                        core.SetGrain(true, 0.0, 0.0);
+                        core.Synthesize(0, t);
+                    }
+                    core.Download(out.data(), pitch, out.data() + luma, pitch);
+                    const Compare c = ComparePlanes(out, ReadBin<uint16_t>(file, frame), luma);
+                    const double level = 255.0 * core.GrainLevel();
+                    bool pass = c.psnr_y >= 60.0 && c.psnr_uv >= 60.0;
+                    core.SetGrain(true, 1.0);  // no film has so much: as without the option
+                    core.Synthesize(0, t);
+                    core.Download(out.data(), pitch, out.data() + luma, pitch);
+                    pass &= ComparePlanes(out, ReadBin<uint16_t>(path, frame), luma).psnr >= 60.0;
+                    core.SetGrain(false);
+                    ok &= pass;
+                    std::printf("  %s   t=%.2f  Y %6.1f dB  UV %6.1f dB  max diff %d  differing %.4f%%  level %.2f / 255  %s\n",
+                                coarse ? "coarse" : "grain ", t, c.psnr_y, c.psnr_uv, c.max_diff, 100 * c.differing, level, pass ? "ok" : "FAIL");
+                }
 
             // 2a. blend without motion, against a double-precision version on the CPU
             for (const Curve curve : {Curve::PQ, Curve::Gamma, Curve::HLG})
@@ -424,6 +481,96 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Without the memory for the film grain: as without the option, and the core goes on.
+        if (!pairs.empty() && fs::exists(pairs[0] / "out_t0.20.p010")) {
+            const fs::path& dir = pairs[0];
+            const auto a = ReadBin<uint16_t>(dir / "a.p010", frame), b = ReadBin<uint16_t>(dir / "b.p010", frame);
+            CoreConfig more = cfg;
+            more.slots = 4;
+            FilmCore poor;
+            poor.Init(more, nullptr);
+            poor.test_fail_grain = true;
+            poor.Upload(0, a.data(), pitch, a.data() + luma, pitch);
+            poor.Upload(1, b.data(), pitch, b.data() + luma, pitch);
+            poor.Prepare(0);
+            poor.Prepare(1);
+            poor.SetPairFlow(0, 1, ReadBin<float>(dir / "fm05.f32", 5 * plane).data());
+            poor.SetGrain(true, 0.0);
+            bool pass = true;
+            for (int i = 0; i < 2; ++i) {
+                poor.Synthesize(0, 0.2);
+                poor.Download(out.data(), pitch, out.data() + luma, pitch);
+                pass &= !poor.GrainError().empty() && ComparePlanes(out, ReadBin<uint16_t>(dir / "out_t0.20.p010", frame), luma).psnr >= 60.0;
+            }
+            ok &= pass;
+            std::printf("no memory for the film grain  %s\n", pass ? "ok" : "FAIL");
+
+            // Weak grain: what is on stays on for a little less within a shot. The same frames in slots 0, 1, 2, 3 (no gap).
+            poor.test_fail_grain = false;
+            poor.SetGrain(true, 0.0, 1.0);
+            poor.Synthesize(0, 0.2);
+            const double level = poor.GrainLevel();
+            if (level > 1e-4) {
+                const auto step = [&](int from, double least) {
+                    const int to = from + 1;
+                    const auto& f = to % 2 ? b : a;
+                    poor.Upload(to, f.data(), pitch, f.data() + luma, pitch);
+                    poor.Prepare(to);
+                    poor.SetPairFlow(from, to, ReadBin<float>(dir / "fm05.f32", 5 * plane).data());
+                    poor.SetGrain(true, least, 1.0);
+                    const FilmCore::GrainUse use = poor.PlanGrain(0);
+                    poor.Synthesize(0, 0.2);
+                    return use;
+                };
+                const bool on = step(1, level / 0.9) == FilmCore::GrainUse::Fine;   // was on
+                poor.SetGrain(true, 1.0, 1.0);
+                poor.Synthesize(0, 0.2);                                             // now off
+                const double last = poor.GrainLevel();                               // the pair the other way round
+                const bool off = step(2, last / 0.9) == FilmCore::GrainUse::Little;
+                ok &= on && off;
+                std::printf("weak grain stays on %s, off %s (%.2f, %.2f / 255)\n", on ? "ok" : "FAIL", off ? "ok" : "FAIL", 255 * level, 255 * last);
+            }
+        }
+
+        // Film grain with 8-bit frames (NV12), where the source has no more than 8 bits: the same but for the rounding.
+        for (const fs::path& dir : pairs) {
+            auto a = ReadBin<uint16_t>(dir / "a.p010", frame), b = ReadBin<uint16_t>(dir / "b.p010", frame);
+            const auto whole = [](uint16_t v) { return v % 256 == 0; };
+            const fs::path file = dir / "grain_t0.20.p010";
+            if (!fs::exists(file) || !std::all_of(a.begin(), a.end(), whole) || !std::all_of(b.begin(), b.end(), whole)) continue;
+            CoreConfig cfg8 = cfg;
+            cfg8.nv12 = true;
+            FilmCore core8;
+            core8.Init(cfg8, nullptr);
+            std::vector<uint8_t> a8(frame), b8(frame), out8(frame);
+            for (size_t i = 0; i < frame; ++i) {
+                a8[i] = static_cast<uint8_t>(a[i] >> 8);
+                b8[i] = static_cast<uint8_t>(b[i] >> 8);
+            }
+            core8.Upload(0, a8.data(), W, a8.data() + luma, W);
+            core8.Upload(1, b8.data(), W, b8.data() + luma, W);
+            core8.Prepare(0);
+            core8.Prepare(1);
+            core8.SetPairFlow(0, 1, ReadBin<float>(dir / "fm05.f32", 5 * plane).data());
+            core8.SetGrain(true, 0.0);
+            core8.Synthesize(0, 0.2);
+            core8.Download(out8.data(), W, out8.data() + luma, W);
+            const auto want = ReadBin<uint16_t>(file, frame);
+            for (const auto& [name, from, to] : {std::tuple{"Y", size_t{0}, luma}, std::tuple{"UV", luma, frame}}) {
+                double sum = 0, mean = 0;
+                for (size_t i = from; i < to; ++i) {
+                    const double d = out8[i] - (want[i] >> 6) / 4.0;
+                    sum += d * d;
+                    mean += d;
+                }
+                const double rms = std::sqrt(sum / (to - from));
+                mean /= to - from;
+                const bool pass = rms < 0.6 && std::fabs(mean) < 0.05;  // one rounding: 0.3
+                ok &= pass;
+                std::printf("%s 8 bits: grain, %s rms %.3f of 255, mean %.4f  %s\n", dir.filename().string().c_str(), name, rms, mean, pass ? "ok" : "FAIL");
+            }
+        }
+
         // Timing of the camera-motion fit with fewer iterations (first pair, reference flows).
         if (cam_bench > 0 && !pairs.empty()) {
             auto a = ReadBin<uint16_t>(pairs[0] / "a.p010", frame);
@@ -462,7 +609,7 @@ int main(int argc, char** argv) {
             std::memcpy(src.get(), a.data(), frame * sizeof(uint16_t));
             auto* s = static_cast<uint16_t*>(src.get());
             auto* d = static_cast<uint16_t*>(dst.get());
-            double t_up = 0, t_prep = 0, t_flow = 0, t_syn = 0, t_down = 0, t_soft = 0, t_borders = 0;
+            double t_up = 0, t_prep = 0, t_flow = 0, t_syn = 0, t_down = 0, t_soft = 0, t_borders = 0, t_grain = 0, t_coarse = 0;
             for (int i = 0; i < bench + 3; ++i) {
                 const int cur = (i + 1) % 3, prev = i % 3;
                 const auto c0 = Clock::now();
@@ -492,10 +639,21 @@ int main(int argc, char** argv) {
                 const auto e1 = Clock::now();
                 for (double t : {0.4, 0.8}) core.Synthesize(0, t, -1, 0, SoftEdges::Borders);
                 core.Sync();
-                const double soft_ms = Ms(e0, e1), borders_ms = Ms(e1, Clock::now());
+                const auto e2 = Clock::now();
+                core.SetGrain(true, 0.0, 1.0);
+                for (double t : {0.4, 0.8}) core.Synthesize(0, t);
+                core.Sync();
+                const auto e3 = Clock::now();
+                core.SetGrain(true, 0.0, 0.0);
+                for (double t : {0.4, 0.8}) core.Synthesize(0, t);
+                core.Sync();
+                core.SetGrain(false);
+                const double soft_ms = Ms(e0, e1), borders_ms = Ms(e1, e2), grain_ms = Ms(e2, e3), coarse_ms = Ms(e3, Clock::now());
                 if (i >= 3) {  // warm-up
                     t_soft += soft_ms;
                     t_borders += borders_ms;
+                    t_grain += grain_ms;
+                    t_coarse += coarse_ms;
                     t_up += Ms(c0, c1);
                     t_prep += Ms(c1, c2);
                     t_flow += Ms(c2, c3);
@@ -511,6 +669,7 @@ int main(int argc, char** argv) {
                         t_up / nb, t_prep / nb, t_flow / nb, t_syn / nb, t_down / nb);
             std::printf("  2x derive+warp with soft edges (very fast motion) %.2f ms, only where two motions meet %.2f ms\n", t_soft / nb,
                         t_borders / nb);
+            std::printf("  2x derive+warp with film grain kept in place %.2f ms, coarse noise too %.2f ms\n", t_grain / nb, t_coarse / nb);
             std::printf("  total %.2f ms of 41.7 ms (%.0f %%)\n", total, 100 * total / 41.7);
         }
 

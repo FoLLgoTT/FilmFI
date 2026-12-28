@@ -64,7 +64,7 @@ void FillRes(HWND dlg, int sel, bool double_fhd) {
 
 std::wstring EnvOverrides() {
     std::wstring s;
-    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC", L"FILMFI_SOFT_EDGES", L"FILMFI_BLEND_MOTION", L"FILMFI_BLEND_SHARE"}) {
+    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC", L"FILMFI_SOFT_EDGES", L"FILMFI_KEEP_GRAIN", L"FILMFI_BLEND_MOTION", L"FILMFI_BLEND_SHARE"}) {
         wchar_t buf[MAX_PATH];
         if (GetEnvironmentVariableW(name, buf, MAX_PATH)) {
             s += s.empty() ? L"Environment variables override these settings: " : L", ";
@@ -135,6 +135,7 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     CheckDlgButton(m_Dlg, IDC_CAMERA, s.camera ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_FAST_BLEND, s.fast_blend ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_SOFT_EDGES, s.soft_edges ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(m_Dlg, IDC_KEEP_GRAIN, s.keep_grain ? BST_CHECKED : BST_UNCHECKED);
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETRANGE, FALSE, MAKELPARAM(0, kBlendMax));
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPAGESIZE, 0, 1);
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPOS, TRUE, BlendPos(s.blend_motion));
@@ -176,6 +177,7 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     s.log_pairs = IsDlgButtonChecked(m_Dlg, IDC_LOG_PAIRS) == BST_CHECKED;
     s.adaptive_res = IsDlgButtonChecked(m_Dlg, IDC_ADAPTIVE_RES) == BST_CHECKED;
     s.soft_edges = IsDlgButtonChecked(m_Dlg, IDC_SOFT_EDGES) == BST_CHECKED;
+    s.keep_grain = IsDlgButtonChecked(m_Dlg, IDC_KEEP_GRAIN) == BST_CHECKED;
     if (const int pos = BlendSel(m_Dlg); pos != BlendPos(s.blend_motion)) s.blend_motion = static_cast<double>(pos) / kBlendSteps;
     if (share_moved_) s.blend_shares = shares_;
     share_moved_ = false;
@@ -206,7 +208,7 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
                 SetDirty();
                 return TRUE;
             }
-            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_SOFT_EDGES || id == IDC_CAMERA || id == IDC_FAST_BLEND || id == IDC_SHOW_KIND || id == IDC_TINT_CUTS ||
+            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_SOFT_EDGES || id == IDC_KEEP_GRAIN || id == IDC_CAMERA || id == IDC_FAST_BLEND || id == IDC_SHOW_KIND || id == IDC_TINT_CUTS ||
                                                                               id == IDC_NATIVE_INPUT || id == IDC_NATIVE_OUTPUT))) {
                 if (id == IDC_FAST_BLEND) {
                     ShowBlend(hwnd);
