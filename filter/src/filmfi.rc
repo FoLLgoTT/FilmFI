@@ -6,11 +6,11 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 383
+IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 353
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 261
+    GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 251
     LTEXT           "Strength:", -1, 12, 18, 90, 8
     CONTROL         "", IDC_STRENGTH, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 106, 14, 124, 18
     LTEXT           "", IDC_STRENGTH_TEXT, 232, 18, 38, 8
@@ -39,12 +39,9 @@ BEGIN
     LTEXT           "Debugging:", -1, 12, 220, 44, 8
     AUTOCHECKBOX    "Show the kind of every frame", IDC_SHOW_KIND, 58, 219, 112, 10
     AUTOCHECKBOX    "Colour cuts red", IDC_TINT_CUTS, 178, 219, 90, 10
-    LTEXT           "Apply takes effect at once; the picture re-syncs briefly.", -1, 12, 234, 256, 8
-    LTEXT           "", IDC_OVERRIDES, 12, 244, 256, 16
-    GROUPBOX        "Status", -1, 4, 265, 272, 114
-    LTEXT           "", IDC_STATUS, 12, 276, 256, 80
-    PUSHBUTTON      "Build engines now", IDC_PREBUILD, 12, 359, 76, 14
-    CONTROL         "", IDC_BUILD_PROGRESS, "msctls_progress32", WS_BORDER, 94, 362, 174, 8
+    LTEXT           "", IDC_OVERRIDES, 12, 234, 256, 16
+    GROUPBOX        "Status", -1, 4, 255, 272, 94
+    LTEXT           "", IDC_STATUS, 12, 266, 256, 80
 END
 
 VS_VERSION_INFO VERSIONINFO

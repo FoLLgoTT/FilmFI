@@ -346,7 +346,7 @@ The filter loads IFRNet-L from two ONNX files that serve every video size. Make 
 3. Play a video. On the first use of a picture format, TensorRT builds the engines for your GPU. This
    takes a few seconds; meanwhile the video plays without interpolation, with a progress panel in
    the picture. The engines are cached in `%LOCALAPPDATA%\FilmFI\engines`, and later starts take
-   a fraction of a second. "Build engines now" on the property page builds them ahead of time.
+   a fraction of a second.
    Engines work only with the same GPU generation, TensorRT version and model files, so there is no
    need to pass them on.
 

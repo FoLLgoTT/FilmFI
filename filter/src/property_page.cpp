@@ -9,7 +9,6 @@
 
 #include "resource.h"
 #include <algorithm>
-#include "interpolator.h"
 #include "settings.h"
 
 namespace filmfi {
@@ -98,8 +97,8 @@ FilmFIPropertyPage::FilmFIPropertyPage(LPUNKNOWN outer, HRESULT* hr)
 }
 
 HRESULT FilmFIPropertyPage::OnConnect(IUnknown* unknown) {
-    // The dialog's slider and progress bar (engine builds) need their common control classes.
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS | ICC_BAR_CLASSES};
+    // The dialog's sliders need their common control class.
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
     if (status_) status_->Release();
     status_ = nullptr;
@@ -216,25 +215,6 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
                 SetDirty();
                 return TRUE;
             }
-            if (id == IDC_PREBUILD && code == BN_CLICKED) {
-                // The network setting as selected on the page (also before Apply) and the playing video's size.
-                const Settings stored = Settings::Load();
-                double res = stored.network_res;
-                if (const int sel = Sel(hwnd, IDC_NETWORK_RES);
-                    sel >= 0 && GetEnvironmentVariableW(L"FILMFI_NETWORK_RES", nullptr, 0) == 0)
-                    res = kNetworkResolutions[sel];
-                bool double_fhd = stored.double_fhd;
-                if (GetEnvironmentVariableW(L"FILMFI_DOUBLE_FHD", nullptr, 0) == 0)
-                    double_fhd = IsDlgButtonChecked(hwnd, IDC_DOUBLE_FHD) == BST_CHECKED;
-                bool adaptive = stored.adaptive_res;
-                if (GetEnvironmentVariableW(L"FILMFI_ADAPTIVE_RES", nullptr, 0) == 0)
-                    adaptive = IsDlgButtonChecked(hwnd, IDC_ADAPTIVE_RES) == BST_CHECKED;
-                FilmFIStatus st;
-                const bool playing = status_ && SUCCEEDED(status_->GetStatus(&st)) && st.streaming;
-                Interpolator::StartPrebuild(res, double_fhd, adaptive, playing ? st.width : 0, playing ? st.height : 0);
-                UpdateStatus();
-                return TRUE;
-            }
             if (id == IDC_OPEN_LOG && code == BN_CLICKED) {
                 const std::wstring dir = Settings::DataDir();
                 CreateDirectoryW(dir.c_str(), nullptr);
@@ -312,7 +292,6 @@ void FilmFIPropertyPage::UpdateStatus() {
     ShowShare();
     FilmFIStatus st;
     std::wstring text;
-    const Interpolator::PrebuildStatus pb = Interpolator::PrebuildState();
     if (!status_ || FAILED(status_->GetStatus(&st)) || !st.streaming) {
         text = L"Not playing. The status appears here while FilmFI is part of a running graph.\n";
     } else {
@@ -355,43 +334,7 @@ void FilmFIPropertyPage::UpdateStatus() {
             text += buf;
         }
     }
-    // Engines built ahead of playback ("Build engines now").
-    auto wide = [](const std::string& s) {
-        std::wstring w(MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), static_cast<int>(w.size()));
-        return w;
-    };
-    if (pb.running) {
-        text += L"Building engines: " + std::to_wstring(pb.done) + L" of " + std::to_wstring(pb.total) + L" sizes done";
-        if (!pb.current.empty()) text += L", now " + wide(pb.current);
-        if (pb.progress >= 0) text += L" " + std::to_wstring(static_cast<int>(pb.progress * 100)) + L" %";
-        text += L".";
-    } else if (pb.total > 0) {
-        // The error can be long (all messages of the ONNX parser): no fixed buffer.
-        if (pb.error.empty())
-            text += L"Engines built for " + std::to_wstring(pb.total) + L" sizes";
-        else
-            text += L"Not all engines were built: " + wide(pb.error.substr(0, 1000));
-        text += L".";
-    } else if (!(status_ && st.streaming)) {
-        text += L"\"Build engines now\" prepares the network setting above for UHD and FHD (16:9 and wider), "
-                L"A few seconds per size.";
-    }
     SetDlgItemTextW(m_Dlg, IDC_STATUS, text.c_str());
-    EnableWindow(GetDlgItem(m_Dlg, IDC_PREBUILD), !pb.running);
-    // Progress bar: the build ahead of playback, else a build of the playing stream.
-    double progress = -1;
-    if (pb.running && pb.total > 0)
-        progress = (pb.done + (std::max)(0.0, pb.progress)) / pb.total;
-    else if (status_ && st.streaming && st.engine == 1 && st.build_progress >= 0)
-        progress = st.build_progress;
-    if (HWND bar = GetDlgItem(m_Dlg, IDC_BUILD_PROGRESS)) {
-        if (progress >= 0) {
-            SendMessageW(bar, PBM_SETRANGE32, 0, 1000);
-            SendMessageW(bar, PBM_SETPOS, static_cast<WPARAM>(progress * 1000.0), 0);
-        }
-        ShowWindow(bar, progress >= 0 ? SW_SHOW : SW_HIDE);
-    }
 }
 
 }  // namespace filmfi

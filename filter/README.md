@@ -173,8 +173,8 @@ Engines are built by TensorRT for RTX on the user's machine on the first use of 
 seconds). The types are fixed in the ONNX files: fp16, the flows and the warping in fp32. The GPU
 code is compiled when an engine is loaded for the first time and kept next to it (`.engine.cache`).
 Meanwhile the filter shows the source frames with
-a progress panel, and the property page shows a progress bar. "Build engines now" on the page (or
-`filmfi_graphtest prebuild <setting> [<fast 0|1>] [<double FHD 0|1>]`) builds them ahead for UHD and
+a progress panel, and the property page shows the progress in its status.
+`filmfi_graphtest prebuild <setting> [<fast 0|1>] [<double FHD 0|1>]` builds them ahead for UHD and
 FHD, 16:9 and wider. Engine file names carry the network size, the TensorRT version, the GPU and a
 stamp of the ONNX file, so a new TensorRT, GPU or model gets new engines. After a build, engines of
 earlier models are deleted from the cache (about 40 MB per size each). To compare two model folders
