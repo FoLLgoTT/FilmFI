@@ -41,7 +41,7 @@ struct Settings {
                                // untouched film frames; one for each ratio of the rates, rounded to its levels (PickShare)
     double blend_share_all = 0;  // tests (FILMFI_BLEND_SHARE): for every ratio, 0: blend_shares
     double BlendShare(double step) const { return blend_share_all > 0 ? blend_share_all : blend_shares.Get(step); }
-    bool show_kind = false;    // debugging: name what each output frame shows, in the picture at the top right
+    bool show_kind = false;    // debugging: name what each output frame shows, in the picture at the right
     bool tint_cuts = false;    // debugging: the last film frame before every detected cut in red
     bool native_input = true;  // decoded frames as D3D11 textures, if the decoder has them (read at the connection)
     bool native_output = true; // finished frames as D3D11 textures, if the renderer takes them (read at the connection)

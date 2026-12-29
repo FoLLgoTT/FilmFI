@@ -762,6 +762,17 @@ Interpolator::Grain Interpolator::GrainUse(int64_t pair) {
     return Grain::Unknown;
 }
 
+double Interpolator::CameraUse(int64_t pair) {
+    const PairInfo* p = FindPair(pair);
+    if (!camera_ || !Ready() || !p) return 0;
+    try {
+        return core_->Camera(p->slot).used;
+    } catch (const std::exception& e) {
+        Fail("camera", e);
+    }
+    return 0;
+}
+
 void Interpolator::CheckGrain() {
     const bool off = !core_->GrainError().empty();
     if (off && !grain_off_) Log("interpolation: film grain not separated: %s", core_->GrainError().c_str());

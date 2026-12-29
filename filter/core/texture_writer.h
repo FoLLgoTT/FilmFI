@@ -13,15 +13,23 @@
 // wait, it would read the old picture. Used by one thread at a time.
 #pragma once
 
+#include <cstdint>
 #include <map>
+#include <vector>
 
 #include "plane_device.h"
 
 namespace filmfi {
 
+// Something to draw over a frame: at `where` (even coordinates), one RGBA value of 16 bits per luma pixel (R: Y) and per
+// chroma sample (R, G: Cb, Cr) on the scale 0..65535 of the frame's planes, multiplied by the alpha.
+struct OverlayLayer {
+    RECT where{};
+    std::vector<uint16_t> luma, chroma;
+};
+
 class TextureWriter {
 public:
-
     // For targets of this size on the GPU of `target_device`; throws TextureError, as all functions do.
     void Init(ID3D11Device* target_device, int width, int height, bool nv12);
     // Opens a target ahead of its first use. It needs D3D11_BIND_RENDER_TARGET and D3D11_RESOURCE_MISC_SHARED.
@@ -32,12 +40,12 @@ public:
                cudaStream_t stream, cudaEvent_t copied);
     // The frame from host memory: Y rows, then UV rows at the same pitch.
     void Upload(const void* frame, size_t pitch, ID3D11Texture2D* target);
-    // Only a part of it (even coordinates): luma rows of the part, then its chroma rows.
-    void UploadPart(const void* part, size_t pitch, const RECT& where, ID3D11Texture2D* target);
+    // Draws a layer over the picture in the target.
+    void DrawLayer(const OverlayLayer& layer, ID3D11Texture2D* target);
 
-    // The same as part of the next Write or Upload, without waiting for the GPU twice; `part` must stay until
+    // The same as part of the next Write or Upload, without waiting for the GPU twice; the layer must stay until
     // then. nullptr: none.
-    void SetPart(const void* part, size_t pitch, const RECT& where) { part_ = part, part_pitch_ = pitch, part_where_ = where; }
+    void SetLayer(const OverlayLayer* layer) { layer_ = layer; }
 
     // Write can take frames of this size (false after DisableCuda).
     bool Takes(int width, int height, bool nv12) const {
@@ -54,16 +62,21 @@ private:
         ComPtr<ID3D11RenderTargetView> views[2];
     };
     Target& Open(ID3D11Texture2D* target);
-    void CopyPart(Target& t, const void* part, size_t pitch, const RECT& where);
-    void FinishFrame(Target& t);  // with the part, if one is set
+    void Blend(Target& t, const OverlayLayer& layer);
+    void FinishFrame(Target& t);  // with the layer, if one is set
 
     PlaneDevice planes_;
     int width_ = 0, height_ = 0;
     bool nv12_ = false;
     bool cuda_ = true;
-    const void* part_ = nullptr;
-    size_t part_pitch_ = 0;
-    RECT part_where_{};
+    const OverlayLayer* layer_ = nullptr;
+    // For Blend, made at the first layer; the textures have the size of the last one.
+    ComPtr<ID3D11VertexShader> layer_vs_;
+    ComPtr<ID3D11PixelShader> layer_ps_;
+    ComPtr<ID3D11BlendState> blend_;
+    ComPtr<ID3D11Texture2D> layer_planes_[2];
+    ComPtr<ID3D11ShaderResourceView> layer_views_[2];
+    LONG layer_width_ = 0, layer_height_ = 0;
     std::map<ID3D11Texture2D*, Target> targets_;
 };
 

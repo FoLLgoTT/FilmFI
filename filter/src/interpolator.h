@@ -135,6 +135,8 @@ public:
     // Unknown: the setting is off, or there is no such pair.
     enum class Grain { Unknown, Unused, Little, Fine, Coarse };
     Grain GrainUse(int64_t pair);
+    // Share of the picture that follows the fitted camera motion in the pair, 0: none fitted (for Settings::show_kind).
+    double CameraUse(int64_t pair);
     // A pushed source frame from the GPU copy.
     bool RenderSource(uint64_t seq, const FrameTarget& dst);
     // Debugging: the frames rendered from here on are tinted red.

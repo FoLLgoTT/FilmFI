@@ -51,6 +51,8 @@ public:
     int64_t next_due() const { return Due(k_, shift_); }  // output time of the next output frame
     // How far the film time of the next output frame is ahead of its output time (100 ns units).
     double film_offset() const { return shift_ - film_shift_; }
+    // Step in which the film time moves on, 0: it follows evenly.
+    double align_step() const { return align_; }
     // Distance of the grids that hold the same share of film frames (100 ns units), 0 if there are none.
     static double AlignStep(Rational out_rate, double source_fps);
     static constexpr double kGlide = 1.0 / 600;  // mean change of the film's speed while it moves on

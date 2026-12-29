@@ -152,7 +152,7 @@ where it is on the screen, and is mixed so that it keeps its strength:
 - **Hardly any grain:** the picture is interpolated as without the option.
 
 The option is on by default. It costs a little GPU time. Whether it is at work is shown in the picture by "Show the kind of
-every frame" on the property page: "film grain: detected", "detected, coarse" for very strong noise, or "too little". The exact
+every frame" on the property page: "Grain: detected", "detected, coarse" for very strong noise, or "too little". The exact
 rules are in the [technical notes](filter/README.md#film-grain).
 
 ## Cuts and flashes
@@ -235,7 +235,8 @@ every 105 seconds. Eight minutes of film with four repeated frames before had no
 output frame is a source frame here. The film holds for about 47 seconds and then moves on by 8.3 ms in about 5 seconds, so 19%
 of the output frames are source frames instead of 20%, and picture and sound are at most about 4 ms apart.
 
-With "Show the kind of every frame" the picture shows the measured correction and when the film moves on. The
+With "Show the kind of every frame" the picture shows the measured correction and a small graph like the one above: how far
+the picture is ahead of the sound, green while the film holds and orange while it moves on. The
 details are in [filter/README.md](filter/README.md#display-clock).
 
 ## Status
@@ -317,7 +318,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | … Relative strength | Off, 10% to 100% (default) of the strength at the top: how far these frames move |
 | Fast scenes: Reduced network resolution | off (default) / on: not recommended, parts of objects flicker visibly more (see [there](#reduced-network-resolution)) |
 | D3D11 native: input, output | on (default) / off, each: decoded frames come from LAV Video, and finished frames go to madVR, as textures on the GPU instead of through memory, which costs less time per frame. The input needs LAV's hardware decoder "D3D11" with the device "Automatic (Native)". Where the other side does not support it, the frames go through memory. Counts from the next video on |
-| Debugging | show the kind of every frame, colour cuts red: both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
+| Debugging | show the kind of every frame (also Ctrl+J in the player), colour cuts red: both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
 
 "Apply" takes effect at once. The page also shows the live status: source and output rate,

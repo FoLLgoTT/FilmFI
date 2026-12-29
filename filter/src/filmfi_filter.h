@@ -302,6 +302,13 @@ private:
     FrameFormat worker_fmt_;
     std::atomic<uint64_t> polled_refresh_{0};  // num << 32 | den, 0: none
     std::thread rate_thread_;
+    // Ctrl+J in the player switches the display of Settings::show_kind until the setting changes. The key goes
+    // on to the player and the renderer. By a hook, because madVR keeps it from everybody else.
+    void KeyLoop();
+    std::thread key_thread_;
+    std::atomic<bool> key_stop_{false};
+    std::atomic<bool> show_kind_{false};
+    bool show_kind_set_ = false;  // Settings::show_kind when it was last loaded
     std::mutex rate_mu_;
     RenderTarget target_;  // under rate_mu_
     std::condition_variable rate_cv_;
@@ -343,16 +350,40 @@ private:
     int input_kind_ = -1;            // last frame from memory (0) or a texture (1), for the log
     bool OverlayDue() const;
     void DrawOverlay(BYTE* frame);
-    // Settings::show_kind: what the output frame shows, at the top right. seq: source frame; offset: how far
+    // show_kind_: what the output frame shows, at the right. seq: source frame; offset: how far
     // the picture is from it towards the next one (negative: it is the source frame itself).
-    // With Settings::keep_grain a line tells what becomes of the film grain (grain_), and two more what the display clock
-    // does (ApplyClock).
+    // With Settings::keep_grain a line tells what becomes of the film grain (grain_), one more what the display clock
+    // does (ApplyClock), and a graph how far the picture is ahead of the sound.
     // Into the memory; for a texture as part of the next picture written to it (with_next), or at once
     // (throws TextureError).
     void DrawKind(const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next = false);
-    BuildOverlay kind_overlay_;
+    KindOverlay kind_overlay_;
     Interpolator::Grain grain_ = Interpolator::Grain::Unknown;  // in the last frame made; source frames leave it
-    std::vector<uint8_t> kind_part_;
+    double camera_used_ = 0;  // likewise: share of the picture that follows the camera motion
+    // The last minutes of OutputSlot::film_offset, for the graph.
+    struct FilmOffset {
+        int64_t time;
+        double offset;
+        bool moving;  // on the way to the next grid with the film frames
+    };
+    std::deque<FilmOffset> film_offsets_;
+    void AddFilmOffset(const OutputSlot& slot);
+    void TrackFilmOffset(const OutputSlot& slot);  // every output frame, also while nothing is shown
+    int FilmOffsetGraph(OverlayGraph* graph) const;  // returns the time it covers in minutes
+    // What the output frames show, as letters: O film frame, I new picture, B blend; in rounds after which the output frames
+    // stand at the same places between the film frames again (24 -> 60: 5), or the shares where a round is long or endless.
+    void TrackCadence(const OutputSlot& slot, wchar_t kind);
+    std::wstring CadenceText() const;
+    std::wstring cadence_, cadence_shown_;  // being collected; the last whole one
+    size_t cadence_round_ = 0;              // output frames per round, 0: none
+    bool cadence_on_film_ = false;          // cadence_ begins on a film frame's time
+    // Time the output thread works on one film frame (upload, analysis and its output frames, not the waiting for free
+    // buffers): mean of about the last second, -1: not measured yet. Over 1 / film rate the picture stutters.
+    void TrackLoad();
+    std::wstring LoadText();
+    std::wstring RateText();  // rates and network
+    double load_ms_ = -1, load_from_ = 0;
+    int load_frames_ = 0;
     uint64_t shown_seq_ = UINT64_MAX;  // source frame shown last, UINT64_MAX: none or a new picture
     BuildOverlay overlay_;           // engine build progress or error message drawn into the frames
     std::wstring notice_;            // the interpolator's error message

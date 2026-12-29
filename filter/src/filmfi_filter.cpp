@@ -664,6 +664,8 @@ Rational FilmFIFilter::TargetRefresh(bool* from_target) {
 
 void FilmFIFilter::ReloadSettings() {
     settings_ = Settings::Load();
+    // Ctrl+J holds until the setting itself changes.
+    if (settings_.show_kind != show_kind_set_) show_kind_ = show_kind_set_ = settings_.show_kind;
     clock_sync_ = settings_.clock_sync;
     SetLogPath(settings_.LogPath());
 }
@@ -881,6 +883,8 @@ HRESULT FilmFIFilter::StartStreaming() {
     blended_ = 0;
     held_back_ = 0;
     t_push_ = t_render_ = t_copy_ = t_source_ = t_receive_ = StepTime{};
+    load_frames_ = 0;
+    load_ms_ = -1;
     delivery_hr_ = S_OK;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -905,6 +909,8 @@ HRESULT FilmFIFilter::StartStreaming() {
         std::lock_guard<std::mutex> lock(rate_mu_);
         rate_stop_ = false;
     }
+    key_stop_ = false;
+    key_thread_ = std::thread(&FilmFIFilter::KeyLoop, this);
     if (!refresh_forced_) rate_thread_ = std::thread(&FilmFIFilter::RateLoop, this);
     {
         std::lock_guard<std::mutex> lock(send_mu_);
@@ -946,6 +952,8 @@ HRESULT FilmFIFilter::StopStreaming() {
         send_cv_.notify_all();
     }
     StopRateThread();
+    key_stop_ = true;
+    if (key_thread_.joinable()) key_thread_.join();
     if (worker_.joinable()) worker_.join();
     clock_.Reset();
     if (sender_.joinable()) sender_.join();
@@ -1032,6 +1040,10 @@ void FilmFIFilter::ResetStream() {
     after_cut_ = false;
     motion_pair_ = motion_before_cut_ = -1;
     shown_seq_ = UINT64_MAX;
+    cadence_.clear();
+    cadence_shown_.clear();
+    load_frames_ = 0;
+    load_ms_ = -1;
 }
 
 void FilmFIFilter::ConfigureInterpolator(const CMediaType& mt, const FrameFormat& f) {
@@ -1130,6 +1142,7 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
             pending_.push_back(std::move(e));
             prev_.reset();
             EmitPending(false);
+            TrackLoad();
             return;  // the decoder's sample is released with `frame`
         }
     }
@@ -1243,6 +1256,49 @@ void FilmFIFilter::StopRateThread() {
     }
     rate_cv_.notify_all();
     if (rate_thread_.joinable()) rate_thread_.join();
+}
+
+// Of the thread that installed the hook, which is also the one it is called on.
+static thread_local std::atomic<bool>* t_switch = nullptr;
+static thread_local bool t_key_down = false;
+
+static bool PlayerInFront() {
+    DWORD process = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
+    return process == GetCurrentProcessId();
+}
+
+static LRESULT CALLBACK KeyHook(int code, WPARAM message, LPARAM data) {
+    if (code == HC_ACTION && reinterpret_cast<const KBDLLHOOKSTRUCT*>(data)->vkCode == 'J') {
+        const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+        const bool pressed = message == WM_KEYDOWN, repeated = pressed && t_key_down;
+        t_key_down = pressed;
+        if (pressed && !repeated && down(VK_CONTROL) && !down(VK_MENU) && !down(VK_SHIFT) && !down(VK_LWIN) && !down(VK_RWIN) &&
+            PlayerInFront()) {
+            const bool on = !*t_switch;
+            *t_switch = on;
+            Log("frame display switched %s (Ctrl+J)", on ? "on" : "off");
+        }
+    }
+    return CallNextHookEx(nullptr, code, message, data);
+}
+
+void FilmFIFilter::KeyLoop() {
+    t_switch = &show_kind_;
+    HHOOK hook = nullptr;
+    do {
+        // Hooks installed later are asked first, and the renderer may install its own at any time: so again and again.
+        HHOOK next = PlayerInFront() ? SetWindowsHookExW(WH_KEYBOARD_LL, KeyHook, g_hInst, 0) : nullptr;
+        if (hook) UnhookWindowsHookEx(hook);
+        hook = next;
+        const ULONGLONG until = GetTickCount64() + 500;
+        for (ULONGLONG now; !key_stop_ && (now = GetTickCount64()) < until;) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>((std::min)(until - now, 50ULL)), QS_ALLINPUT);
+            MSG msg;  // the hook is called in here
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        }
+    } while (!key_stop_);
+    if (hook) UnhookWindowsHookEx(hook);
 }
 
 // After each source frame: has the display changed its refresh rate (a player or the renderer
@@ -1714,48 +1770,175 @@ void FilmFIFilter::DrawOverlay(BYTE* frame) {
     }
 }
 
+void FilmFIFilter::AddFilmOffset(const OutputSlot& slot) {
+    constexpr int64_t kSpacing = 2'500'000, kKept = 300LL * 10'000'000;  // 0.25 s, 5 min
+    if (slot.discontinuity || (!film_offsets_.empty() && slot.start < film_offsets_.back().time)) film_offsets_.clear();
+    const FilmOffset now{slot.start, slot.film_offset, slot.step >= 0};
+    // The last one is always the current frame.
+    const size_t n = film_offsets_.size();
+    if (n >= 2 && film_offsets_[n - 1].time - film_offsets_[n - 2].time < kSpacing && film_offsets_[n - 1].moving == now.moving)
+        film_offsets_.back() = now;
+    else film_offsets_.push_back(now);
+    while (film_offsets_.front().time < slot.start - kKept) film_offsets_.pop_front();
+}
+
+void FilmFIFilter::TrackLoad() {
+    const double busy = t_push_.ms + t_render_.ms + t_source_.ms;
+    if (load_frames_++ == 0) {  // the first one only starts the measurement
+        load_from_ = busy;
+        return;
+    }
+    if (load_frames_ <= SourceRate()) return;  // about a second
+    load_ms_ = (busy - load_from_) / (load_frames_ - 1);
+    load_from_ = busy;
+    load_frames_ = 1;
+}
+
+std::wstring FilmFIFilter::RateText() {
+    double film_fps = source_rate_.exact_fps(source_fps_);
+    if (film_fps <= 0) film_fps = SourceRate();
+    if (film_fps <= 0) return {};
+    wchar_t buf[96];
+    swprintf_s(buf, L"\nFPS:\t%.3f \u2192 %.3f (\u00d7 %.4g)", film_fps, sched_.rate().value(), sched_.rate().value() / film_fps);
+    std::wstring text = buf;
+    if (!interp_.Ready()) return text;
+    const double res = settings_.network_res;
+    const bool doubled = settings_.double_fhd && FrameNetworkRes(worker_fmt_.width, worker_fmt_.height, res, true) !=
+                                                     FrameNetworkRes(worker_fmt_.width, worker_fmt_.height, res, false);
+    swprintf_s(buf, L"\nNetwork:\t%s%.5g", doubled ? L"2 \u00d7 " : L"", res);
+    text += buf;
+    return text;
+}
+
+std::wstring FilmFIFilter::LoadText() {
+    const double film_fps = SourceRate();
+    if (film_fps <= 0 || !interp_.Ready()) return {};
+    if (load_ms_ < 0) return L"\n\nLoad:\tmeasuring";
+    const double budget = 1000 / film_fps;
+    wchar_t buf[96];
+    swprintf_s(buf, L"\n\nLoad:\t%.1f of %.1f ms (%.0f %%)", load_ms_, budget, 100 * load_ms_ / budget);
+    return buf;
+}
+
+void FilmFIFilter::TrackFilmOffset(const OutputSlot& slot) {
+    if (sched_.pass_through()) film_offsets_.clear();
+    else AddFilmOffset(slot);
+}
+
+void FilmFIFilter::TrackCadence(const OutputSlot& slot, wchar_t kind) {
+    const double film_fps = SourceRate(), ratio = film_fps > 0 ? sched_.rate().value() / film_fps : 0;
+    size_t round = 0;
+    for (int q = 1; q <= 5 && !round; ++q) {
+        const double p = std::round(ratio * q);
+        if (p >= 1 && p <= 12 && std::fabs(ratio * q / p - 1) < 2e-3) round = static_cast<size_t>(p);
+    }
+    if (round != cadence_round_ || slot.discontinuity) {
+        cadence_.clear();
+        cadence_shown_.clear();
+        cadence_round_ = round;
+    }
+    if (!round) {  // the shares in the last frames
+        constexpr size_t kFrames = 120;
+        cadence_ += kind;
+        if (cadence_.size() > kFrames) cadence_.erase(0, 1);
+        if (cadence_.size() == kFrames) cadence_shown_ = cadence_;
+        return;
+    }
+    // A round begins on a film frame's time, if the output frames meet any.
+    const bool on_film = slot.phase <= 1e-3;
+    if (on_film && !cadence_.empty() && !cadence_on_film_) cadence_.clear();
+    if (cadence_.empty()) cadence_on_film_ = on_film;
+    cadence_ += kind;
+    if (cadence_.size() == round) {
+        cadence_shown_ = cadence_;
+        cadence_.clear();
+    }
+}
+
+std::wstring FilmFIFilter::CadenceText() const {
+    std::wstring text = L"\nCadence:\t";
+    if (cadence_shown_.empty()) return text + L"measuring";
+    if (cadence_round_) {
+        for (const wchar_t c : cadence_shown_) (text += c) += L' ';
+        return text;
+    }
+    wchar_t buf[64];
+    const wchar_t* before = L"";
+    for (const wchar_t c : {L'O', L'I', L'B'}) {
+        const auto n = std::count(cadence_shown_.begin(), cadence_shown_.end(), c);
+        if (!n) continue;
+        swprintf_s(buf, L"%s%.0f %% %c", before, 100.0 * n / cadence_shown_.size(), c);
+        text += buf;
+        before = L", ";
+    }
+    return text;
+}
+
+int FilmFIFilter::FilmOffsetGraph(OverlayGraph* graph) const {
+    // A whole round of holding and moving on fits in, but not at very small corrections.
+    const double step = sched_.align_step(), drift = std::fabs(clock_correction_);
+    int minutes = 1;
+    if (step > 0)
+        for (const int m : {2, 3, 5})
+            if (1.2 * step > drift * minutes * 60 * 1e7) minutes = m;
+    const double range = step > 0 ? step / 2 : 50'000;  // 5 ms where the film follows evenly and stays near 0
+    const int64_t length = minutes * 60LL * 10'000'000, end = film_offsets_.back().time;
+    const int64_t begin = (std::max)(film_offsets_.front().time, end - length);
+    for (const FilmOffset& o : film_offsets_)
+        if (o.time >= begin) graph->points.push_back({static_cast<double>(o.time - begin) / length, o.offset / range, o.moving});
+    wchar_t buf[32];
+    swprintf_s(buf, L"+%.1f ms", range / 1e4);
+    graph->top = buf;
+    swprintf_s(buf, L"\u2212%.1f ms", range / 1e4);
+    graph->bottom = buf;
+    return minutes;
+}
+
 void FilmFIFilter::DrawKind(const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next) {
     const bool source = offset < 0;
+    std::wstring what = kind;
+    if (const size_t colon = what.find(L':'); colon != std::wstring::npos) what[colon] = L',';
     wchar_t buf[128];
-    if (source) swprintf_s(buf, L"%s%s\nfilm frame %llu", kind, seq == shown_seq_ ? L" (repeated)" : L"", static_cast<unsigned long long>(seq));
-    else swprintf_s(buf, L"%s\nfilm frame %llu + %.2f", kind, static_cast<unsigned long long>(seq), offset);
+    if (source) swprintf_s(buf, L"Picture:\t%s\nFrame:\t%llu%s", what.c_str(), static_cast<unsigned long long>(seq), seq == shown_seq_ ? L" (repeated)" : L"");
+    else swprintf_s(buf, L"Picture:\t%s\nFrame:\t%llu + %.2f", what.c_str(), static_cast<unsigned long long>(seq), offset);
     shown_seq_ = source ? seq : UINT64_MAX;
     std::wstring text = buf;
+    if (!sched_.pass_through()) text += CadenceText() + RateText();
     if (settings_.keep_grain && !sched_.pass_through()) {
         switch (grain_) {
-        case Interpolator::Grain::Unknown: text += L"\nfilm grain: measuring"; break;
-        case Interpolator::Grain::Unused: text += L"\nfilm grain: not separated"; break;
-        case Interpolator::Grain::Little: text += L"\nfilm grain: too little"; break;
-        case Interpolator::Grain::Fine: text += L"\nfilm grain: detected"; break;
-        case Interpolator::Grain::Coarse: text += L"\nfilm grain: detected, coarse"; break;
+        case Interpolator::Grain::Unknown: text += L"\nGrain:\tmeasuring"; break;
+        case Interpolator::Grain::Unused: text += L"\nGrain:\tnot separated"; break;
+        case Interpolator::Grain::Little: text += L"\nGrain:\ttoo little"; break;
+        case Interpolator::Grain::Fine: text += L"\nGrain:\tdetected"; break;
+        case Interpolator::Grain::Coarse: text += L"\nGrain:\tdetected, coarse"; break;
         }
     }
+    if (settings_.camera && !sched_.pass_through()) {
+        if (camera_used_ >= 0.01) swprintf_s(buf, L"\nCamera:\tactive, %.0f %% of the picture", camera_used_ * 100);
+        else swprintf_s(buf, L"\nCamera:\tnot active");
+        text += buf;
+    }
+    OverlayGraph graph;
     if (!sched_.pass_through()) {
         if (refresh_forced_ || !clock_sync_) {
-            text += L"\nclock sync off";
+            text += L"\n\nClock:\tsync off";
         } else if (clock_phase_ < 0 && clock_correction_ == 0) {
-            text += L"\nclock sync: measuring";
+            text += L"\n\nClock:\tmeasuring";
         } else {
-            if (clock_phase_ < 0) swprintf_s(buf, L"\nclock %+.4f %%, measuring phase", clock_correction_ * 100);
-            else swprintf_s(buf, L"\nclock %+.4f %%, phase %.2f", clock_correction_ * 100, clock_phase_);
+            if (clock_phase_ < 0) swprintf_s(buf, L"\n\nClock:\t%+.4f %%, measuring", clock_correction_ * 100);
+            else swprintf_s(buf, L"\n\nClock:\t%+.4f %%, phase %.2f", clock_correction_ * 100, clock_phase_);
             text += buf;
-            if (slot.step >= 0) swprintf_s(buf, L"\nfilm %+.2f ms, shifting %.0f %%", slot.film_offset / 1e4, slot.step * 100);
-            else swprintf_s(buf, L"\nfilm %+.2f ms", slot.film_offset / 1e4);
+            swprintf_s(buf, L"\nA/V sync:\t%d min", FilmOffsetGraph(&graph));
             text += buf;
+            graph.line = 1 + static_cast<int>(std::count(text.begin(), text.end(), L'\n'));
         }
+        text += LoadText();
     }
-    const RECT r = kind_overlay_.Draw(dst.data, out_fmt_, out_fmt_.height, transfer_, text, -1.0, true, true);
-    if (!dst.texture || r.right <= r.left) return;
-    // Only the panel goes to the texture: whole frames through memory take too long in UHD.
-    const size_t bpp = out_fmt_.bytes_per_px, pitch = (r.right - r.left) * bpp;
-    const int rows = r.bottom - r.top;
-    kind_part_.resize(pitch * rows * 3 / 2);
-    for (int y = 0; y < rows * 3 / 2; ++y) {
-        const size_t line = y < rows ? r.top + y : static_cast<size_t>(out_fmt_.height) + r.top / 2 + (y - rows);
-        memcpy(&kind_part_[y * pitch], dst.data + line * dst.stride + r.left * bpp, pitch);
-    }
-    if (with_next) dst.writer->SetPart(kind_part_.data(), pitch, r);
-    else dst.writer->UploadPart(kind_part_.data(), pitch, r, dst.texture);
+    const OverlayLayer* layer = kind_overlay_.Render(out_fmt_, transfer_, text, graph.points.empty() ? nullptr : &graph);
+    if (!layer) return;
+    if (!dst.texture) KindOverlay::Blend(dst.data, out_fmt_, *layer);
+    else if (with_next) dst.writer->SetLayer(layer);
+    else dst.writer->DrawLayer(*layer, dst.texture);
 }
 
 void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
@@ -1772,7 +1955,8 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     const double t0 = NowMs();
     // Nothing to draw into the picture: straight from the decoder's buffer or texture to the texture.
     const bool overlay = !pass && OverlayDue();
-    const bool show_kind = settings_.show_kind;
+    const bool show_kind = show_kind_;
+    TrackFilmOffset(slot);
     const bool direct = dst.texture && !overlay && src.fmt.subtype == out_fmt_.subtype && src.fmt.width == out_fmt_.width &&
                         src.fmt.height == out_fmt_.height;
     try {
@@ -1815,6 +1999,7 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
         out->SetDiscontinuity(slot.discontinuity ? TRUE : FALSE);
     }
     out->SetPreroll(src.sample->IsPreroll() == S_OK ? TRUE : FALSE);
+    if (!pass) TrackCadence(slot, L'O');
     SendOutput(out);
 }
 
@@ -1825,14 +2010,18 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
     if (!out) return false;
     const double t0 = NowMs();
     bool ok = false;
+    wchar_t shown = L'O';  // for TrackCadence
+    const bool show_kind = show_kind_;
+    TrackFilmOffset(slot);
     // A new picture is named by the pair's earlier frame; src is the nearer one.
     const auto name = [&](bool source, bool before) {
-        if (!settings_.show_kind || before != (dst.texture != nullptr)) return;
+        if (!show_kind || before != (dst.texture != nullptr)) return;
         const bool later = !source && interp_t >= 0.5 && interp_t <= 1.0;
         if (!source) {
             // Only where the picture is moved between its two frames: not in plain blends and not past the pair.
             const bool moved = blend ? ta > 0.0 || tb < 1.0 : interp_t < 1.0;
             grain_ = moved ? interp_.GrainUse(pair) : Interpolator::Grain::Unused;
+            camera_used_ = moved ? interp_.CameraUse(pair) : 0;
         }
         DrawKind(dst, slot, source && interp_t >= 0 ? L"Original: rendering failed" : kind, later ? src.seq - 1 : src.seq,
                  source ? -1.0 : interp_t > 1.0 ? interp_t - 1.0 : interp_t, before);
@@ -1850,6 +2039,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
         ok = interp_.RenderBlend(pair, interp_t, curve, dst, ta, tb);
         if (ok) {
             ++blended_;
+            shown = L'B';
             t_render_.Add(NowMs() - t0);
             name(false, false);
         }
@@ -1857,6 +2047,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
     if (ok) {
     } else if (fits && !blend && interp_t >= 0 && interp_.Render(pair, interp_t, dst, motion_pair_)) {
         ++interpolated_;
+        shown = L'I';
         t_render_.Add(NowMs() - t0);
         ok = true;
         name(false, false);
@@ -1870,7 +2061,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
     }
     if (!ok) {
         // The picture is gone (core failed): no output frame, the renderer keeps the last one.
-        if (dst.texture) dst.writer->SetPart(nullptr, 0, {});
+        if (dst.texture) dst.writer->SetLayer(nullptr);
         out->Release();
         return false;
     }
@@ -1878,6 +2069,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
     out->SetSyncPoint(TRUE);
     out->SetDiscontinuity(slot.discontinuity ? TRUE : FALSE);
     out->SetPreroll(src.preroll ? TRUE : FALSE);
+    if (!sched_.pass_through()) TrackCadence(slot, shown);
     SendOutput(out);
     return true;
 }

@@ -21,7 +21,7 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | D3D11 native: input | `NativeInput` | `FILMFI_NATIVE_INPUT` (`0`/`1`) | on by default, read when the decoder is connected to the filter; see "Input as textures" |
 | D3D11 native: output | `NativeOutput` | `FILMFI_NATIVE_OUTPUT` (`0`/`1`) | on by default, read when the filter is connected to the renderer; see "Output as textures" |
 | (registry only) | `ClockSync` | `FILMFI_CLOCK_SYNC` (`0`/`1`) | on by default; see "Display clock" |
-| Show the kind of every frame | `ShowFrameKind` | `FILMFI_SHOW_KIND` (`0`/`1`) | debugging, off by default: at the top right of the picture, see "Kinds of frames" |
+| Show the kind of every frame | `ShowFrameKind` | `FILMFI_SHOW_KIND` (`0`/`1`) | debugging, off by default: at the right of the picture, also with Ctrl+J during playback, see "Kinds of frames" |
 | Colour cuts red | `TintCuts` | `FILMFI_TINT_CUTS` (`0`/`1`) | debugging, off by default: at every detected cut the output frames from the last film frame of the shot to the cut are tinted red. Not where nothing is analysed: output at the film's own rate, or strength off at a whole ratio |
 | Log file | `Log`, `LogPairs` | `FILMFI_LOG` (path), `FILMFI_LOG_PAIRS` | `%LOCALAPPDATA%\FilmFI\filmfi.log`, restarted above 20 MB (the old one is kept as `.old`) |
 
@@ -37,45 +37,56 @@ frame).
 
 With `ShowFrameKind` every output frame names what it shows. The second line is the film frame
 (counted since the start of the playback) and, for a new picture, how far it is on the way to the next one.
-"(repeated)" follows if the output frame before showed the same film frame.
+"(repeated)" follows there if the output frame before showed the same film frame.
 
-The lines below it show the film grain (only with `KeepGrain`, see "Film grain") and the display clock (see "Display clock"):
+Ctrl+J switches the display on and off while the player is in front, until the setting is changed or the film is opened
+again; the setting itself stays as it is. It takes effect after the frames the renderer has already queued, while paused
+with the next frames. The key goes on to the player and the renderer (madVR shows its own statistics with it). FilmFI
+watches it with a keyboard hook, because madVR keeps it from everybody else.
+
+The lines below it show the cadence, the rates, the film grain (only with `KeepGrain`, see "Film grain"), the camera motion, the display clock (see "Display clock") and the load:
 
 | Text | Meaning |
 |---|---|
-| film grain: detected | the grain is separated and stays in place in the intermediate frames; a film frame shows the text of the last intermediate frame |
-| film grain: detected, coarse | the same with the second round for coarse noise |
-| film grain: too little | the grain is too weak, the picture is interpolated as without the option |
-| film grain: not separated | the frame is a plain blend, or moved on past its pair (cuts); or there is too little video memory (see the log) |
-| film grain: measuring | no intermediate frame yet |
-| clock +0.0159 %, phase 0.50 | measured correction of the output rate, and where between two refreshes the output frames are due: 0.50 is the middle, near 0 or 1 a frame may miss its refresh |
-| clock +0.0159 %, measuring phase | the correction is known and used, the position between two refreshes is not yet: some seconds after a start or a seek |
-| film +2.77 ms | how far the picture is ahead of the sound because of the correction (negative: behind) |
-| film +2.77 ms, shifting 45 % | the film time is moving on to the next grid with the film frames; the share of the step already done. During these about 5 s hardly any output frame is an original |
-| clock sync: measuring | the first 30 s with a display or sound device FilmFI does not know yet |
-| clock sync off | `ClockSync` 0, or the rate is set by `FILMFI_TARGET_FPS` |
+| Cadence: O I I I I | what the output frames of the last whole round showed: O film frame, I new picture, B blend. After a round (at most 12 frames) the output frames stand at the same places between the film frames again. In very fast scenes and while the film time moves on the letters change with what is shown |
+| Cadence: 1 % O, 99 % I | the shares in the last 120 output frames, where a round would be longer |
+| FPS: 23.976 → 59.940 (× 2.5) | rate of the film and of the output, and their ratio |
+| Network: 0.25 | the network resolution that is set; "2 × 0.25" where it is doubled for FHD |
+| Grain: detected | the grain is separated and stays in place in the intermediate frames; a film frame shows the text of the last intermediate frame |
+| Grain: detected, coarse | the same with the second round for coarse noise |
+| Grain: too little | the grain is too weak, the picture is interpolated as without the option |
+| Grain: not separated | the frame is a plain blend, or moved on past its pair (cuts); or there is too little video memory (see the log) |
+| Grain: measuring | no intermediate frame yet |
+| Camera: active, 62 % of the picture | the motion of the camera was found and replaces the network's in this share of the picture (only with `CameraFit`, see "Camera-motion fit"); a film frame shows the text of the last intermediate frame |
+| Camera: not active | no camera motion fits the pair, or the frame is a plain blend or moved on past its pair |
+| Clock: +0.0159 %, phase 0.50 | measured correction of the output rate, and where between two refreshes the output frames are due: 0.50 is the middle, near 0 or 1 a frame may miss its refresh |
+| Clock: +0.0159 %, measuring | the correction is known and used, the position between two refreshes is not yet: some seconds after a start or a seek |
+| A/V sync: 2 min | the graph below it: how far the picture was ahead of the sound because of the correction (below 0: behind) in the last minutes; the dot is the current frame. Green: the film keeps to its grid. Orange: the film time is moving on to the next grid with the film frames; during these about 5 s hardly any output frame is an original. The time (1 to 5 min) is chosen so that a whole round fits in, if possible; the height is the largest distance in the hold phase, half a step. Where the film follows evenly, the line stays near 0. It starts anew after a seek |
+| Clock: measuring | the first 30 s with a display or sound device FilmFI does not know yet |
+| Clock: sync off | `ClockSync` 0, or the rate is set by `FILMFI_TARGET_FPS` |
+| Load: 20.0 of 41.7 ms (48 %) | time FilmFI works on one film frame with all its output frames, and the time there is; mean of about a second. Towards 100 % the picture begins to stutter. The renderer uses the same GPU: its work makes the time longer |
 
-The first line is one of these:
+The first line ("Picture") is one of these:
 
 | Text | Picture |
 |---|---|
 | Original | film frame |
-| Original: first after cut | film frame that begins a shot |
+| Original, first after cut | film frame that begins a shot |
 | Interpolated | intermediate frame |
 | Held before cut | last film frame of a shot, stands until the cut because no motion of the shot is known |
 | Continued before cut | the same, moved on: the usual case at a cut |
-| Held: flash or jump | film frame before an abrupt change within a shot: lightning, a new pose in drawn animation |
+| Held, flash or jump | film frame before an abrupt change within a shot: lightning, a new pose in drawn animation |
 | Black, early at cut | the black picture after a cut, before its time |
-| Held: motion unclear | film frame, because the flow explains almost nothing (veto) |
-| Continued: flash or jump, Continued: motion unclear | the same two, moved on |
-| Original: fast scene, Blend: fast scene | even blend on very fast motion (`FastBlend`): film frame, or two of them blended |
-| Interpolated: fast scene | a normal intermediate frame in the same scenes: all frames made at a whole ratio or with `BlendMotion` at 1, or both film frames at the same place |
-| Moved a little: fast scene | film frame of the even blend, moved a little (`BlendMotion`) |
-| Original: mode off, Blend: mode off | the same with the strength off |
-| Original: start, end of the film, format change | film frame without a neighbour |
-| Original: not interpolating | engines loading or building, or an error |
-| Original: not converted | the output rate is the film's own |
-| Original: rendering failed | film frame instead of an intermediate frame that failed |
+| Held, motion unclear | film frame, because the flow explains almost nothing (veto) |
+| Continued, flash or jump; Continued, motion unclear | the same two, moved on |
+| Original, fast scene; Blend, fast scene | even blend on very fast motion (`FastBlend`): film frame, or two of them blended |
+| Interpolated, fast scene | a normal intermediate frame in the same scenes: all frames made at a whole ratio or with `BlendMotion` at 1, or both film frames at the same place |
+| Moved a little, fast scene | film frame of the even blend, moved a little (`BlendMotion`) |
+| Original, mode off; Blend, mode off | the same with the strength off |
+| Original, start; end of the film; format change | film frame without a neighbour |
+| Original, not interpolating | engines loading or building, or an error |
+| Original, not converted | the output rate is the film's own |
+| Original, rendering failed | film frame instead of an intermediate frame that failed |
 
 ## Output rate
 

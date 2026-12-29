@@ -123,7 +123,8 @@ const Tip kTips[] = {
      L"\"Write a log file\".\n\nDefault: off"},
     {{IDC_OPEN_LOG}, L"Opens the folder of the log file."},
     {{IDC_SHOW_KIND},
-     L"Shows at the top right of the picture what every output frame is: film frame, interpolated or blended.\n\nDefault: off"},
+     L"Shows at the right of the picture what every output frame is: film frame, interpolated or blended. "
+     L"Ctrl+J in the player switches it on and off for the current film.\n\nDefault: off"},
     {{IDC_TINT_CUTS},
      L"Colours the picture red at every cut that was found, from the last film frame of the shot to the cut.\n\nDefault: off"},
 };
