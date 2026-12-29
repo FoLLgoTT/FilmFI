@@ -208,7 +208,7 @@ If the output simply follows the nominal refresh rate, the frames slowly drift a
 fit any more. Depending on the direction, a frame is then repeated or dropped, a small stutter every few minutes. The
 larger the deviation and the higher the refresh rate, the more often it happens.
 
-<p align="center"><img src="docs/display-clock.svg" alt="Top: at the nominal rate the output frames slowly drift against the refreshes of the display until one frame is repeated; with FilmFI there are as many frames as refreshes, each due in the middle between two of them. Middle: FilmFI measures for 30 seconds only once per display and sound device, every later film is corrected from the start. Bottom, the example of 24 fps to 60 Hz: in the hold phase the picture slowly moves ahead of the sound up to 4.2 ms, in the move-on phase the film moves on by 8.3 ms within about 5 seconds, about once a minute" width="860"></p>
+<p align="center"><img src="docs/display-clock.svg" alt="Top: at the nominal rate the output frames slowly drift against the refreshes of the display until one frame is repeated; with FilmFI there are as many frames as refreshes, each due in the middle between two of them. Middle: FilmFI measures for 30 seconds only once per display and sound device, every later film is corrected from the start. Bottom, the example of 24 fps to 60 Hz for both directions: if the display runs faster than the sound, the picture slowly gets up to 4.2 ms ahead, then the film runs slightly slower for about 5 seconds until the picture is 4.2 ms behind; if the display runs slower, it is the other way round. This happens about once a minute" width="860"></p>
 
 FilmFI measures the video clock against the audio clock and outputs exactly as many frames as the display shows. The
 sound is not touched.
@@ -222,21 +222,27 @@ only for another display, refresh rate or sound device.
 are shown unchanged. If the film simply followed the corrected rate, most of them would be lost. So FilmFI does not
 correct the film all the time, but in turns:
 
-1. **Hold.** The film stays on its source frames. The picture slowly drifts against the sound, by half a step at most
-   (up to about 10 ms, depending on the ratio). This phase takes up most of the time.
-2. **Move on.** Within some seconds the film moves on gently by one step, until output frames fall on source frames again.
-   Only in this phase are there hardly any source frames. Then the next hold begins.
+1. **Keep the pattern.** The film runs exactly in step with the output frames, so the source frames in the pattern are
+   kept. Meanwhile the picture slowly drifts against the sound, by half a step at most (up to about 10 ms, depending on the
+   ratio). This phase takes up most of the time.
+2. **Adjust.** For some seconds the film runs very slightly slower or faster, until the picture has shifted by one step
+   and output frames fall on source frames again. Only in this phase are there hardly any source frames. Then the first
+   phase begins again.
+
+The direction depends on the clocks. If the display runs faster than the sound, the picture gets ahead, and the film
+is slowed down in the second phase. If the display runs slower, the picture falls behind, and the film is sped up.
 
 At ratios without such a fixed pattern, for example 23.976 fps on exactly 60 Hz, there are no phases: the correction is
 spread evenly.
 
 **Example: 24 fps on 60 Hz.** On the PC used for the measurements the clocks were 0.016% apart, and one frame was repeated
 every 105 seconds. Eight minutes of film with four repeated frames before had none with FilmFI's correction. Every fifth
-output frame is a source frame here. The film holds for about 47 seconds and then moves on by 8.3 ms in about 5 seconds, so 19%
-of the output frames are source frames instead of 20%, and picture and sound are at most about 4 ms apart.
+output frame is a source frame here. The film keeps the pattern for about 47 seconds and then runs 0.17% slower for
+about 5 seconds, which sets the picture back by 8.3 ms against the sound. So 19% of the output frames are source frames
+instead of 20%, and picture and sound are at most about 4 ms apart.
 
 With "Show the kind of every frame" the picture shows the measured correction and a small graph like the one above: how far
-the picture is ahead of the sound, green while the film holds and orange while it moves on. The
+the picture is ahead of the sound, green while the film keeps the pattern and orange while it runs slower or faster. The
 details are in [filter/README.md](filter/README.md#display-clock).
 
 ## Status

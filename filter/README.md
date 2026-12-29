@@ -48,7 +48,7 @@ The lines below it show the cadence, the rates, the film grain (only with `KeepG
 
 | Text | Meaning |
 |---|---|
-| Cadence: O I I I I | what the output frames of the last whole round showed: O film frame, I new picture, B blend. After a round (at most 12 frames) the output frames stand at the same places between the film frames again. In very fast scenes and while the film time moves on the letters change with what is shown |
+| Cadence: O I I I I | what the output frames of the last whole round showed: O film frame, I new picture, B blend. After a round (at most 12 frames) the output frames stand at the same places between the film frames again. In very fast scenes and while the film time runs slower or faster the letters change with what is shown |
 | Cadence: 1 % O, 99 % I | the shares in the last 120 output frames, where a round would be longer |
 | FPS: 23.976 → 59.940 (× 2.5) | rate of the film and of the output, and their ratio |
 | Network: 0.25 | the network resolution that is set; "2 × 0.25" where it is doubled for FHD |
@@ -61,7 +61,7 @@ The lines below it show the cadence, the rates, the film grain (only with `KeepG
 | Camera: not active | no camera motion fits the pair, or the frame is a plain blend or moved on past its pair |
 | Clock: +0.0159 %, phase 0.50 | measured correction of the output rate, and where between two refreshes the output frames are due: 0.50 is the middle, near 0 or 1 a frame may miss its refresh |
 | Clock: +0.0159 %, measuring | the correction is known and used, the position between two refreshes is not yet: some seconds after a start or a seek |
-| A/V sync: 2 min | the graph below it: how far the picture was ahead of the sound because of the correction (below 0: behind) in the last minutes; the dot is the current frame. Green: the film keeps to its grid. Orange: the film time is moving on to the next grid with the film frames; during these about 5 s hardly any output frame is an original. The time (1 to 5 min) is chosen so that a whole round fits in, if possible; the height is the largest distance in the hold phase, half a step. Where the film follows evenly, the line stays near 0. It starts anew after a seek |
+| A/V sync: 2 min | the graph below it: how far the picture was ahead of the sound because of the correction (below 0: behind) in the last minutes; the dot is the current frame. Green: the film keeps to its grid. Orange: the film time runs slightly slower (line going down) or faster (going up) until it meets the grid again; during these about 5 s hardly any output frame is an original. The time (1 to 5 min) is chosen so that a whole round fits in, if possible; the height is the largest distance while it keeps to the grid, half a step. Where the film follows evenly, the line stays near 0. It starts anew after a seek |
 | Clock: measuring | the first 30 s with a display or sound device FilmFI does not know yet |
 | Clock: sync off | `ClockSync` 0, or the rate is set by `FILMFI_TARGET_FPS` |
 | Load: 20.0 of 41.7 ms (48 %) | time FilmFI works on one film frame with all its output frames, and the time there is; mean of about a second. Towards 100 % the picture begins to stutter. The renderer uses the same GPU: its work makes the time longer |
@@ -145,13 +145,14 @@ as with another sound device. To measure anew, delete the key.
 The film time the frames show follows in one of two ways:
 
 - Where output times fall on film frames again and again (24.000 → 60 Hz, 23.976 → 59.94 Hz, whole ratios),
-  the film time keeps to the grid with the film frames and moves on to the next one in a gentle step (24 → 60:
-  8.3 ms in about 5 s, 0.17 % slower or faster, about once a minute). In between it is at most half a step
+  the film time keeps to the grid with the film frames. About once a minute it runs slightly slower (if the picture
+  got ahead of the sound) or faster (if it fell behind) until it meets the grid again one step further (24 → 60:
+  8.3 ms in about 5 s, 0.17 %). In between it is at most half a step
   away from the sound (4.2 ms; 10.4 ms at 24 → 48). Following evenly, the share of original pictures at
   24 → 60 would drop from 20 % to 5 %; with the steps it is 19 %.
 - Otherwise (23.976 → 60 Hz) it follows evenly. The share of original pictures stays at 5 to 6 %.
 
-With the strength off at a whole ratio film frames are only repeated. The film time then moves on by a whole output
+With the strength off at a whole ratio film frames are only repeated. The film time then jumps by a whole output
 frame at once: one film frame stands for one output frame more or less.
 
 It is off when `FILMFI_TARGET_FPS` sets the rate, when the player has no clock, and when the renderer's
