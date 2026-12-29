@@ -328,7 +328,8 @@ size and bit depth.
   there the network's own flows are taken and scaled (F_t→0 = 2t · F_0.5→0, F_t→1 = 2(1 − t) ·
   F_0.5→1), which avoids second contours at occlusion edges. Flows and mask are upsampled to the
   luma and chroma grids, both source frames are sampled backwards and blended at full resolution,
-  then rounded to the output bit depth.
+  then rounded to the output bit depth. The texture units sample the frames; they weigh in steps of
+  1/256 pixel, so that few pixels differ from the reference, by one code value.
 - All work runs on one CUDA stream.
 
 ### Decisions per pair
@@ -517,7 +518,8 @@ If the grain of the last pair measured was weaker than 0.8 / 255 (standard devia
 every fourth pair is measured, or at once after a cut or a seek. Within a shot the split stays on
 down to 0.6 / 255, so that weak grain does not change to and fro. Its memory is taken at the first use; if there is too little
 video memory, interpolation goes on without the split. Source frames shown as they are, also those carried on after a cut, are not touched. The pair log says `grain` with
-the strength, and `chroma` with that of the chroma and whether it was separated.
+the strength, and `chroma` with that of the chroma and whether it was separated. The maps with the filter and the grain of every
+block are 16 bit textures that the texture units interpolate, so that the result differs a little from the reference.
 
 ### Robustness
 

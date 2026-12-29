@@ -24,6 +24,8 @@ struct YuvFrame {
     size_t y_pitch = 0;
     void* uv = nullptr;
     size_t uv_pitch = 0;
+    // The planes for the texture units; needed of the frames to be warped (LaunchSoftFlowMask, LaunchWarpYuv).
+    cudaTextureObject_t y_tex = 0, uv_tex = 0;
 };
 
 // Network geometry: the image is reduced to nw x nh and zero-padded to pw x ph.
@@ -100,17 +102,31 @@ struct GrainStats {
 constexpr int kGrainChromaStats = 2, kGrainRead = 6, kGrainStats = 10;  // kGrainRead: results for the caller
 // Floats of the scratch memory for both launches.
 size_t GrainScratchFloats(const GrainGeometry& gg);
+// Memory of the grain split: scratch (GrainScratchFloats), and block maps that the texture units read, four signed 16 bit values
+// per block: GrainMapBytes wide, GrainMapRows high.
+struct GrainMap {
+    void* p = nullptr;
+    size_t pitch = 0;
+    cudaTextureObject_t tex = 0;
+};
+struct GrainMemory {
+    float* scratch = nullptr;
+    GrainMap picture[2], weight;  // of both frames; of the frame at work
+};
+size_t GrainMapBytes(const GrainGeometry& gg);
+size_t GrainMapRows(const GrainGeometry& gg);
 // Grain in the luma of the pair's frames (first: 0, second: 1) by brightness into stats[0] and [1], and the maps that
 // LaunchSplitGrain needs (measure: without them).
 void LaunchGrainStats(const YuvFrame& a, const YuvFrame& b, const float* fm05, const NetGeometry& g, const GrainGeometry& gg, GrainStats* stats,
-                      float* scratch, bool measure, cudaStream_t s);
+                      const GrainMemory& mem, bool measure, cudaStream_t s);
 // Both frames without grain (P010 keeps 6 more bits than the frame). fm05: flows + mask at t = 0.5; detail that both frames
 // have in common along the motion is no grain. grain = frame - result. coarse: a second round with the block means, for noise
 // with large blobs.
 // colour: chroma split too, only measured (its stats), or left alone. out_a.uv and out_b.uv are written only if split; coarse needs that.
 enum class GrainChroma { Split, Measure, Leave };
 void LaunchSplitGrain(const YuvFrame& a, const YuvFrame& b, const float* fm05, const NetGeometry& g, const GrainGeometry& gg,
-                      GrainStats* stats, float* scratch, bool coarse, GrainChroma colour, const YuvFrame& out_a, const YuvFrame& out_b, cudaStream_t s);
+                      GrainStats* stats, const GrainMemory& mem, bool coarse, GrainChroma colour, const YuvFrame& out_a,
+                      const YuvFrame& out_b, cudaStream_t s);
 
 // Transfer function of the samples, for blending in linear light.
 enum class Curve { Gamma, PQ, HLG };
@@ -166,8 +182,9 @@ struct PairStatsRaw {
 };
 // Zeroes `out` (device memory) and accumulates the statistics of the pair into it.
 // bars: narrowest black edges of the pairs before (BarHistory), all kNoBars without any.
+// scratch: 2 x pw x ph floats, only used during the call.
 void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,
-                     const BlackEdges& bars, PairStatsRaw* out, cudaStream_t s);
+                     const BlackEdges& bars, float* scratch, PairStatsRaw* out, cudaStream_t s);
 
 // Camera-motion fit (filmvfi/realtime.py, camera_fit): fits a quadratic motion field to the pair's
 // motion v = F_0.5->1 - F_0.5->0 with robust weights (IRLS on a grid of every `step`-th pixel of the

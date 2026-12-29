@@ -86,14 +86,16 @@ public:
     ~DevicePlane() { Free(); }
     DevicePlane(const DevicePlane&) = delete;
     DevicePlane& operator=(const DevicePlane&) = delete;
-    DevicePlane(DevicePlane&& o) noexcept : p_(o.p_), pitch_(o.pitch_), width_bytes_(o.width_bytes_), rows_(o.rows_) {
+    DevicePlane(DevicePlane&& o) noexcept : p_(o.p_), pitch_(o.pitch_), width_bytes_(o.width_bytes_), rows_(o.rows_), tex_(o.tex_) {
         o.p_ = nullptr;
+        o.tex_ = 0;
     }
     DevicePlane& operator=(DevicePlane&& o) noexcept {
         if (this != &o) {
             Free();
-            p_ = o.p_; pitch_ = o.pitch_; width_bytes_ = o.width_bytes_; rows_ = o.rows_;
+            p_ = o.p_; pitch_ = o.pitch_; width_bytes_ = o.width_bytes_; rows_ = o.rows_; tex_ = o.tex_;
             o.p_ = nullptr;
+            o.tex_ = 0;
         }
         return *this;
     }
@@ -104,11 +106,31 @@ public:
         width_bytes_ = width_bytes;
         rows_ = rows;
     }
+    // Also as a texture of 8 or 16 bit samples: bilinear, 0..1 (is_signed: -1..1), the border goes on outside.
+    void AllocTexture(size_t width_bytes, size_t rows, int channels, int bits, bool is_signed = false) {
+        Alloc(width_bytes, rows);
+        cudaResourceDesc r{};
+        r.resType = cudaResourceTypePitch2D;
+        r.res.pitch2D.devPtr = p_;
+        r.res.pitch2D.desc = cudaCreateChannelDesc(bits, channels > 1 ? bits : 0, channels > 2 ? bits : 0, channels > 2 ? bits : 0,
+                                                     is_signed ? cudaChannelFormatKindSigned : cudaChannelFormatKindUnsigned);
+        r.res.pitch2D.width = width_bytes / (static_cast<size_t>(channels) * bits / 8);
+        r.res.pitch2D.height = rows;
+        r.res.pitch2D.pitchInBytes = pitch_;
+        cudaTextureDesc t{};
+        t.addressMode[0] = t.addressMode[1] = cudaAddressModeClamp;
+        t.filterMode = cudaFilterModeLinear;
+        t.readMode = cudaReadModeNormalizedFloat;
+        FILMFI_CUDA(cudaCreateTextureObject(&tex_, &r, &t, nullptr));
+    }
     void Free() {
+        if (tex_) cudaDestroyTextureObject(tex_);
+        tex_ = 0;
         if (p_) cudaFree(p_);
         p_ = nullptr;
     }
     void* get() const { return p_; }
+    cudaTextureObject_t texture() const { return tex_; }  // 0 without AllocTexture
     size_t pitch() const { return pitch_; }
     size_t width_bytes() const { return width_bytes_; }
     size_t rows() const { return rows_; }
@@ -116,6 +138,7 @@ public:
 private:
     void* p_ = nullptr;
     size_t pitch_ = 0, width_bytes_ = 0, rows_ = 0;
+    cudaTextureObject_t tex_ = 0;
 };
 
 // Page-locked host memory (fast, asynchronous copies).

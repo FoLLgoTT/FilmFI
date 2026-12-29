@@ -50,6 +50,8 @@ YuvFrame FilmCore::Slot::frame() const {
     f.y_pitch = y.pitch();
     f.uv = uv.get();
     f.uv_pitch = uv.pitch();
+    f.y_tex = y.texture();
+    f.uv_tex = uv.texture();
     return f;
 }
 
@@ -177,9 +179,10 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
     coeffs_ = MatrixCoeffs(cfg.matrix);
     const size_t row = static_cast<size_t>(cfg.width) * (cfg.nv12 ? 1 : 2);
     slots_.resize(cfg.slots);
+    const int bits = cfg.nv12 ? 8 : 16;
     for (Slot& s : slots_) {
-        s.y.Alloc(row, cfg.height);
-        s.uv.Alloc(row, cfg.height / 2);
+        s.y.AllocTexture(row, cfg.height, 1, bits);
+        s.uv.AllocTexture(row, cfg.height / 2, 2, bits);
     }
     pairs_.resize(cfg.pairs);
     for (Pair& p : pairs_) {
@@ -317,7 +320,7 @@ void FilmCore::PairDone(int a, int b, int pair) {
     if (grain_pair_ == pair) grain_pair_ = -1;
     cam_done_[pair] = false;
     LaunchPairStats(Net(a, p.level).net.get(), Net(b, p.level).net.get(), p.fm05.get(), levels_[p.level].geo,
-                    bars_.Get(levels_[p.level].geo), stats_dev_.get() + pair, stream_);
+                    bars_.Get(levels_[p.level].geo), cam_scratch_.get(), stats_dev_.get() + pair, stream_);
     FILMFI_CUDA(cudaMemcpyAsync(static_cast<PairStatsRaw*>(stats_host_.get()) + pair, stats_dev_.get() + pair,
                                 sizeof(PairStatsRaw), cudaMemcpyDeviceToHost, stream_));
     FILMFI_CUDA(cudaEventRecord(stats_ready_[pair], stream_));
@@ -395,6 +398,8 @@ static YuvFrame Frame(const DevicePlane& y, const DevicePlane& uv) {
     f.y_pitch = y.pitch();
     f.uv = uv.get();
     f.uv_pitch = uv.pitch();
+    f.y_tex = y.texture();
+    f.uv_tex = uv.texture();
     return f;
 }
 
@@ -467,19 +472,22 @@ bool FilmCore::SplitGrain(int pair) {
     const GrainGeometry gg = MakeGrainGeometry(geo);
     if (!grain_error_.empty()) return false;
     if (!pic_uv_[1].get()) {
+        const int bits = cfg_.nv12 ? 8 : 16;
         try {
             grain_dev_.Alloc(kGrainStats);
             grain_host_.Alloc(kGrainRead * sizeof(GrainStats));
             if (!grain_ready_) FILMFI_CUDA(cudaEventCreateWithFlags(&grain_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
             for (int i = 0; i < 2; ++i) {
-                pic_y_[i].Alloc(out_y_.width_bytes(), out_y_.rows());
-                if (i == 0) pic_uv_[i].Alloc(out_uv_.width_bytes(), out_uv_.rows());
+                pic_y_[i].AllocTexture(out_y_.width_bytes(), out_y_.rows(), 1, bits);
+                if (i == 0) pic_uv_[i].AllocTexture(out_uv_.width_bytes(), out_uv_.rows(), 2, bits);
             }
             grain_maps_.Alloc(test_fail_grain ? size_t{1} << 45 : GrainScratchFloats(gg));
-            pic_uv_[1].Alloc(out_uv_.width_bytes(), out_uv_.rows());  // the last one: all are there
+            for (DevicePlane& m : grain_tex_) m.AllocTexture(GrainMapBytes(gg), GrainMapRows(gg), 4, 16, true);
+            pic_uv_[1].AllocTexture(out_uv_.width_bytes(), out_uv_.rows(), 2, bits);  // the last one: all are there
         } catch (const CoreError& e) {
             // Too little video memory: interpolation goes on without this.
             grain_maps_.Free();
+            for (DevicePlane& m : grain_tex_) m.Free();
             for (int i = 0; i < 2; ++i) {
                 pic_y_[i].Free();
                 pic_uv_[i].Free();
@@ -503,9 +511,11 @@ bool FilmCore::SplitGrain(int pair) {
     }
     const YuvFrame a = slots_.at(p.a).frame(), b = slots_.at(p.b).frame();
     const GrainChroma colour = grain_split_ ? PlanChromaGrain(goes_on) : GrainChroma::Leave;  // waits for the last measurement, before the next one
-    LaunchGrainStats(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), grain_maps_.get(), !grain_split_, render_);
+    const auto map = [this](int i) { return GrainMap{grain_tex_[i].get(), grain_tex_[i].pitch(), grain_tex_[i].texture()}; };
+    const GrainMemory mem{grain_maps_.get(), {map(0), map(1)}, map(2)};
+    LaunchGrainStats(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), mem, !grain_split_, render_);
     if (grain_split_) {
-        LaunchSplitGrain(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), grain_maps_.get(), coarse_on_, colour, Frame(pic_y_[0], pic_uv_[0]),
+        LaunchSplitGrain(a, b, p.fm05.get(), geo, gg, grain_dev_.get(), mem, coarse_on_, colour, Frame(pic_y_[0], pic_uv_[0]),
                          Frame(pic_y_[1], pic_uv_[1]), render_);
         chroma_measured_ = chroma_measured_ || colour != GrainChroma::Leave;
     }
@@ -539,8 +549,8 @@ void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, 
         grain = {a, b, static_cast<float>((1.0 - t) / n), static_cast<float>(t / n)};
         const auto picture = [this](YuvFrame f, int i) {
             const YuvFrame pic = Frame(pic_y_[i], pic_uv_[i]);
-            f.y = pic.y, f.y_pitch = pic.y_pitch;
-            if (chroma_split_) f.uv = pic.uv, f.uv_pitch = pic.uv_pitch;  // else the frame's own: no grain to add
+            f.y = pic.y, f.y_pitch = pic.y_pitch, f.y_tex = pic.y_tex;
+            if (chroma_split_) f.uv = pic.uv, f.uv_pitch = pic.uv_pitch, f.uv_tex = pic.uv_tex;  // else the frame's own: no grain to add
             return f;
         };
         a = picture(a, 0);

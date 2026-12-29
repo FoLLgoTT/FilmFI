@@ -95,18 +95,15 @@ __device__ __forceinline__ float Bilinear(const float* p, size_t stride, const T
     return v;
 }
 
-// Frame plane in code values, `ch` interleaved channels, channel `c`.
-__device__ __forceinline__ float BilinearYuv(const void* p, size_t pitch, int ch, int c, const Taps& t, bool nv12) {
-    const char* r0 = Row(p, pitch, t.y0);
-    float v = 0.0f;
-    v += Load(r0, t.x0 * ch + c, nv12) * t.nw;
-    if (t.in_e) v += Load(r0, (t.x0 + 1) * ch + c, nv12) * t.ne;
-    if (t.in_s) {
-        const char* r1 = Row(p, pitch, t.y0 + 1);
-        v += Load(r1, t.x0 * ch + c, nv12) * t.sw;
-        if (t.in_e) v += Load(r1, (t.x0 + 1) * ch + c, nv12) * t.se;
-    }
-    return v;
+// Bilinear sample of a frame in its own code values, by the texture units: much faster than four reads. They weigh in
+// steps of 1/256 pixel, so that few pixels differ, by one code value.
+__device__ __forceinline__ float CodeValues(bool nv12) { return nv12 ? 255.0f : 65535.0f / 64.0f; }
+__device__ __forceinline__ float SampleLuma(const YuvFrame& f, float x, float y, bool nv12) {
+    return CodeValues(nv12) * tex2D<float>(f.y_tex, x + 0.5f, y + 0.5f);
+}
+__device__ __forceinline__ float2 SampleChroma(const YuvFrame& f, float x, float y, bool nv12) {
+    const float2 v = tex2D<float2>(f.uv_tex, x + 0.5f, y + 0.5f);
+    return make_float2(CodeValues(nv12) * v.x, CodeValues(nv12) * v.y);
 }
 
 // Antialiased bilinear weights for output index i (PyTorch's upsample_bilinear2d_aa: triangle
@@ -439,7 +436,7 @@ __device__ __forceinline__ void UpsampleSoft(const float* fm, const float* mean,
 // flow and mask: the largest difference in 10-bit code values. borders: from one place with its own flow and mask, times
 // the weight of the soft edges.
 __device__ __forceinline__ float SoftDifference(const YuvFrame& a, const YuvFrame& b, const float* fm, const float* mean,
-                                                const NetGeometry& g, const Upsampler& u, Sampler sx, Sampler sy, int w, int h,
+                                                const NetGeometry& g, const Upsampler& u, Sampler sx, Sampler sy,
                                                 SoftReach reach, bool borders, bool chroma, int x, int y) {
     const float weight = borders ? UpsamplePlane(mean + kSoftWeight * (static_cast<size_t>(g.pw) * g.ph), g, u, x, y) : 1.0f;
     if (weight <= 0.0f) return 0.0f;
@@ -449,11 +446,12 @@ __device__ __forceinline__ float SoftDifference(const YuvFrame& a, const YuvFram
         float f[5];
         if (i < 0) UpsampleFm(borders ? fm : mean, g, u, x, y, f);
         else UpsampleSoft(fm, mean, g, u, x, y, f, pl.dx(i), pl.dy(i));
-        const Taps ta = MakeTaps(SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), w, h);
-        const Taps tb = MakeTaps(SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), w, h);
+        const float ax = SampleCoord(x, f[0], sx), ay = SampleCoord(y, f[1], sy);
+        const float bx = SampleCoord(x, f[2], sx), by = SampleCoord(y, f[3], sy);
+        const float2 va = chroma ? SampleChroma(a, ax, ay, g.nv12) : make_float2(SampleLuma(a, ax, ay, g.nv12), 0.0f);
+        const float2 vb = chroma ? SampleChroma(b, bx, by, g.nv12) : make_float2(SampleLuma(b, bx, by, g.nv12), 0.0f);
         for (int c = 0; c < (chroma ? 2 : 1); ++c) {
-            const float v = f[4] * BilinearYuv(chroma ? a.uv : a.y, chroma ? a.uv_pitch : a.y_pitch, chroma ? 2 : 1, c, ta, g.nv12) +
-                            (1.0f - f[4]) * BilinearYuv(chroma ? b.uv : b.y, chroma ? b.uv_pitch : b.y_pitch, chroma ? 2 : 1, c, tb, g.nv12);
+            const float v = f[4] * (c ? va.y : va.x) + (1.0f - f[4]) * (c ? vb.y : vb.x);
             if (i < 0) one[c] = v;
             else all[c] += pl.weight(i) * v;
         }
@@ -472,8 +470,8 @@ __global__ void SoftTestKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeome
     const size_t at = static_cast<size_t>(y) * g.pw + x;
     const int cw = g.width / 2, chh = g.height / 2;
     const int lx = min(static_cast<int>((x + 1) / uy.sx), g.width - 1), ly = min(static_cast<int>((y + 1) / uy.sy), g.height - 1);
-    const bool hit = SoftDifference(a, b, fm, mean, g, uy, yx, yy, g.width, g.height, reach, borders, false, lx, ly) > limit ||
-                     SoftDifference(a, b, fm, mean, g, uc, cx, cy, cw, chh, reach, borders, true, min(lx / 2, cw - 1), min(ly / 2, chh - 1)) > limit;
+    const bool hit = SoftDifference(a, b, fm, mean, g, uy, yx, yy, reach, borders, false, lx, ly) > limit ||
+                     SoftDifference(a, b, fm, mean, g, uc, cx, cy, reach, borders, true, min(lx / 2, cw - 1), min(ly / 2, chh - 1)) > limit;
     mean[at + kSoftScratch * plane] = hit ? 1.0f : 0.0f;
 }
 
@@ -511,10 +509,8 @@ __global__ void WarpLumaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeome
         float f[5];
         if (all && i >= 0) UpsampleSoft(fm, mean, g, u, x, y, f, pl.dx(i), pl.dy(i));
         else UpsampleFm(soft == SoftEdges::All ? mean : fm, g, u, x, y, f);
-        const Taps ta = MakeTaps(SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), g.width, g.height);
-        const Taps tb = MakeTaps(SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), g.width, g.height);
-        const float w0 = BilinearYuv(a.y, a.y_pitch, 1, 0, ta, g.nv12);
-        const float w1 = BilinearYuv(b.y, b.y_pitch, 1, 0, tb, g.nv12);
+        const float w0 = SampleLuma(a, SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), g.nv12);
+        const float w1 = SampleLuma(b, SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), g.nv12);
         const float v = w0 * f[4] + w1 * (1.0f - f[4]);
         if (i < 0) one = v;
         else r = all ? r + pl.weight(i) * v : v;
@@ -541,12 +537,10 @@ __global__ void WarpChromaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeo
         float f[5];
         if (all && i >= 0) UpsampleSoft(fm, mean, g, u, x, y, f, pl.dx(i), pl.dy(i));
         else UpsampleFm(soft == SoftEdges::All ? mean : fm, g, u, x, y, f);
-        const Taps ta = MakeTaps(SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), cw, chh);
-        const Taps tb = MakeTaps(SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), cw, chh);
+        const float2 w0 = SampleChroma(a, SampleCoord(x, f[0], sx), SampleCoord(y, f[1], sy), g.nv12);
+        const float2 w1 = SampleChroma(b, SampleCoord(x, f[2], sx), SampleCoord(y, f[3], sy), g.nv12);
         for (int c = 0; c < 2; ++c) {
-            const float w0 = BilinearYuv(a.uv, a.uv_pitch, 2, c, ta, g.nv12);
-            const float w1 = BilinearYuv(b.uv, b.uv_pitch, 2, c, tb, g.nv12);
-            const float v = w0 * f[4] + w1 * (1.0f - f[4]);
+            const float v = (c ? w0.y : w0.x) * f[4] + (c ? w1.y : w1.x) * (1.0f - f[4]);
             if (i < 0) one[c] = v;
             else r[c] = all ? r[c] + pl.weight(i) * v : v;
         }
@@ -617,9 +611,10 @@ __device__ __forceinline__ BlackEdges Bars(const PairStatsRaw* st, BlackEdges e,
     return e;
 }
 
-// One thread per pixel of the nw x nh crop; block histograms in shared memory.
+// One thread per pixel of the nw x nh crop; block histograms in shared memory. warped: luma of both frames moved to
+// t = 0.5, two values per pixel, for PairStructureKernel, whose windows overlap.
 __global__ void PairStatsKernel(const float* a, const float* b, const float* fm, NetGeometry g, int bw, int bh,
-                                BlackEdges bars, Sampler sx, Sampler sy, PairStatsRaw* out) {
+                                BlackEdges bars, Sampler sx, Sampler sy, float2* warped, PairStatsRaw* out) {
     __shared__ unsigned int ha[kHistBins], hb[kHistBins], hm[kMotionBins];
     const int tid = threadIdx.y * blockDim.x + threadIdx.x;
     const int nthreads = blockDim.x * blockDim.y;
@@ -638,16 +633,21 @@ __global__ void PairStatsKernel(const float* a, const float* b, const float* fm,
         const size_t i = static_cast<size_t>(y) * g.pw + x;
         atomicAdd(&ha[HistBin(NetLuma(a, i, plane))], 1u);
         atomicAdd(&hb[HistBin(NetLuma(b, i, plane))], 1u);
+        const float f0x = fm[i], f0y = fm[i + plane], f1x = fm[i + 2 * plane], f1y = fm[i + 3 * plane];
+        const Taps t0 = MakeTaps(SampleCoord(x, f0x, sx), SampleCoord(y, f0y, sy), g.nw, g.nh);
+        const Taps t1 = MakeTaps(SampleCoord(x, f1x, sx), SampleCoord(y, f1y, sy), g.nw, g.nh);
+        float wa[3], wb[3];
+        for (int c = 0; c < 3; ++c) {
+            wa[c] = Bilinear(a + c * plane, g.pw, t0);
+            wb[c] = Bilinear(b + c * plane, g.pw, t1);
+        }
+        warped[i] = make_float2(0.2126f * wa[0] + 0.7152f * wa[1] + 0.0722f * wa[2],
+                                0.2126f * wb[0] + 0.7152f * wb[1] + 0.0722f * wb[2]);
         if (x >= bw && x < g.nw - bw && y >= bh && y < g.nh - bh) {
-            const float f0x = fm[i], f0y = fm[i + plane], f1x = fm[i + 2 * plane], f1y = fm[i + 3 * plane];
-            const Taps t0 = MakeTaps(SampleCoord(x, f0x, sx), SampleCoord(y, f0y, sy), g.nw, g.nh);
-            const Taps t1 = MakeTaps(SampleCoord(x, f1x, sx), SampleCoord(y, f1y, sy), g.nw, g.nh);
             float r = 0.0f, w = 0.0f;
             for (int c = 0; c < 3; ++c) {
-                const float* pa = a + c * plane;
-                const float* pb = b + c * plane;
-                r += fabsf(pa[i] - pb[i]);
-                w += fabsf(Bilinear(pa, g.pw, t0) - Bilinear(pb, g.pw, t1));
+                r += fabsf(a[i + c * plane] - b[i + c * plane]);
+                w += fabsf(wa[c] - wb[c]);
             }
             raw = r;
             warp = w;
@@ -676,23 +676,16 @@ __global__ void PairStatsKernel(const float* a, const float* b, const float* fm,
 }
 
 // Structure of a pair, one thread per window.
-__global__ void PairStructureKernel(const float* a, const float* b, const float* fm, NetGeometry g, int spacing,
-                                    Sampler sx, Sampler sy, PairStatsRaw* out) {
+__global__ void PairStructureKernel(const float2* warped, NetGeometry g, int spacing, PairStatsRaw* out) {
     const int half = kStructSize / 2 * spacing;
     const int cx = half + (blockIdx.x * blockDim.x + threadIdx.x) * kStructStep;
     const int cy = half + (blockIdx.y * blockDim.y + threadIdx.y) * kStructStep;
     if (cx + half >= g.nw || cy + half >= g.nh) return;
-    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
     float sa = 0.0f, sb = 0.0f, saa = 0.0f, sbb = 0.0f, sab = 0.0f, diff = 0.0f;
     for (int y = cy - half; y <= cy + half; y += spacing) {
         for (int x = cx - half; x <= cx + half; x += spacing) {
-            const size_t i = static_cast<size_t>(y) * g.pw + x;
-            const Taps t0 = MakeTaps(SampleCoord(x, fm[i], sx), SampleCoord(y, fm[i + plane], sy), g.nw, g.nh);
-            const Taps t1 = MakeTaps(SampleCoord(x, fm[i + 2 * plane], sx), SampleCoord(y, fm[i + 3 * plane], sy), g.nw, g.nh);
-            const float la = 0.2126f * Bilinear(a, g.pw, t0) + 0.7152f * Bilinear(a + plane, g.pw, t0) +
-                             0.0722f * Bilinear(a + 2 * plane, g.pw, t0);
-            const float lb = 0.2126f * Bilinear(b, g.pw, t1) + 0.7152f * Bilinear(b + plane, g.pw, t1) +
-                             0.0722f * Bilinear(b + 2 * plane, g.pw, t1);
+            const float2 l = warped[static_cast<size_t>(y) * g.pw + x];
+            const float la = l.x, lb = l.y;
             sa += la;
             sb += lb;
             saa += la * la;
@@ -748,15 +741,16 @@ void LaunchYuvToNet(const YuvFrame& src, const NetGeometry& g, YuvCoeffs c, floa
 }
 
 void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,
-                     const BlackEdges& bars, PairStatsRaw* out, cudaStream_t s) {
+                     const BlackEdges& bars, float* scratch, PairStatsRaw* out, cudaStream_t s) {
+    float2* const warped = reinterpret_cast<float2*>(scratch);
     FILMFI_CUDA(cudaMemsetAsync(out, 0, sizeof(PairStatsRaw), s));
     const int bh = std::max(2, static_cast<int>(0.02 * g.nh)), bw = std::max(2, static_cast<int>(0.02 * g.nw));
     PictureExtentKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, out);
     PairStatsKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, fm05, g, bw, bh, bars,
-                                                                        MakeSampler(g.nw), MakeSampler(g.nh), out);
+                                                                        MakeSampler(g.nw), MakeSampler(g.nh), warped, out);
     const int spacing = std::max(1, (g.nw + 160) / 320);  // window about 4 % of the width
     PairStructureKernel<<<Grid(g.nw / kStructStep + 1, g.nh / kStructStep + 1), dim3(kBlockX, kBlockY), 0, s>>>(
-        net_a, net_b, fm05, g, spacing, MakeSampler(g.nw), MakeSampler(g.nh), out);
+        warped, g, spacing, out);
     FILMFI_CUDA(cudaGetLastError());
     const int rows = std::min(kAnchorRows, std::max(1, (g.nh * kAnchorWidth + g.nw / 2) / g.nw));
     SmallLumaKernel<<<Grid(kAnchorWidth, rows), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, rows, out);
@@ -863,6 +857,7 @@ struct GrainPlane {
     int w = 0, h = 0;
     enum Kind { kNv12, kP010, kFloat } kind = kFloat;
     float zero = 0.0f, range = 1.0f, per_range = 1.0f;  // per_range: 1 / range
+    cudaTextureObject_t tex = 0;  // of a frame
 
     __device__ __forceinline__ float at(int x, int y, int c) const {
         const char* row = Row(p, pitch, y);
@@ -876,6 +871,23 @@ struct GrainPlane {
         if (t.in_s) v += at(t.x0, t.y0 + 1, c) * t.sw;
         if (t.in_e && t.in_s) v += at(t.x0 + 1, t.y0 + 1, c) * t.se;
         return v;
+    }
+    // All N channels between the pixels. Tex: by the texture units (frames), which is not faster everywhere.
+    template <bool Tex, int N>
+    __device__ __forceinline__ void between(float x, float y, float (&v)[N]) const {
+        if constexpr (Tex) {
+            const float k = (kind == kNv12 ? 4.0f : 1.0f) * CodeValues(kind == kNv12);
+            if constexpr (N == 1) {
+                v[0] = (k * tex2D<float>(tex, x + 0.5f, y + 0.5f) - zero) * per_range;
+            } else {
+                const float2 s = tex2D<float2>(tex, x + 0.5f, y + 0.5f);
+                v[0] = (k * s.x - zero) * per_range;
+                v[1] = (k * s.y - zero) * per_range;
+            }
+        } else {
+            const Taps t = MakeTaps(x, y, w, h);
+            for (int c = 0; c < N; ++c) v[c] = at(t, c);
+        }
     }
     __device__ __forceinline__ void set(int x, int y, int channel, float v) const {
         char* row = Row(p, pitch, y);
@@ -902,26 +914,18 @@ __device__ __forceinline__ float4 BoxAt(const float4* p, const GrainGeometry& gg
     return make_float4(s.x / n, s.y / n, s.z / n, s.w / n);
 }
 
-// Block map at a pixel position, bilinear.
-struct MapTaps {
-    size_t i00, i01, i10, i11;
-    float k00, k01, k10, k11;
+// Block maps for the texture units (GrainMemory), channel c below the first one. Values -1..1.
+constexpr float kMapSigma = 8.0f, kMapMotion = 1.0f / 1024.0f;  // scale of a standard deviation, of a motion in pixels
+__device__ __forceinline__ short4* MapBlock(const GrainMap& m, const GrainGeometry& gg, int x, int y, int c) {
+    return reinterpret_cast<short4*>(static_cast<char*>(m.p) + (y + static_cast<size_t>(c) * gg.bh) * m.pitch) + x;
+}
+__device__ __forceinline__ short Pack16(float v) { return static_cast<short>(rintf(32767.0f * fminf(fmaxf(v, -1.0f), 1.0f))); }
 
-    __device__ __forceinline__ MapTaps(const GrainGeometry& gg, float x, float y) {
-        const float fx = fminf(fmaxf((x + 0.5f) * gg.per_block - 0.5f, 0.0f), static_cast<float>(gg.bw - 1));
-        const float fy = fminf(fmaxf((y + 0.5f) * gg.per_block - 0.5f, 0.0f), static_cast<float>(gg.bh - 1));
-        const int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy), x1 = min(x0 + 1, gg.bw - 1), y1 = min(y0 + 1, gg.bh - 1);
-        const float wx = fx - x0, wy = fy - y0;
-        const size_t upper = static_cast<size_t>(y0) * gg.bw, lower = static_cast<size_t>(y1) * gg.bw;
-        i00 = upper + x0, i01 = upper + x1, i10 = lower + x0, i11 = lower + x1;
-        k00 = (1.0f - wy) * (1.0f - wx), k01 = (1.0f - wy) * wx, k10 = wy * (1.0f - wx), k11 = wy * wx;
-    }
-    __device__ __forceinline__ float4 of(const float4* p) const {
-        const float4 a = p[i00], b = p[i01], c = p[i10], d = p[i11];
-        return make_float4(k00 * a.x + k01 * b.x + k10 * c.x + k11 * d.x, k00 * a.y + k01 * b.y + k10 * c.y + k11 * d.y,
-                           k00 * a.z + k01 * b.z + k10 * c.z + k11 * d.z, k00 * a.w + k01 * b.w + k10 * c.w + k11 * d.w);
-    }
-};
+// At a pixel position, bilinear.
+__device__ __forceinline__ float4 MapAt(const GrainMap& m, const GrainGeometry& gg, float x, float y, int c) {
+    const float fx = fminf(fmaxf((x + 0.5f) * gg.per_block, 0.5f), gg.bw - 0.5f), fy = fminf(fmaxf((y + 0.5f) * gg.per_block, 0.5f), gg.bh - 0.5f);
+    return tex2D<float4>(m.tex, fx, fy + static_cast<float>(c * gg.bh));
+}
 
 // Per block: mean (x), mean of the square (y) and brightness (z; luma - 0.5). Chroma takes the brightness from the 2 x 2
 // luma blocks at its place (luma, lg); null for luma.
@@ -980,8 +984,9 @@ __device__ __forceinline__ float2 MotionToOther(const float* fm, const NetGeomet
     return make_float2(h[other] - h[own], h[other + 1] - h[own + 1]);
 }
 
-// It takes many reads, and most steps need it: once for all blocks.
-__global__ void GrainMotionKernel(const float* fm, bool second, NetGeometry g, GrainGeometry gg, Upsampler u, float2* out) {
+// It takes many reads, and most steps need it: once for all blocks. second: known when compiling, it saves the reads of the other flows.
+template <bool second>
+__global__ void GrainMotionKernel(const float* fm, NetGeometry g, GrainGeometry gg, Upsampler u, float2* out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= gg.bw || y >= gg.bh) return;
     out[static_cast<size_t>(y) * gg.bw + x] = MotionToOther(fm, g, u, second, x, y);
@@ -990,7 +995,7 @@ __global__ void GrainMotionKernel(const float* fm, bool second, NetGeometry g, G
 // Per block: mean (x) and mean of the square (y) of the difference to the other frame along the motion. Detail moves along and
 // drops out, the grain of both frames is left. w: how much more variance that is than of one frame, whose grain gets weaker
 // when read between the pixels. Every other pixel is enough in blocks of 4 x 4, as in a chessboard.
-template <int N>
+template <int N, bool Tex>
 __global__ void GrainMovedKernel(GrainPlane f, GrainPlane o, const float2* motion, GrainGeometry gg, float4* out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= gg.bw || y >= gg.bh) return;
@@ -1002,9 +1007,10 @@ __global__ void GrainMovedKernel(GrainPlane f, GrainPlane o, const float2* motio
     for (int j = y * gg.block; j < min((y + 1) * gg.block, f.h); ++j)
         for (int i = x * gg.block + (step == 2 ? j & 1 : 0); i < min((x + 1) * gg.block, f.w); i += step, ++n) {
             const float px = fminf(fmaxf(i + d.x, 0.0f), o.w - 1.0f), py = fminf(fmaxf(j + d.y, 0.0f), o.h - 1.0f);
-            const Taps t = MakeTaps(px, py, o.w, o.h);
+            float there[N];
+            o.between<Tex>(px, py, there);
             for (int c = 0; c < N; ++c) {
-                const float v = f.at(i, j, c) - o.at(t, c);
+                const float v = f.at(i, j, c) - there[c];
                 s[c] += v;
                 q[c] += v * v;
             }
@@ -1095,35 +1101,34 @@ __global__ void GrainGuideKernel(const float4* in, GrainGeometry gg, const Grain
     }
 }
 
-// The map of a plane: picture = x * value + y, largest grain z, variance of the grain w.
+// The map of a plane: picture = x * value + y, largest grain z, standard deviation of the grain w (times kMapSigma).
 template <int N>
-__global__ void GrainMapKernel(const float4* in, GrainGeometry gg, float4* out) {
+__global__ void GrainMapKernel(const float4* in, GrainGeometry gg, GrainMap out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= gg.bw || y >= gg.bh) return;
     const size_t blocks = static_cast<size_t>(gg.bw) * gg.bh, at = static_cast<size_t>(y) * gg.bw + x;
     for (int c = 0; c < N; ++c) {
         const float4 s = BoxAt<2>(in + c * blocks, gg, x, y);
-        const float s2 = in[c * blocks + at].z;
-        out[c * blocks + at] = make_float4(s.x, s.y, 3.25f * sqrtf(s2), s2);
+        const float sigma = sqrtf(in[c * blocks + at].z);
+        *MapBlock(out, gg, x, y, c) = make_short4(Pack16(s.x), Pack16(s.y), Pack16(3.25f * sigma), Pack16(kMapSigma * sigma));
     }
 }
 
 __device__ __forceinline__ float GrainOf(float v, const float4& m) { return fminf(fmaxf(v - m.x * v - m.y, -m.z), m.z); }
 
 // Grain of the other frame's plane where the motion d leads from a pixel.
-template <int N>
-__device__ __forceinline__ void GrainThere(const GrainPlane& o, const float4* mo, const GrainGeometry& gg, float dx, float dy, int x, int y,
+template <bool Tex, int N>
+__device__ __forceinline__ void GrainThere(const GrainPlane& o, const GrainMap& mo, const GrainGeometry& gg, float dx, float dy, int x, int y,
                                            float (&grain)[N]) {
     const float px = fminf(fmaxf(x + dx, 0.0f), o.w - 1.0f), py = fminf(fmaxf(y + dy, 0.0f), o.h - 1.0f);
-    const Taps t = MakeTaps(px, py, o.w, o.h);
-    const MapTaps at(gg, px, py);
-    for (int c = 0; c < N; ++c) grain[c] = GrainOf(o.at(t, c), at.of(mo + c * static_cast<size_t>(gg.bw) * gg.bh));
+    o.between<Tex>(px, py, grain);
+    for (int c = 0; c < N; ++c) grain[c] = GrainOf(grain[c], MapAt(mo, gg, px, py, c));
 }
 
 // Per block: energy of the frame's grain (x), of the other's along the motion (y), and their product (z). Every other pixel
 // is enough in blocks of 4 x 4, as in a chessboard.
-template <int N>
-__global__ void GrainCommonKernel(GrainPlane f, GrainPlane o, const float4* mf, const float4* mo, const float2* motion, GrainGeometry gg,
+template <int N, bool Tex>
+__global__ void GrainCommonKernel(GrainPlane f, GrainPlane o, GrainMap mf, GrainMap mo, const float2* motion, GrainGeometry gg,
                                   float4* out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= gg.bw || y >= gg.bh) return;
@@ -1134,10 +1139,9 @@ __global__ void GrainCommonKernel(GrainPlane f, GrainPlane o, const float4* mf, 
     const int step = gg.block >= 4 ? 2 : 1;
     for (int j = y * gg.block; j < min((y + 1) * gg.block, f.h); ++j)
         for (int i = x * gg.block + (step == 2 ? j & 1 : 0); i < min((x + 1) * gg.block, f.w); i += step, ++n) {
-            const MapTaps here(gg, static_cast<float>(i), static_cast<float>(j));
-            GrainThere(o, mo, gg, d.x, d.y, i, j, there);
+            GrainThere<Tex>(o, mo, gg, d.x, d.y, i, j, there);
             for (int c = 0; c < N; ++c) {
-                const float own = GrainOf(f.at(i, j, c), here.of(mf + c * blocks));
+                const float own = GrainOf(f.at(i, j, c), MapAt(mf, gg, static_cast<float>(i), static_cast<float>(j), c));
                 gf[c] += own * own;
                 go[c] += there[c] * there[c];
                 gp[c] += own * there[c];
@@ -1148,9 +1152,10 @@ __global__ void GrainCommonKernel(GrainPlane f, GrainPlane o, const float4* mf, 
 }
 
 // Per block: how much of the residual is detail that both frames have (x), and how much counts at all (y; edges: less;
-// slow, for a plane of that width: none where the motion is fast, 0: everywhere), and the motion to the other frame (z, w).
+// slow, for a plane of that width: none where the motion is fast, 0: everywhere), and the motion to the other frame (z, w; times
+// kMapMotion).
 template <int N>
-__global__ void GrainWeightKernel(const float4* in, const float4* mf, const float2* motion, float slow, GrainGeometry gg, float4* out) {
+__global__ void GrainWeightKernel(const float4* in, GrainMap mf, const float2* motion, float slow, GrainGeometry gg, GrainMap out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= gg.bw || y >= gg.bh) return;
     const size_t blocks = static_cast<size_t>(gg.bw) * gg.bh, at = static_cast<size_t>(y) * gg.bw + x;
@@ -1159,32 +1164,32 @@ __global__ void GrainWeightKernel(const float4* in, const float4* mf, const floa
     for (int c = 0; c < N; ++c) {
         const float4 s = BoxAt<4>(in + c * blocks, gg, x, y);
         const float same = SmoothStep(s.z / (sqrtf(s.x * s.y) + 1e-7f), 0.1f, 0.5f);
-        const float keep = 1.0f - SmoothStep(BoxAt<1>(in + c * blocks, gg, x, y).x / (4.0f * mf[c * blocks + at].w + 1e-9f), 0.6f, 1.4f);
-        out[c * blocks + at] = make_float4(same, keep * fast, d.x, d.y);
+        const float sigma = MapBlock(mf, gg, x, y, c)->w / (32767.0f * kMapSigma);
+        const float keep = 1.0f - SmoothStep(BoxAt<1>(in + c * blocks, gg, x, y).x / (4.0f * sigma * sigma + 1e-9f), 0.6f, 1.4f);
+        *MapBlock(out, gg, x, y, c) = make_short4(Pack16(same), Pack16(keep * fast), Pack16(d.x * kMapMotion), Pack16(d.y * kMapMotion));
     }
 }
 
 // The plane without grain, or (residual) the grain itself.
-template <int N>
-__global__ void GrainPictureKernel(GrainPlane f, GrainPlane o, const float4* mf, const float4* mo, const float4* weight, bool residual,
+template <int N, bool Tex>
+__global__ void GrainPictureKernel(GrainPlane f, GrainPlane o, GrainMap mf, GrainMap mo, GrainMap weight, bool residual,
                                    GrainGeometry gg, GrainPlane out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= f.w || y >= f.h) return;
-    const size_t blocks = static_cast<size_t>(gg.bw) * gg.bh;
-    const MapTaps at(gg, static_cast<float>(x), static_cast<float>(y));
+    const float px = static_cast<float>(x), py = static_cast<float>(y);
     float4 w[N];
     float there[N];
     bool common = false;
     for (int c = 0; c < N; ++c) {
-        w[c] = at.of(weight + c * blocks);
+        w[c] = MapAt(weight, gg, px, py, c);
         common = common || (w[c].y > 0.0f && w[c].x > 0.0f);
     }
-    if (common) GrainThere(o, mo, gg, w[0].z, w[0].w, x, y, there);
+    if (common) GrainThere<Tex>(o, mo, gg, w[0].z / kMapMotion, w[0].w / kMapMotion, x, y, there);
     for (int c = 0; c < N; ++c) {
         const float v = f.at(x, y, c);
         float grain = 0.0f;
         if (w[c].y > 0.0f) {
-            grain = GrainOf(v, at.of(mf + c * blocks));
+            grain = GrainOf(v, MapAt(mf, gg, px, py, c));
             if (w[c].x > 0.0f) grain -= w[c].x * 0.5f * (grain + there[c]);
             grain *= w[c].y;
         }
@@ -1217,7 +1222,7 @@ __global__ void GrainTakeKernel(GrainPlane coarse, int n, GrainPlane f) {
 
 // Scratch memory: float4 maps of all luma blocks. kGrainLuma: GrainBlockKernel's of the luma, for the brightness of the chroma.
 // kGrainMotion: float2, both frames.
-enum { kGrainMap, kGrainLuma = 2, kGrainTemp = 4, kGrainTemp2, kGrainMeans, kGrainMotion, kGrainMaps };
+enum { kGrainLuma, kGrainTemp = 2, kGrainTemp2, kGrainMeans, kGrainMotion, kGrainMaps };
 
 __host__ GrainPlane PlaneOf(const YuvFrame& f, const NetGeometry& g, bool chroma) {
     GrainPlane p;
@@ -1230,6 +1235,7 @@ __host__ GrainPlane PlaneOf(const YuvFrame& f, const NetGeometry& g, bool chroma
     p.zero = chroma ? 512.0f : 502.0f;
     p.range = chroma ? 896.0f : 876.0f;
     p.per_range = 1.0f / p.range;
+    p.tex = chroma ? f.uv_tex : f.y_tex;
     return p;
 }
 
@@ -1245,9 +1251,9 @@ __host__ Upsampler BlockUpsampler(const NetGeometry& g, const GrainGeometry& gg,
 }
 
 struct GrainScratch {
-    float4* maps;
+    const GrainMemory& mem;
     size_t blocks;
-    __host__ float4* map(int i) const { return maps + i * blocks; }
+    __host__ float4* map(int i) const { return reinterpret_cast<float4*>(mem.scratch) + i * blocks; }
     __host__ float2* motion(int frame) const { return reinterpret_cast<float2*>(map(kGrainMotion)) + frame * blocks; }
 };
 
@@ -1268,9 +1274,11 @@ __host__ void PlaneStats(const GrainPlane (&f)[2], const GrainGeometry& gg, cons
         FILMFI_CUDA(cudaGetLastError());
         GrainVarianceKernel<N><<<grid, block, 0, s>>>(means, gg, t2, own);
         FILMFI_CUDA(cudaGetLastError());
-        GrainMotionKernel<<<grid, block, 0, s>>>(fm05, i == 1, g, gg, u, m.motion(i));
+        if (i) GrainMotionKernel<true><<<grid, block, 0, s>>>(fm05, g, gg, u, m.motion(i));
+        else GrainMotionKernel<false><<<grid, block, 0, s>>>(fm05, g, gg, u, m.motion(i));
         FILMFI_CUDA(cudaGetLastError());
-        GrainMovedKernel<N><<<grid, block, 0, s>>>(f[i], f[1 - i], m.motion(i), gg, t1);
+        if (N == 1 && f[0].tex) GrainMovedKernel<N, true><<<grid, block, 0, s>>>(f[i], f[1 - i], m.motion(i), gg, t1);
+        else GrainMovedKernel<N, false><<<grid, block, 0, s>>>(f[i], f[1 - i], m.motion(i), gg, t1);
         FILMFI_CUDA(cudaGetLastError());
         GrainMovedVarianceKernel<N><<<grid, block, 0, s>>>(t1, t2, gg, own);
         FILMFI_CUDA(cudaGetLastError());
@@ -1279,7 +1287,7 @@ __host__ void PlaneStats(const GrainPlane (&f)[2], const GrainGeometry& gg, cons
         if (measure) continue;
         GrainGuideKernel<N><<<grid, block, 0, s>>>(t2, gg, own, t1);
         FILMFI_CUDA(cudaGetLastError());
-        GrainMapKernel<N><<<grid, block, 0, s>>>(t1, gg, m.map(kGrainMap + i));
+        GrainMapKernel<N><<<grid, block, 0, s>>>(t1, gg, m.mem.picture[i]);
         FILMFI_CUDA(cudaGetLastError());
     }
 }
@@ -1290,14 +1298,19 @@ __host__ void PlaneSplit(const GrainPlane (&f)[2], const GrainPlane (&out)[2], c
                          const NetGeometry& g, const GrainScratch& m, cudaStream_t s) {
     const dim3 grid = Grid(gg.bw, gg.bh), block(kBlockX, kBlockY);
     const float slow = N > 1 ? g.nw * BlockUpsampler(g, gg, scale).flow_scale : 0.0f;
-    float4 *const t1 = m.map(kGrainTemp), *const t2 = m.map(kGrainTemp2);
+    float4* const t1 = m.map(kGrainTemp);
+    const GrainMap& weight = m.mem.weight;
+    const bool tex = f[0].tex != 0;
     for (int i = 0; i < 2; ++i) {
-        const float4 *mf = m.map(kGrainMap + i), *mo = m.map(kGrainMap + 1 - i);
-        GrainCommonKernel<N><<<grid, block, 0, s>>>(f[i], f[1 - i], mf, mo, m.motion(i), gg, t1);
+        const GrainMap &mf = m.mem.picture[i], &mo = m.mem.picture[1 - i];
+        if (N == 1 && tex) GrainCommonKernel<N, true><<<grid, block, 0, s>>>(f[i], f[1 - i], mf, mo, m.motion(i), gg, t1);
+        else GrainCommonKernel<N, false><<<grid, block, 0, s>>>(f[i], f[1 - i], mf, mo, m.motion(i), gg, t1);
         FILMFI_CUDA(cudaGetLastError());
-        GrainWeightKernel<N><<<grid, block, 0, s>>>(t1, mf, m.motion(i), slow, gg, t2);
+        GrainWeightKernel<N><<<grid, block, 0, s>>>(t1, mf, m.motion(i), slow, gg, weight);
         FILMFI_CUDA(cudaGetLastError());
-        GrainPictureKernel<N><<<Grid(f[i].w, f[i].h), block, 0, s>>>(f[i], f[1 - i], mf, mo, t2, residual, gg, out[i]);
+        const dim3 pixels = Grid(f[i].w, f[i].h);
+        if (tex) GrainPictureKernel<N, true><<<pixels, block, 0, s>>>(f[i], f[1 - i], mf, mo, weight, residual, gg, out[i]);
+        else GrainPictureKernel<N, false><<<pixels, block, 0, s>>>(f[i], f[1 - i], mf, mo, weight, residual, gg, out[i]);
         FILMFI_CUDA(cudaGetLastError());
     }
 }
@@ -1345,16 +1358,19 @@ GrainGeometry MakeGrainGeometry(const NetGeometry& g) {
 }
 
 size_t GrainScratchFloats(const GrainGeometry& gg) { return 4 * kGrainMaps * gg.blocks(); }
+size_t GrainMapBytes(const GrainGeometry& gg) { return gg.bw * sizeof(short4); }
+size_t GrainMapRows(const GrainGeometry& gg) { return gg.bh + 2; }  // or both channels of the chroma, half as high, rounded up
 
 void LaunchGrainStats(const YuvFrame& a, const YuvFrame& b, const float* fm05, const NetGeometry& g, const GrainGeometry& gg, GrainStats* stats,
-                      float* scratch, bool measure, cudaStream_t s) {
+                      const GrainMemory& mem, bool measure, cudaStream_t s) {
     const GrainPlane f[2] = {PlaneOf(a, g, false), PlaneOf(b, g, false)};
-    PlaneStats<1>(f, gg, nullptr, 1, fm05, g, stats, {reinterpret_cast<float4*>(scratch), gg.blocks()}, measure, s);
+    PlaneStats<1>(f, gg, nullptr, 1, fm05, g, stats, {mem, gg.blocks()}, measure, s);
 }
 
 void LaunchSplitGrain(const YuvFrame& a, const YuvFrame& b, const float* fm05, const NetGeometry& g, const GrainGeometry& gg,
-                      GrainStats* stats, float* scratch, bool coarse, GrainChroma colour, const YuvFrame& out_a, const YuvFrame& out_b, cudaStream_t s) {
-    const GrainScratch m{reinterpret_cast<float4*>(scratch), gg.blocks()};
+                      GrainStats* stats, const GrainMemory& mem, bool coarse, GrainChroma colour, const YuvFrame& out_a,
+                      const YuvFrame& out_b, cudaStream_t s) {
+    const GrainScratch m{mem, gg.blocks()};
     const GrainPlane luma[2] = {PlaneOf(a, g, false), PlaneOf(b, g, false)}, chroma[2] = {PlaneOf(a, g, true), PlaneOf(b, g, true)};
     const GrainPlane out_luma[2] = {PlaneOf(out_a, g, false), PlaneOf(out_b, g, false)};
     const GrainPlane out_chroma[2] = {PlaneOf(out_a, g, true), PlaneOf(out_b, g, true)};

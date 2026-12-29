@@ -284,7 +284,7 @@ private:
     DeviceBuffer<PairStatsRaw> stats_dev_;
     BarHistory bars_;
     DeviceBuffer<CamState> cam_dev_;
-    DeviceBuffer<float> cam_scratch_;
+    DeviceBuffer<float> cam_scratch_;     // also of the pair statistics; both on stream_
     DeviceBuffer<unsigned char> cam_mask_;
     PinnedBuffer cam_host_;        // one CamState per pair slot
     std::vector<bool> cam_done_;
@@ -305,6 +305,7 @@ private:
     bool chroma_measured_ = false; // the chroma in grain_host_ is of this shot
     int chroma_skipped_ = 0;       // as grain_skipped_
     DeviceBuffer<float> grain_maps_;
+    DevicePlane grain_tex_[3];     // block maps for the texture units (GrainMemory)
     DeviceBuffer<GrainStats> grain_dev_;
     PinnedBuffer grain_host_;      // kGrainRead GrainStats
     cudaEvent_t grain_ready_ = nullptr;
