@@ -41,11 +41,15 @@ void ShowBlend(HWND dlg) {
     const BOOL on = IsDlgButtonChecked(dlg, IDC_FAST_BLEND) == BST_CHECKED;
     for (const int id : {IDC_BLEND_MOTION, IDC_BLEND_MOTION_TEXT}) EnableWindow(GetDlgItem(dlg, id), on);
 }
-const wchar_t* const kResNames[] = {L"0.5 (UHD: 1920, FHD: 960 wide)", L"0.375 (UHD: 1440, FHD: 720 wide)",
-                                    L"0.25 (UHD: 960, FHD: 480 wide, default)", L"0.1875 (UHD: 720, FHD: 360 wide)"};
+const wchar_t* const kResNames[kNetworkResolutionCount] = {
+    L"0.5 (UHD: 1920, FHD: 960 wide)",      L"0.4375 (UHD: 1680, FHD: 840 wide)",       L"0.375 (UHD: 1440, FHD: 720 wide)",
+    L"0.3125 (UHD: 1200, FHD: 600 wide)",   L"0.28125 (UHD: 1080, FHD: 540 wide)",      L"0.25 (UHD: 960, FHD: 480 wide, default)",
+    L"0.21875 (UHD: 840, FHD: 420 wide)",   L"0.1875 (UHD: 720, FHD: 360 wide)"};
 // With the size for FHD doubled.
-const wchar_t* const kResNamesDouble[] = {L"0.5 (UHD and FHD: 1920 wide)", L"0.375 (UHD and FHD: 1440 wide)",
-                                          L"0.25 (UHD and FHD: 960 wide, default)", L"0.1875 (UHD and FHD: 720 wide)"};
+const wchar_t* const kResNamesDouble[kNetworkResolutionCount] = {
+    L"0.5 (UHD and FHD: 1920 wide)",        L"0.4375 (UHD and FHD: 1680 wide)",         L"0.375 (UHD and FHD: 1440 wide)",
+    L"0.3125 (UHD and FHD: 1200 wide)",     L"0.28125 (UHD and FHD: 1080 wide)",        L"0.25 (UHD and FHD: 960 wide, default)",
+    L"0.21875 (UHD and FHD: 840 wide)",     L"0.1875 (UHD and FHD: 720 wide)"};
 const wchar_t* const kMaxFpsNames[kMaxFpsCount] = {L"60 fps (default)", L"120 fps (fast GPU)", L"144 fps (very fast GPU)"};
 
 int Sel(HWND dlg, int id) { return static_cast<int>(SendDlgItemMessageW(dlg, id, CB_GETCURSEL, 0, 0)); }
@@ -120,7 +124,9 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPAGESIZE, 0, 2);
     SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, SliderPos(s.mode, s.custom));
     ShowStrength(m_Dlg);
-    int res_sel = 2;
+    int res_sel = 0;  // for a value that is not in the list (tests): the default
+    for (int i = 0; i < kNetworkResolutionCount; ++i)
+        if (std::fabs(kNetworkResolutions[i] - Settings{}.network_res) < 1e-6) res_sel = i;
     for (int i = 0; i < kNetworkResolutionCount; ++i)
         if (std::fabs(s.network_res - kNetworkResolutions[i]) < 1e-6) res_sel = i;
     FillRes(m_Dlg, res_sel, s.double_fhd);
@@ -309,7 +315,7 @@ void FilmFIPropertyPage::UpdateStatus() {
         // The reason first: the counters below are of no use then, and the field is small.
         const bool failed = st.engine == 3 && st.message[0];
         if (failed) text += std::wstring(L"Off after an error: ") + st.message + L"\n";
-        swprintf_s(buf, L"Frame %dx%d. Interpolation: %s, strength %s, network IFRNet-L %.4g = %dx%d.\n", st.width, st.height,
+        swprintf_s(buf, L"Frame %dx%d. Interpolation: %s, strength %s, network IFRNet-L %.5g = %dx%d.\n", st.width, st.height,
                    st.engine == 1 && st.build_progress >= 0 ? L"building the engines for this size" : EngineName(st.engine),
                    StrengthLabel(st.mode == 0 ? 0 : SliderPos(Mode::Custom, st.strength)).c_str(),
                    st.network_res, st.net_width, st.net_height);

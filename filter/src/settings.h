@@ -25,7 +25,7 @@ constexpr double kBlendMotionMax = 1.0;
 
 struct Settings {
     Mode mode = Mode::Level3;
-    double network_res = 0.25; // network size relative to UHD, or to FHD for FHD and smaller: 0.5, 0.375, 0.25 or 0.1875
+    double network_res = 0.25; // network size relative to UHD, or to FHD for FHD and smaller: kNetworkResolutions
     bool double_fhd = true;    // twice network_res for FHD and smaller: the same network as UHD
     bool adaptive_res = false; // very fast motion at kFastNetworkRes: fewer smears, but parts of objects flicker; see ResolutionSwitch
     bool soft_edges = true;    // edges between two motions are softened on fast motion (ResolutionSwitch; also
@@ -62,10 +62,10 @@ struct Settings {
     static std::wstring DataDir();
 };
 
-// Order of the dialog's list. 0.375 and 0.5 need a strong GPU at 4K. 0.125 is only the fast level of the
+// Order of the dialog's list. Above 0.25 a stronger GPU is needed at 4K. 0.125 is only the fast level of the
 // adaptive resolution (21 Dec 2026: no longer a setting of its own; a stored 0.125 becomes 0.1875).
-constexpr double kNetworkResolutions[] = {0.5, 0.375, 0.25, 0.1875};
-constexpr int kNetworkResolutionCount = 4;
+constexpr double kNetworkResolutions[] = {0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25, 0.21875, 0.1875};
+constexpr int kNetworkResolutionCount = 8;
 // Network resolution for very fast motion (adaptive_res): relative to UHD width for every
 // format, i.e. 480 pixels wide. Only used if the set network is larger.
 constexpr double kFastNetworkRes = 0.125;

@@ -8,7 +8,7 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | Setting | Registry value | Environment override | Meaning |
 |---|---|---|---|
 | Strength (slider: Off, 5% to 95%, Maximum) | `Mode`: `off` or `custom` with `CustomStrength` 0.05–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default 60%; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
-| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | network size relative to the format: network width = setting × 3840 pixels for UHD, setting × 1920 for FHD and smaller, doubled by the next option (on by default); at most the source width. Up to 1920x1080 counts as FHD, everything above (e.g. 2560x1440) as UHD. Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
+| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25 (default), 0.21875 or 0.1875: network size relative to the format: network width = setting × 3840 pixels for UHD, setting × 1920 for FHD and smaller, doubled by the next option (on by default); at most the source width. Up to 1920x1080 counts as FHD, everything above (e.g. 2560x1440) as UHD. Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
 | Double the network size for FHD and smaller | `DoubleFhdNetwork` | `FILMFI_DOUBLE_FHD` (`0`/`1`) | on by default: FHD and smaller get the network of UHD at the same setting (0.25: 960 pixels wide for both), so both share the engines. Off: half of that, for less GPU load |
 | Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
 | Stable pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
@@ -173,7 +173,7 @@ on average at 2.40:1 and 0.18 dB at 2.76:1 (71 frame pairs, middle frame only, 2
 limit: on vertical camera moves the still black area disturbs the motion in the bottom rows
 (synthetic pans: 10 to 15 dB lower in the last 8 rows). The width is not filled up: with 4:3 the
 right edge got worse. 4:3 and DVD get their own engines, and so do DCI 4K (4096 pixels wide:
-1024x576) and, above the setting 0.25, 1280x720 (the network is at most as wide as the video).
+1024x576) and, from the setting 0.375 on, 1280x720 (the network is at most as wide as the video).
 
 Engines are built by TensorRT for RTX on the user's machine on the first use of a size (a few
 seconds). The types are fixed in the ONNX files: fp16, the flows and the warping in fp32. The GPU

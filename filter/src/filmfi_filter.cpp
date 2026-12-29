@@ -861,7 +861,7 @@ HRESULT FilmFIFilter::EndFlush() {
 HRESULT FilmFIFilter::StartStreaming() {
     StopStreaming();
     ReloadSettings();
-    Log("start: FilmFI " FILMFI_VERSION_STRING ", mode %s, network setting %.4g%s, max %.0f fps",
+    Log("start: FilmFI " FILMFI_VERSION_STRING ", mode %s, network setting %.5g%s, max %.0f fps",
         ModeName(settings_.mode), settings_.network_res, settings_.double_fhd ? " (FHD doubled)" : "", settings_.max_fps);
     bool pass = true;
     UpdateRenderTarget();

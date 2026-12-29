@@ -463,7 +463,7 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     custom_ = s.custom;
     fast_blend_ = s.fast_blend;
     policy_ = ShotPolicy(mode_, custom_, kLookahead, fast_blend_);
-    Log("interpolation: %dx%d %s %s, mode %s%s, network %s %.3f = %dx%d (%s), models %s", f.width, f.height,
+    Log("interpolation: %dx%d %s %s, mode %s%s, network %s %.5g = %dx%d (%s), models %s", f.width, f.height,
         f.nv12 ? "NV12" : "P010", MatrixName(f.matrix), ModeName(mode_), PolicyNote().c_str(),
         prefix.c_str(), res, nw, nh, size.c_str(),
         PathToUtf8(models).c_str());
