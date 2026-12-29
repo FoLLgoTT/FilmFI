@@ -25,12 +25,14 @@ private:
 
     void SetDirty();
     void UpdateStatus();
+    void AddTooltips();
     void ShowShare();  // slider and text of Settings::blend_shares for the rates being played
 
     IFilmFIStatus* status_ = nullptr;
     RatioShares shares_;        // as set on the page
     double share_step_ = -1;    // rates the slider was filled for: source / output, 0: no video
     bool share_moved_ = false;
+    HWND tooltip_ = nullptr;    // of all options, while the page is active
     bool loading_ = false;  // filling the controls; no dirty flag
 };
 

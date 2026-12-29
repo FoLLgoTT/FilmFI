@@ -65,6 +65,68 @@ void FillRes(HWND dlg, int sel, bool double_fhd) {
     Fill(dlg, IDC_NETWORK_RES, double_fhd ? kResNamesDouble : kResNames, kNetworkResolutionCount, sel);
 }
 
+// What the options do: the text for the control, its label and its value.
+struct Tip {
+    int ids[3];
+    const wchar_t* text;
+};
+const Tip kTips[] = {
+    {{IDC_STRENGTH, IDC_STRENGTH_LABEL, IDC_STRENGTH_TEXT},
+     L"How smooth motion becomes. Low values keep more of the film's motion, Maximum is fully smooth. "
+     L"Off shows the film frames, evenly blended where the rates need it.\n\nDefault: 60%"},
+    {{IDC_NETWORK_RES, IDC_NETWORK_RES_LABEL},
+     L"Size of the picture in which the network looks for motion. The output keeps its full resolution. Higher values keep thin "
+     L"objects in front of fast motion intact but cost far more GPU time.\n\n"
+     L"If playback is not smooth, choose a smaller value. The first use of a value takes a few seconds.\n\nDefault: 0.25"},
+    {{IDC_MAX_FPS, IDC_MAX_FPS_LABEL},
+     L"Upper limit of the output rate. The output rate is the display's refresh rate divided by the smallest whole number that keeps "
+     L"it within this limit, for example 60 fps at 120 Hz and 48 fps at 144 Hz.\n\n"
+     L"Higher rates make motion finer but cost more time here and in the renderer.\n\nDefault: 60 fps"},
+    {{IDC_DOUBLE_FHD},
+     L"On: videos up to 1920x1080 get the same network size as UHD, for better motion.\n"
+     L"Off: half of that size, for less GPU load.\n\nDefault: on"},
+    {{IDC_CAMERA},
+     L"Finds the motion of the camera and lets the background follow it exactly, so that slow pans stay steady.\n\nDefault: on"},
+    {{IDC_KEEP_GRAIN},
+     L"Keeps film grain in place instead of moving it along with the picture, where it would swim or smear. "
+     L"Without visible grain it does nothing. Costs a little GPU time.\n\nDefault: on"},
+    {{IDC_SOFT_EDGES},
+     L"In fast scenes, softens the borders between objects that move differently. This makes flickering hard edges less "
+     L"visible.\n\nDefault: on"},
+    {{IDC_FAST_BLEND},
+     L"In very fast scenes, where interpolation makes the most errors, only a part of the output frames is made. The others are "
+     L"untouched film frames. The two sliders below set how many are made and how far they move.\n\nDefault: on"},
+    {{IDC_BLEND_SHARE, IDC_BLEND_SHARE_LABEL, IDC_BLEND_SHARE_TEXT},
+     L"How many of the output frames are made in very fast scenes. Fewer frames mean fewer artifacts, more frames smoother motion.\n\n"
+     L"The levels depend on the film's rate and the output rate, and each ratio of the two keeps its own setting. Can only be set during "
+     L"playback, and only if there is more than one level.\n\nDefault: about the middle"},
+    {{IDC_BLEND_MOTION, IDC_BLEND_MOTION_LABEL, IDC_BLEND_MOTION_TEXT},
+     L"How far the picture moves in very fast scenes, relative to the strength at the top. The result is shown in brackets. "
+     L"Lower values: fewer artifacts, but less smooth motion. Off: film frames only, evenly blended where the rates need "
+     L"it.\n\nDefault: 100%"},
+    {{IDC_ADAPTIVE_RES},
+     L"Looks for the motion of very fast scenes at a lower network resolution. This finds large movements more reliably, but parts of "
+     L"objects flicker visibly more.\n\nDefault: off"},
+    {{IDC_NATIVE_LABEL},
+     L"Passes the frames on as textures that stay on the GPU instead of copying them through memory. If the decoder or the renderer does not "
+     L"support it, memory is used."},
+    {{IDC_NATIVE_INPUT},
+     L"Takes the frames from the decoder as textures on the GPU. Needs LAV Video with the hardware decoder \"D3D11\" and the device "
+     L"\"Automatic (Native)\"; otherwise the frames come through memory. Takes effect with the next video.\n\nDefault: on"},
+    {{IDC_NATIVE_OUTPUT},
+     L"Hands the finished frames to the renderer as textures on the GPU. If the renderer does not support it, they go through memory. "
+     L"Takes effect with the next video.\n\nDefault: on"},
+    {{IDC_LOG},
+     L"Writes rates, settings and errors to filmfi.log, for finding problems.\n\nDefault: off"},
+    {{IDC_LOG_PAIRS},
+     L"Also writes the measurements and the decision for every pair of film frames. The file grows quickly. Only together with "
+     L"\"Write a log file\".\n\nDefault: off"},
+    {{IDC_OPEN_LOG}, L"Opens the folder of the log file."},
+    {{IDC_SHOW_KIND},
+     L"Shows at the top right of the picture what every output frame is: film frame, interpolated or blended.\n\nDefault: off"},
+    {{IDC_TINT_CUTS},
+     L"Colours the picture red at every cut that was found, from the last film frame of the shot to the cut.\n\nDefault: off"},
+};
 
 std::wstring EnvOverrides() {
     std::wstring s;
@@ -155,16 +217,48 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     CheckDlgButton(m_Dlg, IDC_TINT_CUTS, s.tint_cuts ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_NATIVE_INPUT, s.native_input ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_NATIVE_OUTPUT, s.native_output ? BST_CHECKED : BST_UNCHECKED);
-    SetDlgItemTextW(m_Dlg, IDC_OVERRIDES, EnvOverrides().c_str());
     loading_ = false;
     UpdateStatus();
+    AddTooltips();
     SetTimer(m_Dlg, kTimer, 500, nullptr);
     return S_OK;
 }
 
 HRESULT FilmFIPropertyPage::OnDeactivate() {
     KillTimer(m_Dlg, kTimer);
+    if (tooltip_) DestroyWindow(tooltip_);
+    tooltip_ = nullptr;
     return S_OK;
+}
+
+void FilmFIPropertyPage::AddTooltips() {
+    if (tooltip_) return;
+    tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT,
+                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, m_Dlg, nullptr, g_hInst, nullptr);
+    if (!tooltip_) return;
+    RECT width{0, 0, 220, 0};  // dialog units; also makes the line breaks work
+    MapDialogRect(m_Dlg, &width);
+    SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, width.right);
+    SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+    for (const Tip& tip : kTips) {
+        for (const int id : tip.ids) {
+            const HWND control = id ? GetDlgItem(m_Dlg, id) : nullptr;
+            if (!control) continue;
+            TTTOOLINFOW tool{};
+            tool.cbSize = TTTOOLINFOW_V1_SIZE;  // for players without common controls 6
+            tool.hwnd = m_Dlg;
+            tool.lpszText = const_cast<wchar_t*>(tip.text);
+            tool.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+            tool.uId = reinterpret_cast<UINT_PTR>(control);
+            SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+            // Labels and disabled controls get no mouse messages, the page does.
+            tool.uFlags = TTF_SUBCLASS;
+            tool.uId = static_cast<UINT_PTR>(id);
+            GetWindowRect(control, &tool.rect);
+            MapWindowPoints(nullptr, m_Dlg, reinterpret_cast<POINT*>(&tool.rect), 2);
+            SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+        }
+    }
 }
 
 HRESULT FilmFIPropertyPage::OnApplyChanges() {
@@ -299,9 +393,10 @@ void FilmFIPropertyPage::ShowShare() {
 void FilmFIPropertyPage::UpdateStatus() {
     ShowShare();
     FilmFIStatus st;
-    std::wstring text;
+    std::wstring text = EnvOverrides();
+    if (!text.empty()) text += L"\n";
     if (!status_ || FAILED(status_->GetStatus(&st)) || !st.streaming) {
-        text = L"Not playing. The status appears here while FilmFI is part of a running graph.\n";
+        text += L"Not playing. The status appears here while FilmFI is part of a running graph.\n";
     } else {
         wchar_t buf[1024];
         if (st.converting) {
@@ -315,28 +410,29 @@ void FilmFIPropertyPage::UpdateStatus() {
         // The reason first: the counters below are of no use then, and the field is small.
         const bool failed = st.engine == 3 && st.message[0];
         if (failed) text += std::wstring(L"Off after an error: ") + st.message + L"\n";
-        swprintf_s(buf, L"Frame %dx%d. Interpolation: %s, strength %s, network IFRNet-L %.5g = %dx%d.\n", st.width, st.height,
-                   st.engine == 1 && st.build_progress >= 0 ? L"building the engines for this size" : EngineName(st.engine),
-                   StrengthLabel(st.mode == 0 ? 0 : SliderPos(Mode::Custom, st.strength)).c_str(),
-                   st.network_res, st.net_width, st.net_height);
+        swprintf_s(buf, L"Frame %dx%d, network %.5g = %dx%d, strength %s, %s.\n", st.width, st.height, st.network_res,
+                   st.net_width, st.net_height, StrengthLabel(st.mode == 0 ? 0 : SliderPos(Mode::Custom, st.strength)).c_str(),
+                   st.engine == 1 && st.build_progress >= 0 ? L"building the engines" : EngineName(st.engine));
         text += buf;
         if (!failed && st.fast_res > 0) {
             swprintf_s(buf, L"Very fast motion at %.4g: %llu of %llu pairs.\n", st.fast_res, st.fast_pairs, st.pairs);
             text += buf;
         }
-        if (st.engine == 1 && st.build_progress >= 0) {
+        const bool building = st.engine == 1 && st.build_progress >= 0;
+        if (building) {
             swprintf_s(buf, L"Building: %.0f %% (first use of this size and network, a few seconds; the source frames "
                             L"are shown meanwhile).\n",
                        st.build_progress * 100.0);
             text += buf;
         }
         if (!failed) {
-            swprintf_s(buf, L"Output frames: %llu; interpolated %llu, blended %llu; between source frames but shown "
-                            L"as a source frame (cuts, failed pairs) %llu.\n",
-                       st.delivered, st.interpolated, st.blended, st.held_back);
+            swprintf_s(buf, L"Output frames: %llu, interpolated %llu, blended %llu, held (cuts) %llu.\n", st.delivered,
+                       st.interpolated, st.blended, st.held_back);
             text += buf;
-            swprintf_s(buf, L"Mean GPU step times: upload + analysis %.1f ms per source frame, intermediate frame "
-                            L"%.1f ms, source frame %.1f ms. Input: %s, output: %s.\n",
+        }
+        if (!failed && !building) {  // the field has room for one of them
+            swprintf_s(buf, L"GPU: analysis %.1f ms per film frame, made frame %.1f ms, film frame %.1f ms.\n"
+                            L"Input: %s, output: %s.\n",
                        st.ms_push, st.ms_render, st.ms_source, st.native_input ? L"D3D11 native" : L"memory",
                        st.native_output ? L"D3D11 native" : L"memory");
             text += buf;

@@ -6,17 +6,17 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 367
+IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 327
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 265
-    LTEXT           "Strength:", -1, 12, 18, 90, 8
+    GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 246
+    LTEXT           "Strength:", IDC_STRENGTH_LABEL, 12, 18, 90, 8
     CONTROL         "", IDC_STRENGTH, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 106, 14, 124, 18
     LTEXT           "", IDC_STRENGTH_TEXT, 232, 18, 38, 8
-    LTEXT           "Network resolution:", -1, 12, 37, 90, 8
+    LTEXT           "Network resolution:", IDC_NETWORK_RES_LABEL, 12, 37, 90, 8
     COMBOBOX        IDC_NETWORK_RES, 110, 35, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Maximum output rate:", -1, 12, 53, 90, 8
+    LTEXT           "Maximum output rate:", IDC_MAX_FPS_LABEL, 12, 53, 90, 8
     COMBOBOX        IDC_MAX_FPS, 110, 51, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     AUTOCHECKBOX    "Double the network size for FHD and smaller", IDC_DOUBLE_FHD, 12, 68, 256, 10
     AUTOCHECKBOX    "Stable pans (fits the camera motion)", IDC_CAMERA, 12, 82, 256, 10
@@ -24,14 +24,14 @@ BEGIN
     GROUPBOX        "Fast scenes", -1, 8, 110, 264, 91
     AUTOCHECKBOX    "Soften motion borders", IDC_SOFT_EDGES, 14, 122, 252, 10
     AUTOCHECKBOX    "Reduced interpolation", IDC_FAST_BLEND, 14, 136, 252, 10
-    LTEXT           "Interpolated frames:", -1, 24, 152, 114, 8
+    LTEXT           "Interpolated frames:", IDC_BLEND_SHARE_LABEL, 24, 152, 114, 8
     CONTROL         "", IDC_BLEND_SHARE, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 148, 80, 18
     LTEXT           "", IDC_BLEND_SHARE_TEXT, 220, 152, 50, 8
-    LTEXT           "Relative strength:", -1, 24, 168, 114, 8
+    LTEXT           "Relative strength:", IDC_BLEND_MOTION_LABEL, 24, 168, 114, 8
     CONTROL         "", IDC_BLEND_MOTION, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 164, 80, 18
     LTEXT           "", IDC_BLEND_MOTION_TEXT, 220, 168, 50, 8
     AUTOCHECKBOX    "Reduced network resolution (not recommended)", IDC_ADAPTIVE_RES, 14, 185, 252, 10
-    LTEXT           "D3D11 native (faster; from the next video on):", -1, 12, 206, 158, 8
+    LTEXT           "D3D11 native (faster; from the next video on):", IDC_NATIVE_LABEL, 12, 206, 158, 8
     AUTOCHECKBOX    "Input", IDC_NATIVE_INPUT, 172, 205, 40, 10
     AUTOCHECKBOX    "Output", IDC_NATIVE_OUTPUT, 218, 205, 50, 10
     AUTOCHECKBOX    "Write a log file", IDC_LOG, 12, 219, 100, 10
@@ -40,9 +40,8 @@ BEGIN
     LTEXT           "Debugging:", -1, 12, 234, 44, 8
     AUTOCHECKBOX    "Show the kind of every frame", IDC_SHOW_KIND, 58, 233, 112, 10
     AUTOCHECKBOX    "Colour cuts red", IDC_TINT_CUTS, 178, 233, 90, 10
-    LTEXT           "", IDC_OVERRIDES, 12, 248, 256, 16
-    GROUPBOX        "Status", -1, 4, 269, 272, 94
-    LTEXT           "", IDC_STATUS, 12, 280, 256, 80
+    GROUPBOX        "Status", -1, 4, 250, 272, 73
+    LTEXT           "", IDC_STATUS, 12, 261, 256, 58
 END
 
 VS_VERSION_INFO VERSIONINFO

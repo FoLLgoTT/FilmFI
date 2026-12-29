@@ -301,7 +301,7 @@ the video size, the network resolution and the GPU.
 
 ## Settings
 
-Open the filter's property page in the player (MPC-HC: Play → Filters → FilmFI).
+Open the filter's property page in the player (MPC-HC: Play → Filters → FilmFI). Every option has a tooltip that explains it.
 
 | Setting | Choices |
 |---|---|

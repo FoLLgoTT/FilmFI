@@ -72,7 +72,7 @@ RECT BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, T
     const int W = f.width, H = visible_height;
     const bool bar = progress >= 0;
     const int lines = 1 + static_cast<int>(std::count(text.begin(), text.end(), L'\n'));
-    const int text_h = ((std::max)(20, W / (corner ? 80 : 60)) & ~1) * lines;
+    const int text_h = ((corner ? (std::max)(16, W / 100) : (std::max)(20, W / 60)) & ~1) * lines;
     const int bar_h = bar ? (std::max)(6, W / 240) & ~1 : 0;
     const int pad = text_h / lines / 3 & ~1;
     // 60 % of the width; more in small videos, where the text has a minimum size.
