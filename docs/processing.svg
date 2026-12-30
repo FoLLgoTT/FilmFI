@@ -13,7 +13,7 @@
 <text class="t" x="430" y="39" text-anchor="middle">Decoder</text>
 <text class="s" x="430" y="56" text-anchor="middle">LAV Video</text>
 <rect class="g" x="20" y="100" width="820" height="116" rx="12"/>
-<text class="l" x="40" y="125" text-anchor="start">For every source frame</text>
+<text class="l" x="40" y="125" text-anchor="start">For every film frame</text>
 <rect class="b" x="40" y="140" width="236" height="58" rx="8"/>
 <text class="t" x="158.0" y="164" text-anchor="middle">Frame into the GPU core</text>
 <text class="s" x="158.0" y="183" text-anchor="middle">as a texture or through memory</text>
@@ -27,7 +27,7 @@
 <path class="a" d="M276 169H309" marker-end="url(#h)"/>
 <path class="a" d="M548 169H581" marker-end="url(#h)"/>
 <rect class="g" x="20" y="248" width="820" height="160" rx="12"/>
-<text class="l" x="40" y="273" text-anchor="start">For every pair of source frames</text>
+<text class="l" x="40" y="273" text-anchor="start">For every pair of film frames</text>
 <rect class="n" x="40" y="288" width="236" height="58" rx="8"/>
 <text class="t" x="158.0" y="312" text-anchor="middle">IFRNet-L: motion</text>
 <text class="s" x="158.0" y="331" text-anchor="middle">motion field and blend mask, once</text>
@@ -50,8 +50,8 @@
 <path class="a" d="M702.0 346V424H430V477" marker-end="url(#h)"/>
 <rect class="k" x="40" y="584" width="183" height="92" rx="8"/>
 <text class="t" x="131.5" y="608" text-anchor="middle">Warp and blend</text>
-<text class="s" x="131.5" y="627" text-anchor="middle">both source frames,</text>
-<text class="s" x="131.5" y="644" text-anchor="middle">moved to time × strength;</text>
+<text class="s" x="131.5" y="627" text-anchor="middle">both film frames,</text>
+<text class="s" x="131.5" y="644" text-anchor="middle">moved as the strength sets;</text>
 <text class="s" x="131.5" y="661" text-anchor="middle">soft borders if very fast</text>
 <rect class="k" x="239" y="584" width="183" height="92" rx="8"/>
 <text class="t" x="330.5" y="608" text-anchor="middle">Last motion continued</text>
@@ -63,8 +63,8 @@
 <text class="s" x="529.5" y="644" text-anchor="middle">interpolated, the others</text>
 <text class="s" x="529.5" y="661" text-anchor="middle">film frames, as set</text>
 <rect class="b" x="637" y="584" width="183" height="92" rx="8"/>
-<text class="t" x="728.5" y="608" text-anchor="middle">Source frame</text>
-<text class="s" x="728.5" y="627" text-anchor="middle">on a source frame, or if</text>
+<text class="t" x="728.5" y="608" text-anchor="middle">Film frame</text>
+<text class="s" x="728.5" y="627" text-anchor="middle">on a film frame, or if</text>
 <text class="s" x="728.5" y="644" text-anchor="middle">no motion is known</text>
 <path class="a" d="M430 538V561"/>
 <path class="a" d="M430 561H131.5V581" marker-end="url(#h)"/>

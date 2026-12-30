@@ -16,13 +16,13 @@ namespace filmfi {
 namespace {
 
 constexpr UINT_PTR kTimer = 1;
-// The strength slider: position 0 = Off, then steps of 5 % up to 20 = Maximum.
-constexpr int kSliderMax = 20;
+// The strength slider: position 0 = Off, 1 = 0 %, then steps of 5 % up to 21 = Maximum.
+constexpr int kStrengthSteps = 20, kSliderMax = kStrengthSteps + 1;
 int SliderPos(Mode mode, double custom) {
-    return mode == Mode::Off ? 0 : std::clamp(static_cast<int>(std::lround(ModeStrength(mode, custom) * kSliderMax)), 1, kSliderMax);
+    return mode == Mode::Off ? 0 : std::clamp(1 + static_cast<int>(std::lround(ModeStrength(mode, custom) * kStrengthSteps)), 1, kSliderMax);
 }
 std::wstring StrengthLabel(int pos) {
-    return pos <= 0 ? L"Off" : pos >= kSliderMax ? L"Maximum" : std::to_wstring(pos * 100 / kSliderMax) + L"%";
+    return pos <= 0 ? L"Off" : pos >= kSliderMax ? L"Maximum" : std::to_wstring((pos - 1) * 100 / kStrengthSteps) + L"%";
 }
 int StrengthSel(HWND dlg) { return static_cast<int>(SendDlgItemMessageW(dlg, IDC_STRENGTH, TBM_GETPOS, 0, 0)); }
 void ShowStrength(HWND dlg) { SetDlgItemTextW(dlg, IDC_STRENGTH_TEXT, StrengthLabel(StrengthSel(dlg)).c_str()); }
@@ -31,15 +31,23 @@ constexpr int kBlendSteps = 10, kBlendMax = 10;
 static_assert(kBlendMotionMax == static_cast<double>(kBlendMax) / kBlendSteps);
 int BlendPos(double v) { return std::clamp(static_cast<int>(std::lround(v * kBlendSteps)), 0, kBlendMax); }
 int BlendSel(HWND dlg) { return static_cast<int>(SendDlgItemMessageW(dlg, IDC_BLEND_MOTION, TBM_GETPOS, 0, 0)); }
-void ShowBlend(HWND dlg) {
+void ShowBlend(HWND dlg, const RatioShares& shares, double step) {
     // Relative to the strength; what comes out of it follows in brackets if it differs.
     const int pos = BlendSel(dlg), strength = StrengthSel(dlg);
     std::wstring text = pos <= 0 ? L"Off" : std::to_wstring(pos * 100 / kBlendSteps) + L"%";
-    if (pos > 0 && strength > 0 && strength < kSliderMax)
-        text += L" (" + std::to_wstring(std::lround(100.0 * pos * strength / (kBlendSteps * kSliderMax))) + L"%)";
-    SetDlgItemTextW(dlg, IDC_BLEND_MOTION_TEXT, text.c_str());
+    if (pos > 0 && strength > 0) {
+        double result = static_cast<double>(pos * (strength - 1)) / (kBlendSteps * kStrengthSteps);
+        // During playback also with the limits for the frames made (SharedStrength).
+        const ShareLevel level = PickShare(shares.Get(step), step);
+        if (step > 0 && step <= 0.5 && !WholeRatio(step, 1.0) && level.share < 1.0 && result > 0) result = SharedStrength(result, level.share, step);
+        const long percent = std::lround(100.0 * result);
+        if (percent != pos * 100 / kBlendSteps) text += L" (" + std::to_wstring(percent) + L"%)";
+    }
+    wchar_t old[32] = L"";
+    GetDlgItemTextW(dlg, IDC_BLEND_MOTION_TEXT, old, 32);
+    if (text != old) SetDlgItemTextW(dlg, IDC_BLEND_MOTION_TEXT, text.c_str());
     const BOOL on = IsDlgButtonChecked(dlg, IDC_FAST_BLEND) == BST_CHECKED;
-    for (const int id : {IDC_BLEND_MOTION, IDC_BLEND_MOTION_TEXT}) EnableWindow(GetDlgItem(dlg, id), on);
+    for (const int id : {IDC_BLEND_MOTION, IDC_BLEND_MOTION_LABEL, IDC_BLEND_MOTION_TEXT}) EnableWindow(GetDlgItem(dlg, id), on);
 }
 const wchar_t* const kResNames[kNetworkResolutionCount] = {
     L"0.5 (UHD: 1920, FHD: 960 wide)",      L"0.4375 (UHD: 1680, FHD: 840 wide)",       L"0.375 (UHD: 1440, FHD: 720 wide)",
@@ -50,6 +58,7 @@ const wchar_t* const kResNamesDouble[kNetworkResolutionCount] = {
     L"0.5 (UHD and FHD: 1920 wide)",        L"0.4375 (UHD and FHD: 1680 wide)",         L"0.375 (UHD and FHD: 1440 wide)",
     L"0.3125 (UHD and FHD: 1200 wide)",     L"0.28125 (UHD and FHD: 1080 wide)",        L"0.25 (UHD and FHD: 960 wide, default)",
     L"0.21875 (UHD and FHD: 840 wide)",     L"0.1875 (UHD and FHD: 720 wide)"};
+const wchar_t* const kSpacingNames[kSpacingCount - 1] = {L"Film rate (default)", L"Half output rate (smoother)"};
 const wchar_t* const kMaxFpsNames[kMaxFpsCount] = {L"60 fps (default)", L"120 fps (fast GPU)", L"144 fps (very fast GPU)"};
 
 int Sel(HWND dlg, int id) { return static_cast<int>(SendDlgItemMessageW(dlg, id, CB_GETCURSEL, 0, 0)); }
@@ -73,7 +82,15 @@ struct Tip {
 const Tip kTips[] = {
     {{IDC_STRENGTH, IDC_STRENGTH_LABEL, IDC_STRENGTH_TEXT},
      L"How smooth motion becomes. Low values keep more of the film's motion, Maximum is fully smooth. "
-     L"Off shows the film frames, evenly blended where the rates need it.\n\nDefault: 60%"},
+     L"0% leaves the least motion that is possible. Off shows only the film frames, evenly blended where the rates need it.\n\nDefault: 60%"},
+    {{IDC_SPACING, IDC_SPACING_LABEL},
+     L"Where the film rate does not fit into the output rate a whole number of times, as with 24 to 60, 25 to 60 or 24 to 50 fps, a reduced "
+     L"strength alone would leave an uneven rhythm such as 3:2 pulldown. This sets the rate whose even judder is left instead. "
+     L"The output always has the full output rate.\n\n"
+     L"Film rate: slow around every film frame, fast between them. Even, and keeps the film's motion. The lowest strengths (below about "
+     L"20% with 24 to 60) have the most judder, in less regular steps.\n"
+     L"Half output rate: every second output frame is fully interpolated. Even and smoother, but fewer original frames. At 0% it is motion at half the output rate.\n\n"
+     L"No effect at Off, at Maximum, where the rates fit (24 to 48 or 120, 25 to 50) and below twice the film rate.\n\nDefault: Film rate"},
     {{IDC_NETWORK_RES, IDC_NETWORK_RES_LABEL},
      L"Size of the picture in which the network looks for motion. The output keeps its full resolution. Higher values keep thin "
      L"objects in front of fast motion intact but cost far more GPU time.\n\n"
@@ -94,14 +111,15 @@ const Tip kTips[] = {
      L"In fast scenes, softens the borders between objects that move differently. This makes flickering hard edges less "
      L"visible.\n\nDefault: on"},
     {{IDC_FAST_BLEND},
-     L"In very fast scenes, where interpolation makes the most errors, only a part of the output frames is made. The others are "
-     L"untouched film frames. The two sliders below set how many are made and how far they move.\n\nDefault: on"},
+     L"In very fast scenes, where interpolation makes the most errors, only a part of the output frames is interpolated. The others are "
+     L"untouched film frames. The two sliders below set how many are interpolated and how far they move.\n\nDefault: on"},
     {{IDC_BLEND_SHARE, IDC_BLEND_SHARE_LABEL, IDC_BLEND_SHARE_TEXT},
-     L"How many of the output frames are made in very fast scenes. Fewer frames mean fewer artifacts, more frames smoother motion.\n\n"
+     L"How many of the output frames are interpolated in very fast scenes. Fewer frames mean fewer artifacts, more frames smoother motion.\n\n"
      L"The levels depend on the film's rate and the output rate, and each ratio of the two keeps its own setting. Can only be set during "
-     L"playback, and only if there is more than one level.\n\nDefault: about the middle"},
+     L"playback, and only if there is more than one level. Where the rates do not fit, as with 24 to 60 fps, the frames are placed as with \"Film rate\", and "
+     L"fewer frames also limit the strength.\n\nDefault: about the middle"},
     {{IDC_BLEND_MOTION, IDC_BLEND_MOTION_LABEL, IDC_BLEND_MOTION_TEXT},
-     L"How far the picture moves in very fast scenes, relative to the strength at the top. The result is shown in brackets. "
+     L"How far the picture moves in very fast scenes, relative to the strength at the top. The result, which \"Interpolated frames\" can limit, is shown in brackets. "
      L"Lower values: fewer artifacts, but less smooth motion. Off: film frames only, evenly blended where the rates need "
      L"it.\n\nDefault: 100%"},
     {{IDC_ADAPTIVE_RES},
@@ -131,7 +149,7 @@ const Tip kTips[] = {
 
 std::wstring EnvOverrides() {
     std::wstring s;
-    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC", L"FILMFI_SOFT_EDGES", L"FILMFI_KEEP_GRAIN", L"FILMFI_BLEND_MOTION", L"FILMFI_BLEND_SHARE"}) {
+    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC", L"FILMFI_SOFT_EDGES", L"FILMFI_KEEP_GRAIN", L"FILMFI_BLEND_MOTION", L"FILMFI_BLEND_SHARE", L"FILMFI_SPACING"}) {
         wchar_t buf[MAX_PATH];
         if (GetEnvironmentVariableW(name, buf, MAX_PATH)) {
             s += s.empty() ? L"Environment variables override these settings: " : L", ";
@@ -187,6 +205,8 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPAGESIZE, 0, 2);
     SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, SliderPos(s.mode, s.custom));
     ShowStrength(m_Dlg);
+    Fill(m_Dlg, IDC_SPACING, kSpacingNames, kSpacingCount - 1, static_cast<int>(s.spacing) - 1);
+    ShowSpacing();
     int res_sel = 0;  // for a value that is not in the list (tests): the default
     for (int i = 0; i < kNetworkResolutionCount; ++i)
         if (std::fabs(kNetworkResolutions[i] - Settings{}.network_res) < 1e-6) res_sel = i;
@@ -209,7 +229,7 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPAGESIZE, 0, 1);
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPOS, TRUE, BlendPos(s.blend_motion));
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_SHARE, TBM_SETPAGESIZE, 0, 1);
-    ShowBlend(m_Dlg);
+    ShowBlend(m_Dlg, shares_, share_step_);
     shares_ = s.blend_shares;
     share_step_ = -1;  // fills the slider
     share_moved_ = false;
@@ -267,8 +287,9 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     // Only if it was moved: a stored value between the steps stays.
     if (const int pos = StrengthSel(m_Dlg); pos != SliderPos(s.mode, s.custom)) {
         s.mode = pos > 0 ? Mode::Custom : Mode::Off;
-        if (pos > 0) s.custom = static_cast<double>(pos) / kSliderMax;
+        if (pos > 0) s.custom = static_cast<double>(pos - 1) / kStrengthSteps;
     }
+    if (const int spacing = Sel(m_Dlg, IDC_SPACING); spacing >= 0) s.spacing = static_cast<Spacing>(spacing + 1);
     const int res = Sel(m_Dlg, IDC_NETWORK_RES);
     if (res >= 0) s.network_res = kNetworkResolutions[res];
     s.double_fhd = IsDlgButtonChecked(m_Dlg, IDC_DOUBLE_FHD) == BST_CHECKED;
@@ -312,7 +333,7 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
             if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_SOFT_EDGES || id == IDC_KEEP_GRAIN || id == IDC_CAMERA || id == IDC_FAST_BLEND || id == IDC_SHOW_KIND || id == IDC_TINT_CUTS ||
                                                                               id == IDC_NATIVE_INPUT || id == IDC_NATIVE_OUTPUT))) {
                 if (id == IDC_FAST_BLEND) {
-                    ShowBlend(hwnd);
+                    ShowBlend(hwnd, shares_, share_step_);
                     ShowShare();
                 }
                 SetDirty();
@@ -329,12 +350,13 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_HSCROLL:
             if (lparam && reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, IDC_STRENGTH)) {
                 ShowStrength(hwnd);
-                ShowBlend(hwnd);
+                ShowSpacing();
+                ShowBlend(hwnd, shares_, share_step_);
                 SetDirty();
                 return TRUE;
             }
             if (lparam && reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, IDC_BLEND_MOTION)) {
-                ShowBlend(hwnd);
+                ShowBlend(hwnd, shares_, share_step_);
                 ShowShare();
                 SetDirty();
                 return TRUE;
@@ -358,6 +380,18 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
             break;
     }
     return CBasePropertyPage::OnReceiveMessage(hwnd, msg, wparam, lparam);
+}
+
+void FilmFIPropertyPage::ShowSpacing() {
+    // Without a video it can be set for the next one.
+    FilmFIStatus st;
+    bool none = false;  // as in PlaceFrame
+    if (status_ && SUCCEEDED(status_->GetStatus(&st)) && st.streaming && st.output_fps > 0) {
+        const double film = st.film_fps > 0 ? st.film_fps : st.source_fps;
+        none = !st.converting || film > 0.5 * st.output_fps || WholeRatio(film, st.output_fps);
+    }
+    const int strength = StrengthSel(m_Dlg);
+    EnableWindow(GetDlgItem(m_Dlg, IDC_SPACING), !none && strength > 0 && strength < kSliderMax);
 }
 
 void FilmFIPropertyPage::ShowShare() {
@@ -387,11 +421,13 @@ void FilmFIPropertyPage::ShowShare() {
     if (text != old) SetDlgItemTextW(m_Dlg, IDC_BLEND_SHARE_TEXT, text.c_str());
     const BOOL on = IsDlgButtonChecked(m_Dlg, IDC_FAST_BLEND) == BST_CHECKED;
     const BOOL moves = on && BlendSel(m_Dlg) > 0;  // else no frame is made
-    EnableWindow(GetDlgItem(m_Dlg, IDC_BLEND_SHARE), moves && last > 0);
-    EnableWindow(GetDlgItem(m_Dlg, IDC_BLEND_SHARE_TEXT), moves);
+    // Nothing to choose with a single level (24 to 48, 25 to 50) or without a video: the whole line is grey.
+    for (const int id : {IDC_BLEND_SHARE, IDC_BLEND_SHARE_LABEL, IDC_BLEND_SHARE_TEXT}) EnableWindow(GetDlgItem(m_Dlg, id), moves && last > 0);
+    ShowBlend(m_Dlg, shares_, share_step_);
 }
 
 void FilmFIPropertyPage::UpdateStatus() {
+    ShowSpacing();
     ShowShare();
     FilmFIStatus st;
     std::wstring text = EnvOverrides();
@@ -432,7 +468,7 @@ void FilmFIPropertyPage::UpdateStatus() {
             text += buf;
         }
         if (!failed && !building) {  // the field has room for one of them
-            swprintf_s(buf, L"GPU: analysis %.1f ms per film frame, made frame %.1f ms, film frame %.1f ms.\n"
+            swprintf_s(buf, L"GPU: analysis %.1f ms, interpolated frame %.1f ms, film frame %.1f ms.\n"
                             L"Input: %s, output: %s.\n",
                        st.ms_push, st.ms_render, st.ms_source, st.native_input ? L"D3D11 native" : L"memory",
                        st.native_output ? L"D3D11 native" : L"memory");

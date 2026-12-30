@@ -695,9 +695,9 @@ Rational FilmFIFilter::ChooseOutputRate(bool* pass_through, const CMediaType* in
         status_.film_fps = 0;
         status_.converting = *pass_through ? 0 : 1;
     }
-    Log("output rate: display %u/%u%s -> %u/%u (%.3f fps), source %.3f fps, %s", refresh.num, refresh.den,
+    Log("output rate: display %u/%u%s -> %u/%u (%.3f fps), source %.3f fps, %s, spacing %d", refresh.num, refresh.den,
         is_forced ? " (FILMFI_TARGET_FPS)" : "", out.num, out.den, out.value(), src_fps,
-        *pass_through ? "pass-through" : "converting");
+        *pass_through ? "pass-through" : "converting", static_cast<int>(settings_.spacing));
     return out;
 }
 
@@ -1038,7 +1038,7 @@ void FilmFIFilter::ResetStream() {
     sched_.Reset();
     interp_.Reset();
     after_cut_ = false;
-    motion_pair_ = motion_before_cut_ = -1;
+    motion_pair_ = motion_before_cut_ = back_pair_ = -1;
     shown_seq_ = UINT64_MAX;
     cadence_.clear();
     cadence_shown_.clear();
@@ -1434,18 +1434,25 @@ void FilmFIFilter::EmitPending(bool final) {
         status_.film_fps = film_fps;
     }
     if (final) interp_.Finish();
+    const bool uneven = !whole && film_step <= 0.5;  // the ratios for Settings::spacing
     while (!pending_.empty() && !Aborted()) {
         PendingPair& e = pending_.front();
         Decision d;
         const bool decided = e.pair >= 0 && interp_.Decided(e.pair, &d);
         if (e.pair >= 0 && !decided && !final && interp_.Ready()) break;  // waits for the look-ahead
         // Very fast motion with all frames made is shown as every other scene, only less strongly, if nothing has to be
-        // blended: at a whole ratio, or at the full strength.
+        // blended: at a whole ratio, at the full strength, or where Settings::spacing places the frames. There a level below "all" is
+        // Spacing::Swing at a strength at which so many film frames are left.
         const bool fast = decided && d.blend && settings_.mode != Mode::Off;
         const ShareLevel level = PickShare(settings_.BlendShare(film_step), film_step);
-        if (fast && FastMotion() > 0 && level.share >= 1.0 && (whole || settings_.blend_motion >= 1.0)) {
+        if (fast && FastMotion() > 0 && level.share >= 1.0 && (whole || uneven || settings_.blend_motion >= 1.0)) {
             d.blend = false;
             d.strength = FastMotion();
+        }
+        const bool swings = fast && FastMotion() > 0 && level.share < 1.0 && uneven;
+        if (swings) {
+            d.blend = false;
+            d.strength = SharedStrength(FastMotion(), level.share, film_step);
         }
         // Debugging: the last film frame of a shot is red as long as it stands.
         interp_.SetTint(settings_.tint_cuts && decided && d.cut);
@@ -1454,6 +1461,9 @@ void FilmFIFilter::EmitPending(bool final) {
             after_cut_ = false;
         }
         const double carry = decided && motion_pair_ >= 0 && motion_pair_ < e.pair && e.pair - motion_pair_ <= Interpolator::kMaxCarry ? motion_strength_ : 0.0;
+        // Also after it, while its last film frame moves on.
+        const bool shared = swings || (uneven && motion_shared_ && carry > 0 && d.strength < 1e-9 && !d.blend);
+        const Spacing spacing = !uneven ? Spacing::Steps : shared ? Spacing::Swing : settings_.spacing;
         bool first = true;  // first output frame of the pair
         for (const OutputSlot& slot : e.slots) {
             if (Aborted()) break;
@@ -1469,38 +1479,50 @@ void FilmFIFilter::EmitPending(bool final) {
                 // residual judder); strength 0 (cut, veto) shows the earlier frame.
                 // Very fast motion and mode off: the film frames, each equally long, the output frame in which
                 // they change blended (BlendWeight; no blend at whole ratios such as 24 -> 120).
-                const double t = slot.phase * d.strength;
+                // At other ratios Settings::spacing can place it differently (PlaceFrame).
                 const bool off = settings_.mode == Mode::Off;
                 const double step = static_cast<double>(slot.stop - slot.start) / static_cast<double>(e.b->start - e.a->start);
                 const bool repeats = whole && slot.step < 0;
+                const double phase = shared ? NearestPhase(slot.phase, film_step) : slot.phase;
+                const double mean = spacing == Spacing::Swing ? film_step : step;
+                const double t = PlaceFrame(spacing, phase, mean, d.strength, slot.odd);
+                const double on = PlaceFrame(spacing, phase, mean, carry, slot.odd);  // the last film frame moving on
+                const double place = d.strength > 0 ? t : on;
+                // Close to a film frame: that one, with Swing from farther away. There by the place in the pattern, as the frames
+                // can lie right on the limit.
+                const bool wide = spacing == Spacing::Swing;
+                const double at = wide ? PlaceFrame(spacing, PatternPhase(phase, film_step), film_step, d.strength > 0 ? d.strength : carry, slot.odd) : place;
+                const double limit = wide ? kSwingNear : kNear;
                 if (d.blend && !off && FastMotion() > 0) {  // standing still, the film frames need the even blend at every level
                     DeliverMovingBlend(slot, e, level, step, whole, original);
-                } else if (motion_shared_ && level.share < 1.0 && carry > 0 && d.strength < 1e-9 && !d.blend && !(d.black && repeat)) {
+                } else if (!uneven && motion_shared_ && level.share < 1.0 && carry > 0 && d.strength < 1e-9 && !d.blend && !(d.black && repeat)) {
                     // As "No usable motion" below, but also here only some of the output frames are made.
                     DeliverMovingOn(slot, e, level, original, d.cut ? L"Continued before cut" : d.jump ? L"Continued: flash or jump" : L"Continued: motion unclear");
+                } else if (at <= -limit && !d.blend && back_pair_ >= 0 && back_pair_ == e.pair - 1) {
+                    DeliverHeld(slot, *e.a, L"Interpolated", back_pair_, std::min(1.0 + place, 1.0 - kNear));
                 } else if (slot.phase <= kExact) {
                     DeliverHeld(slot, *e.a, original);
                 } else if (d.black && repeat) {
                     // Cut to black: nobody sees black start a few milliseconds early, but the picture
                     // standing still before it.
                     DeliverHeld(slot, *e.b, L"Black, early at cut");
-                } else if (d.strength < 1e-9 && !d.blend && slot.phase * carry >= kNear) {
+                } else if (d.strength < 1e-9 && !d.blend && at >= limit) {
                     // No usable motion to the next film frame (cut, flash or jump, veto): the last one goes on until then.
                     DeliverHeld(slot, *e.a, d.cut ? L"Continued before cut" : d.jump ? L"Continued: flash or jump" : L"Continued: motion unclear",
-                                e.pair, 1.0 + slot.phase * carry);
+                                e.pair, 1.0 + on);
                 } else if (d.blend) {
                     const double weight = BlendWeight(slot.phase, step, repeats), w = whole && !off ? Nearer(weight) : weight;
                     const wchar_t* const film = off ? L"Original: mode off" : L"Original: fast scene";
                     if (w < kNearBlend) DeliverHeld(slot, *e.a, film);
                     else if (w > 1.0 - kNearBlend) DeliverHeld(slot, *e.b, film);
                     else DeliverHeld(slot, w < 0.5 ? *e.a : *e.b, off ? L"Blend: mode off" : L"Blend: fast scene", e.pair, w, true);
-                } else if (t < kNear) {
+                } else if (d.strength < 1e-9 || at < limit) {
                     if (d.strength < 1e-9) ++held_back_;
-                    DeliverHeld(slot, *e.a, d.cut ? L"Held before cut" : d.jump ? L"Held: flash or jump" : d.strength < 1e-9 ? L"Held: motion unclear" : original);
-                } else if (t > 1.0 - kNear) {
-                    DeliverHeld(slot, *e.b, L"Original");
+                    DeliverHeld(slot, *e.a, d.cut ? L"Held before cut" : d.jump ? L"Held: flash or jump" : d.strength < 1e-9 ? L"Held: motion unclear" : fast ? L"Original: fast scene" : original);
+                } else if (at > 1.0 - limit) {
+                    DeliverHeld(slot, *e.b, fast ? L"Original: fast scene" : L"Original");
                 } else {
-                    DeliverHeld(slot, t < 0.5 ? *e.a : *e.b, fast ? L"Interpolated: fast scene" : L"Interpolated", e.pair, t);
+                    DeliverHeld(slot, t < 0.5 ? *e.a : *e.b, fast ? L"Interpolated: fast scene" : L"Interpolated", e.pair, std::clamp(t, kNear, 1.0 - kNear));
                 }
             }
         }
@@ -1516,12 +1538,13 @@ void FilmFIFilter::EmitPending(bool final) {
             } else if (d.strength > 0) {
                 motion_pair_ = e.pair;
                 motion_strength_ = d.strength;
-                motion_shared_ = false;
+                motion_shared_ = swings;
             }
             after_cut_ = decided && d.cut;
-            interp_.Done(e.pair);
+            back_pair_ = decided && d.strength > 0 ? e.pair : -1;
+            interp_.Done(uneven ? e.pair - 1 : e.pair);
         } else {
-            motion_pair_ = motion_before_cut_ = -1;  // first frame after a reset of the core: its pairs count from 0 again
+            motion_pair_ = motion_before_cut_ = back_pair_ = -1;  // first frame after a reset of the core: its pairs count from 0 again
         }
         pending_.pop_front();
     }
@@ -1832,6 +1855,9 @@ void FilmFIFilter::TrackCadence(const OutputSlot& slot, wchar_t kind) {
         const double p = std::round(ratio * q);
         if (p >= 1 && p <= 12 && std::fabs(ratio * q / p - 1) < 2e-3) round = static_cast<size_t>(p);
     }
+    // Every second output frame stands differently: an odd number of them repeats only after two rounds.
+    const bool half = settings_.spacing == Spacing::Half && round % 2 && !FilmFramesFit();
+    if (half) round = round <= 6 ? 2 * round : 0;
     if (round != cadence_round_ || slot.discontinuity) {
         cadence_.clear();
         cadence_shown_.clear();
@@ -1845,7 +1871,7 @@ void FilmFIFilter::TrackCadence(const OutputSlot& slot, wchar_t kind) {
         return;
     }
     // A round begins on a film frame's time, if the output frames meet any.
-    const bool on_film = slot.phase <= 1e-3;
+    const bool on_film = slot.phase <= 1e-3 && !(half && slot.odd);
     if (on_film && !cadence_.empty() && !cadence_on_film_) cadence_.clear();
     if (cadence_.empty()) cadence_on_film_ = on_film;
     cadence_ += kind;

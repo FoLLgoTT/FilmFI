@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 550" width="860" height="550" role="img">
-<title>Interpolated frames: which output frames are made at 48, 60, 72 and 120 Hz</title>
+<title>Interpolated frames: which output frames are interpolated at 48, 60, 72 and 120 Hz</title>
 <style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
 .t{font-size:15px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}.l{font-size:13.5px;font-weight:600;fill:#2b666f}.w{font-size:15px;font-weight:600;fill:#a8590f}
 .c{fill:#fff;stroke:#d3dcdd}.g{fill:#eef5f5;stroke:#c3d8da}
@@ -12,9 +12,9 @@
 .a{stroke:#62c274}.h{fill:#62c274}.d{stroke:#e0913c}.i{fill:#e0913c}.o{fill:#4cb3bf}.n{fill:#4d3014;stroke:#e0913c}.r{fill:#17401f;stroke:#62c274}.m{fill:#7fd08e}.wh{fill:#0d1317}.nb{fill:#4d3014;stroke:#e0913c}.bb{fill:#17401f;stroke:#62c274}.bt{fill:#7fd08e}.nt{fill:#f0ad66}.q{stroke:#62c274}.ob{fill:#4cb3bf}}</style>
 <defs><marker id="i" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="i" d="M0 0L8 4L0 8z"/></marker></defs>
 <rect class="c" x=".5" y=".5" width="859" height="549" rx="14"/>
-<text class="l" x="36" y="36">“Interpolated frames”: which output frames are made</text>
-<text class="s" x="36" y="56">Output frames during two film frames, A and B. The numbers show how far a made frame is on the way</text>
-<text class="s" x="36" y="73">from one film frame to the next, in percent, at full strength.</text>
+<text class="l" x="36" y="36">“Interpolated frames”: which output frames are interpolated</text>
+<text class="s" x="36" y="56">Output frames during two film frames, A and B. The numbers show how far an interpolated frame is</text>
+<text class="s" x="36" y="73">on the way from one film frame to the next, in percent, at full strength (60 Hz, 2 of 5: at its limit of 40%).</text>
 <rect class="g" x="20" y="90" width="820" height="48" rx="10"/>
 <text class="t" x="36" y="119">48 Hz</text>
 <text class="t" x="120" y="119">1 of 2</text>
@@ -33,11 +33,11 @@
 <rect class="o" x="333.5" y="152" width="119" height="28" rx="5"/>
 <text class="wh" x="393" y="171" text-anchor="middle">A</text>
 <rect class="nb" x="455.5" y="152" width="119" height="28" rx="5"/>
-<text class="nt" x="515" y="171" text-anchor="middle">50</text>
+<text class="nt" x="515" y="171" text-anchor="middle">69</text>
 <rect class="o" x="577.5" y="152" width="119" height="28" rx="5"/>
 <text class="wh" x="637" y="171" text-anchor="middle">B</text>
 <rect class="nb" x="699.5" y="152" width="119" height="28" rx="5"/>
-<text class="nt" x="759" y="171" text-anchor="middle">50</text>
+<text class="nt" x="759" y="171" text-anchor="middle">31</text>
 <text class="t" x="120" y="207">4 of 5</text>
 <rect class="nb" x="211.5" y="188" width="119" height="28" rx="5"/>
 <text class="nt" x="271" y="207" text-anchor="middle">80</text>

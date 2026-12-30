@@ -40,6 +40,7 @@ int main() {
         const double expected[5] = {0.0, 0.4, 0.8, 0.2, 0.6};
         for (int i = 0; i < 20; ++i)
             EXPECT(std::fabs(slots[i].phase - expected[i % 5]) < 1e-5, "slot %d phase %f", i, slots[i].phase);
+        for (size_t i = 0; i < slots.size(); ++i) EXPECT(slots[i].odd == (i % 2 == 1), "slot %zu odd %d", i, slots[i].odd);
         EXPECT(slots[0].discontinuity && !slots[1].discontinuity, "discontinuity flags");
         for (size_t i = 1; i < slots.size(); ++i) {
             const int64_t d = slots[i].start - slots[i - 1].start;

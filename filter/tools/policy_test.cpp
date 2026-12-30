@@ -238,6 +238,18 @@ int main(int argc, char** argv) {
             }
             for (int i = 0; i < 380; ++i) bad += made[i] != 7;
         }
+        // Uneven ratios: Swing with no more made frames than the level says, at the strength if possible.
+        struct Swing { double source, output, strength, share, want; int made, of; };
+        for (const Swing& c : {Swing{24, 60, 1.0, 0.4, 0.40, 2, 5}, Swing{24, 60, 0.6, 0.4, 0.40, 2, 5}, Swing{24, 60, 0.2, 0.4, 0.2, 2, 5},
+                               Swing{24, 60, 0.05, 0.4, 0.09, 2, 5}, Swing{23.976, 59.94, 1.0, 0.4, 0.40, 2, 5}, Swing{25, 60, 1.0, 25 / 60.0, 0.11, 5, 12}}) {
+            const double step = c.source / c.output, s = SharedStrength(c.strength, c.share, step);
+            int made = 0;
+            for (int i = 0; i < c.of; ++i) {
+                const double x = PlaceFrame(Spacing::Swing, NearestPhase((i + (i % 2 ? 0.02 : -0.02)) / c.of + (i ? 0 : 0.01), step), step, s, false);
+                made += std::fabs(x - std::round(x)) > kSwingNear;
+            }
+            if (std::fabs(s - c.want) > 1e-9 || made != c.made) std::printf("  %g -> %g at %g: strength %.2f, %d made\n", c.source, c.output, c.strength, s, made), ++bad;
+        }
         for (const Ratio& r : ratios) bad += WholeRatio(r.source, r.output) != r.whole;
         // The meter: times rounded to milliseconds, a gap, a seek; output rate, whole or not.
         struct Meter { double fps, output; bool whole; };
@@ -279,6 +291,72 @@ int main(int argc, char** argv) {
         failed += bad ? 1 : 0;
         ++runs;
         std::printf("blend weights: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
+    }
+    // Places of the intermediate frames (PlaceFrame).
+    {
+        int bad = 0;
+        // Steps between the output frames over four film frames, in film frames.
+        const auto steps = [](Spacing spacing, double step, double strength, double off = 0) {
+            std::vector<double> d;
+            double last = 0;
+            for (int k = 0; k * step < 4 - 1e-9; ++k) {
+                const double at = k * step + off, film = std::floor(at + 1e-9), x = film + PlaceFrame(spacing, std::max(0.0, at - film), step, strength, k & 1);
+                if (k) d.push_back(x - last);
+                last = x;
+            }
+            return d;
+        };
+        const auto differs = [&](Spacing spacing, const std::vector<double>& want, double strength = 0.5) {
+            const std::vector<double> d = steps(spacing, 0.4, strength);
+            int n = 0;
+            for (size_t i = 0; i < want.size(); ++i) n += std::fabs(d[i] - want[i]) > 0.005;
+            return n;
+        };
+        bad += differs(Spacing::Steps, {0.2, 0.2, 0.7, 0.2, 0.7});
+        bad += differs(Spacing::Swing, {0.3236, 0.6, 0.1528, 0.6, 0.3236});
+        bad += differs(Spacing::Half, {0.2, 0.6, 0.2, 0.6});
+        // Strength 0 of the slider.
+        const double least = ModeStrength(Mode::Custom, 0.0);
+        bad += !(least > 0) + (ModeStrength(Mode::Off, 0.5) != 0.0);
+        bad += differs(Spacing::Steps, {0.0, 0.0, 1.0, 0.0, 1.0}, least);
+        bad += differs(Spacing::Swing, {0.2764, 0.7236, 0.0, 0.7236, 0.2764}, 1 - std::cos(0.2 * 3.14159265358979));  // the most without a shift
+        bad += differs(Spacing::Swing, {0.0, 0.8944, 0.0, 0.5528, 0.5528}, least);
+        bad += differs(Spacing::Half, {0.0, 0.8, 0.0, 0.8}, least);
+        // Not backwards either while the output frames drift away from the pattern (beside the limit of PatternPhase).
+        for (const double r : {0.4, 25 / 60.0, 24 / 50.0, 24 / 144.5})
+            for (int s = 0; s <= 20; ++s)
+                for (int i = 0; i < 200; ++i)
+                    for (const double d : steps(Spacing::Swing, r, ModeStrength(Mode::Custom, s / 20.0), i / 200.0 + 0.0013)) bad += d < -1e-3;
+        // No jump from one strength to the next, nor between two times.
+        for (const double r : {0.4, 25 / 60.0, 24 / 50.0})
+            for (int s = 0; s < 1000; ++s)
+                for (int i = 0; i < 60; ++i)
+                    bad += std::fabs(PlaceFrame(Spacing::Swing, i / 60.0, r, s / 1000.0 + 1e-6, false) - PlaceFrame(Spacing::Swing, i / 60.0, r, (s + 1) / 1000.0, false)) > 0.045;  // 0.02 of it from PatternPhase
+        for (const double step : {0.4, 24 / 50.0, 25 / 60.0, 24 / 144.5, 24 / 100.0}) {
+            for (int s = 0; s <= 20; ++s) {
+                const double strength = ModeStrength(Mode::Custom, s / 20.0);
+                for (const Spacing spacing : {Spacing::Steps, Spacing::Swing, Spacing::Half}) {
+                    for (const double d : steps(spacing, step, strength)) bad += d < -1e-9;  // never backwards
+                    for (int i = 0; i < 100; ++i) {
+                        const double phase = i / 100.0;
+                        for (const bool odd : {false, true}) {
+                            const double x = PlaceFrame(spacing, phase, step, strength, odd);
+                            bad += x > 1.0 || x < (spacing == Spacing::Half && odd ? -step : spacing == Spacing::Swing ? (s < 4 ? -0.12 : -0.03) : 0.0);
+                            if (s == 20) bad += std::fabs(x - phase) > 1e-9;  // full strength: all the same
+                        }
+                    }
+                }
+            }
+        }
+        for (const Spacing spacing : {Spacing::Steps, Spacing::Swing, Spacing::Half}) bad += PlaceFrame(spacing, 0.4, 0.4, 0.0, true) != 0.0;
+        // The phase in the pattern: with times rounded to milliseconds, and as it is where there is none.
+        for (const auto& [step, n] : {std::pair{0.4, 5}, {0.2, 5}, {0.5, 2}, {25 / 60.0, 12}, {24 / 50.0, 25}, {23.976 / 59.94, 5}})
+            for (int i = 0; i < n; ++i)
+                for (const double off : {-0.012, 0.0, 0.012})
+                    if (i + off >= 0) bad += std::fabs(PatternPhase(static_cast<double>(i) / n + off, step) - static_cast<double>(i) / n) > 1e-9;
+        bad += PatternPhase(0.31, 0.4) != 0.31 || PatternPhase(0.99, 0.4) != 0.99 || PatternPhase(0.3, 24 / 144.5) != 0.3;
+        if (bad) ++failed;
+        std::printf("places of the intermediate frames: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
     }
     std::printf("%s (%d runs)\n", failed || !runs ? "FAIL" : "PASS", runs);
     return failed || !runs ? 1 : 0;

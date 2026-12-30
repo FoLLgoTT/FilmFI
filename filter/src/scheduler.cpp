@@ -162,7 +162,7 @@ bool Scheduler::Push(int64_t t, std::vector<OutputSlot>& out) {
     if (t - prev_t_ > kMaxGap) {
         // Show the previous frame once, then restart the grid at the new frame.
         const int64_t due = Due(k_, shift_);
-        out.push_back({due, due + period(), 0.0, first_out_, film_offset(), Step()});
+        out.push_back({due, due + period(), 0.0, first_out_, film_offset(), (k_ & 1) != 0, Step()});
         first_out_ = false;
         t0_ = t;
         k_ = 0;
@@ -175,8 +175,9 @@ bool Scheduler::Push(int64_t t, std::vector<OutputSlot>& out) {
         const double phase = film <= prev_t_ + snap ? 0.0 : static_cast<double>(film - prev_t_) / static_cast<double>(t - prev_t_);
         const int64_t due = Due(k_, shift_);
         const double offset = film_offset(), step = Step();
+        const bool odd = (k_ & 1) != 0;
         Advance();
-        out.push_back({due, Due(k_, shift_), phase, first_out_, offset, step});
+        out.push_back({due, Due(k_, shift_), phase, first_out_, offset, odd, step});
         first_out_ = false;
     }
     prev_t_ = t;
@@ -192,8 +193,9 @@ void Scheduler::Finish(int64_t end, std::vector<OutputSlot>& out) {
         while (Due(k_, film_shift_) < end) {
             const int64_t due = Due(k_, shift_);
             const double offset = film_offset(), step = Step();
+            const bool odd = (k_ & 1) != 0;
             Advance();
-            out.push_back({due, Due(k_, shift_), 0.0, first_out_, offset, step});
+            out.push_back({due, Due(k_, shift_), 0.0, first_out_, offset, odd, step});
             first_out_ = false;
         }
     }

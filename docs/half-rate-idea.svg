@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 580" width="860" height="580" role="img">
+<title>The idea behind the base rate “Half output rate”: the distance from even motion has 30 Hz only, at every strength</title>
+<style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
+.t{font-size:15px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}.l{font-size:13.5px;font-weight:600;fill:#2b666f}.w{font-size:15px;font-weight:600;fill:#a8590f}
+.c{fill:#fff;stroke:#d3dcdd}.g{fill:#eef5f5;stroke:#c3d8da}
+.f{fill:none;stroke:#9ab6ba;stroke-width:2}.v{fill:none;stroke:#9ab6ba;stroke-dasharray:4 4}.e{fill:none;stroke:#9ab6ba}
+.a{fill:none;stroke:#3a9a4c;stroke-width:2}.h{fill:#3a9a4c}.d{fill:none;stroke:#dd8a35;stroke-width:2}.i{fill:#dd8a35}
+.o{fill:#2f8791}.n{fill:#ffe9d1;stroke:#dd8a35;stroke-width:3}.r{fill:#dcf2df;stroke:#3a9a4c;stroke-width:3}.m{font-size:15px;font-weight:600;fill:#25743a}
+.p{fill:none;stroke:#dd8a35;stroke-width:2.5}.q{fill:none;stroke:#2f8791;stroke-width:2.5}.b{fill:#dd8a35}.k{fill:none;stroke:#9ab6ba;stroke-width:1.5;stroke-dasharray:4 3}.n{stroke-width:2.5!important}
+@media (prefers-color-scheme:dark){.t{fill:#eef5f5}.s{fill:#b3c5c8}.l{fill:#7cc3cb}.w{fill:#f0ad66}
+.c{fill:#0d1317;stroke:#26343a}.g{fill:#12222a;stroke:#24424b}.v,.e,.f{stroke:#456a74}
+.p{stroke:#e0913c}.q{stroke:#4cb3bf}.b{fill:#e0913c}.k{stroke:#456a74}.a{stroke:#62c274}.h{fill:#62c274}.d{stroke:#e0913c}.i{fill:#e0913c}.o{fill:#4cb3bf}.n{fill:#4d3014;stroke:#e0913c}.r{fill:#17401f;stroke:#62c274}.m{fill:#7fd08e}}</style>
+<defs><marker id="h" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="h" d="M0 0L8 4L0 8z"/></marker>
+<marker id="i" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="i" d="M0 0L8 4L0 8z"/></marker></defs>
+<rect class="c" x=".5" y=".5" width="859" height="579" rx="14"/>
+<text class="l" x="36" y="36">24 fps → 60 Hz with “Half output rate”: only one frequency is left</text>
+<text class="t" x="36" y="64">Distance from even motion</text>
+<text class="t" x="560" y="64">Frequencies in it</text>
+<rect class="g" x="20" y="78" width="820" height="212" rx="10"/>
+<text class="w" x="36" y="103">Strength 50%</text>
+<text class="s" x="36" y="121">every second frame lies on the even motion, the others stay behind</text>
+<path class="v" d="M56 136V260"/>
+<text class="s" x="56" y="277" text-anchor="middle">A</text>
+<path class="v" d="M160 136V260"/>
+<text class="s" x="160" y="277" text-anchor="middle">B</text>
+<path class="v" d="M264 136V260"/>
+<text class="s" x="264" y="277" text-anchor="middle">C</text>
+<path class="v" d="M368 136V260"/>
+<text class="s" x="368" y="277" text-anchor="middle">D</text>
+<path class="v" d="M472 136V260"/>
+<text class="s" x="472" y="277" text-anchor="middle">E</text>
+<path class="f" d="M56 160H472"/>
+<path class="q" d="M56.0 160.0L58.6 160.3L61.2 161.4L63.8 163.0L66.4 165.3L69.0 168.0L71.6 171.1L74.2 174.5L76.8 178.0L79.4 181.5L82.0 184.9L84.6 188.0L87.2 190.7L89.8 193.0L92.4 194.6L95.0 195.7L97.6 196.0L100.2 195.7L102.8 194.6L105.4 193.0L108.0 190.7L110.6 188.0L113.2 184.9L115.8 181.5L118.4 178.0L121.0 174.5L123.6 171.1L126.2 168.0L128.8 165.3L131.4 163.0L134.0 161.4L136.6 160.3L139.2 160.0L141.8 160.3L144.4 161.4L147.0 163.0L149.6 165.3L152.2 168.0L154.8 171.1L157.4 174.5L160.0 178.0L162.6 181.5L165.2 184.9L167.8 188.0L170.4 190.7L173.0 193.0L175.6 194.6L178.2 195.7L180.8 196.0L183.4 195.7L186.0 194.6L188.6 193.0L191.2 190.7L193.8 188.0L196.4 184.9L199.0 181.5L201.6 178.0L204.2 174.5L206.8 171.1L209.4 168.0L212.0 165.3L214.6 163.0L217.2 161.4L219.8 160.3L222.4 160.0L225.0 160.3L227.6 161.4L230.2 163.0L232.8 165.3L235.4 168.0L238.0 171.1L240.6 174.5L243.2 178.0L245.8 181.5L248.4 184.9L251.0 188.0L253.6 190.7L256.2 193.0L258.8 194.6L261.4 195.7L264.0 196.0L266.6 195.7L269.2 194.6L271.8 193.0L274.4 190.7L277.0 188.0L279.6 184.9L282.2 181.5L284.8 178.0L287.4 174.5L290.0 171.1L292.6 168.0L295.2 165.3L297.8 163.0L300.4 161.4L303.0 160.3L305.6 160.0L308.2 160.3L310.8 161.4L313.4 163.0L316.0 165.3L318.6 168.0L321.2 171.1L323.8 174.5L326.4 178.0L329.0 181.5L331.6 184.9L334.2 188.0L336.8 190.7L339.4 193.0L342.0 194.6L344.6 195.7L347.2 196.0L349.8 195.7L352.4 194.6L355.0 193.0L357.6 190.7L360.2 188.0L362.8 184.9L365.4 181.5L368.0 178.0L370.6 174.5L373.2 171.1L375.8 168.0L378.4 165.3L381.0 163.0L383.6 161.4L386.2 160.3L388.8 160.0L391.4 160.3L394.0 161.4L396.6 163.0L399.2 165.3L401.8 168.0L404.4 171.1L407.0 174.5L409.6 178.0L412.2 181.5L414.8 184.9L417.4 188.0L420.0 190.7L422.6 193.0L425.2 194.6L427.8 195.7L430.4 196.0L433.0 195.7L435.6 194.6L438.2 193.0L440.8 190.7L443.4 188.0L446.0 184.9L448.6 181.5L451.2 178.0L453.8 174.5L456.4 171.1L459.0 168.0L461.6 165.3L464.2 163.0L466.8 161.4L469.4 160.3L472.0 160.0"/>
+<circle class="o" cx="56.0" cy="160.0" r="5"/>
+<circle class="n" cx="97.6" cy="196.0" r="5"/>
+<circle class="o" cx="139.2" cy="160.0" r="5"/>
+<circle class="n" cx="180.8" cy="196.0" r="5"/>
+<circle class="o" cx="222.4" cy="160.0" r="5"/>
+<circle class="n" cx="264.0" cy="196.0" r="5"/>
+<circle class="o" cx="305.6" cy="160.0" r="5"/>
+<circle class="n" cx="347.2" cy="196.0" r="5"/>
+<circle class="o" cx="388.8" cy="160.0" r="5"/>
+<circle class="n" cx="430.4" cy="196.0" r="5"/>
+<circle class="o" cx="472.0" cy="160.0" r="5"/>
+<path class="f" d="M568 260H826"/><path class="v" d="M697 136V260"/>
+<text class="s" x="619.6" y="277" text-anchor="middle">12 Hz</text>
+<text class="s" x="697" y="277" text-anchor="middle">30 Hz</text>
+<text class="s" x="774.4" y="277" text-anchor="middle">48 Hz</text>
+<text class="s" x="703" y="146">30 Hz: limit at 60 Hz</text>
+<rect class="o" x="688" y="218.0" width="18" height="42.0"/>
+<rect class="g" x="20" y="302" width="820" height="212" rx="10"/>
+<text class="w" x="36" y="327">Strength 0%</text>
+<text class="s" x="36" y="345">each picture is shown twice: plain 30 fps</text>
+<path class="v" d="M56 360V484"/>
+<text class="s" x="56" y="501" text-anchor="middle">A</text>
+<path class="v" d="M160 360V484"/>
+<text class="s" x="160" y="501" text-anchor="middle">B</text>
+<path class="v" d="M264 360V484"/>
+<text class="s" x="264" y="501" text-anchor="middle">C</text>
+<path class="v" d="M368 360V484"/>
+<text class="s" x="368" y="501" text-anchor="middle">D</text>
+<path class="v" d="M472 360V484"/>
+<text class="s" x="472" y="501" text-anchor="middle">E</text>
+<path class="f" d="M56 384H472"/>
+<path class="q" d="M56.0 384.0L58.6 384.7L61.2 386.7L63.8 390.1L66.4 394.5L69.0 400.0L71.6 406.2L74.2 413.0L76.8 420.0L79.4 427.0L82.0 433.8L84.6 440.0L87.2 445.5L89.8 449.9L92.4 453.3L95.0 455.3L97.6 456.0L100.2 455.3L102.8 453.3L105.4 449.9L108.0 445.5L110.6 440.0L113.2 433.8L115.8 427.0L118.4 420.0L121.0 413.0L123.6 406.2L126.2 400.0L128.8 394.5L131.4 390.1L134.0 386.7L136.6 384.7L139.2 384.0L141.8 384.7L144.4 386.7L147.0 390.1L149.6 394.5L152.2 400.0L154.8 406.2L157.4 413.0L160.0 420.0L162.6 427.0L165.2 433.8L167.8 440.0L170.4 445.5L173.0 449.9L175.6 453.3L178.2 455.3L180.8 456.0L183.4 455.3L186.0 453.3L188.6 449.9L191.2 445.5L193.8 440.0L196.4 433.8L199.0 427.0L201.6 420.0L204.2 413.0L206.8 406.2L209.4 400.0L212.0 394.5L214.6 390.1L217.2 386.7L219.8 384.7L222.4 384.0L225.0 384.7L227.6 386.7L230.2 390.1L232.8 394.5L235.4 400.0L238.0 406.2L240.6 413.0L243.2 420.0L245.8 427.0L248.4 433.8L251.0 440.0L253.6 445.5L256.2 449.9L258.8 453.3L261.4 455.3L264.0 456.0L266.6 455.3L269.2 453.3L271.8 449.9L274.4 445.5L277.0 440.0L279.6 433.8L282.2 427.0L284.8 420.0L287.4 413.0L290.0 406.2L292.6 400.0L295.2 394.5L297.8 390.1L300.4 386.7L303.0 384.7L305.6 384.0L308.2 384.7L310.8 386.7L313.4 390.1L316.0 394.5L318.6 400.0L321.2 406.2L323.8 413.0L326.4 420.0L329.0 427.0L331.6 433.8L334.2 440.0L336.8 445.5L339.4 449.9L342.0 453.3L344.6 455.3L347.2 456.0L349.8 455.3L352.4 453.3L355.0 449.9L357.6 445.5L360.2 440.0L362.8 433.8L365.4 427.0L368.0 420.0L370.6 413.0L373.2 406.2L375.8 400.0L378.4 394.5L381.0 390.1L383.6 386.7L386.2 384.7L388.8 384.0L391.4 384.7L394.0 386.7L396.6 390.1L399.2 394.5L401.8 400.0L404.4 406.2L407.0 413.0L409.6 420.0L412.2 427.0L414.8 433.8L417.4 440.0L420.0 445.5L422.6 449.9L425.2 453.3L427.8 455.3L430.4 456.0L433.0 455.3L435.6 453.3L438.2 449.9L440.8 445.5L443.4 440.0L446.0 433.8L448.6 427.0L451.2 420.0L453.8 413.0L456.4 406.2L459.0 400.0L461.6 394.5L464.2 390.1L466.8 386.7L469.4 384.7L472.0 384.0"/>
+<circle class="o" cx="56.0" cy="384.0" r="5"/>
+<circle class="n" cx="97.6" cy="456.0" r="5"/>
+<circle class="o" cx="139.2" cy="384.0" r="5"/>
+<circle class="n" cx="180.8" cy="456.0" r="5"/>
+<circle class="o" cx="222.4" cy="384.0" r="5"/>
+<circle class="n" cx="264.0" cy="456.0" r="5"/>
+<circle class="o" cx="305.6" cy="384.0" r="5"/>
+<circle class="n" cx="347.2" cy="456.0" r="5"/>
+<circle class="o" cx="388.8" cy="384.0" r="5"/>
+<circle class="n" cx="430.4" cy="456.0" r="5"/>
+<circle class="o" cx="472.0" cy="384.0" r="5"/>
+<path class="f" d="M568 484H826"/><path class="v" d="M697 360V484"/>
+<text class="s" x="619.6" y="501" text-anchor="middle">12 Hz</text>
+<text class="s" x="697" y="501" text-anchor="middle">30 Hz</text>
+<text class="s" x="774.4" y="501" text-anchor="middle">48 Hz</text>
+<text class="s" x="703" y="370">30 Hz: limit at 60 Hz</text>
+<rect class="o" x="688" y="400.0" width="18" height="84.0"/>
+<path class="e" d="M20 530H840"/>
+<circle class="o" cx="42" cy="554" r="5"/>
+<text class="s" x="56" y="558">Fully interpolated; A to E: film frames</text>
+<circle class="n" cx="332" cy="554" r="5"/>
+<text class="s" x="346" y="558">Frame between them, set by the strength</text>
+<rect class="o" x="620" y="546" width="16" height="16"/>
+<text class="s" x="644" y="558">Even judder, no 12 Hz</text>
+</svg>

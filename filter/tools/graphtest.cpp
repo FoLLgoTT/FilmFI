@@ -13,12 +13,17 @@
 //       rate is a multiple of the source rate.
 //
 // --mode sets FILMFI_MODE (off, 1-5, custom) for every command; rate defaults to 5. The debugging switches
-// (FILMFI_SHOW_KIND, FILMFI_TINT_CUTS) are off unless their variables are set; madvr uses the stored ones.
+// (FILMFI_SHOW_KIND, FILMFI_TINT_CUTS) are off unless their variables are set; play and madvr use the stored ones.
+//   filmfi_graphtest half <file of 24 or 23.976 fps> [--start s] [--frames n]
+//       Spacing::Half: every output frame at 60 fps and strength 50 % is the picture at its place in the output at 120 fps and
+//       full strength: the even ones bit for bit, the odd ones (their place differs by the rounding of the film's times) closer to it than to
+//       the ones before and after. An odd one right after a cut would differ: it shows the new shot already.
 //   filmfi_graphtest seek <file> [--start s] [--fps r]
 //       Seeks while running and cycles stop/run; checks that nothing hangs and the output
 //       restarts at the new position.
-//   filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|r] [--renderer ax] [--audio]
-//       Plays into madVR in a window so the OSD (Ctrl+J) can be checked by eye. The output rate
+//   filmfi_graphtest play <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|r] [--audio] [--shot bmp]
+//   filmfi_graphtest madvr <file> [the same] [--renderer ax]
+//       Plays into FrankyRenderer (play) or madVR in a window so the picture can be checked by eye. The output rate
 //       follows the display unless --fps forces one. --fullscreen covers the primary display.
 //       Prints the renderer's drawn and dropped frames.
 //
@@ -54,6 +59,8 @@ DEFINE_GUID(CLSID_LAVVideo, 0xee30215d, 0x164f, 0x4a92, 0xa4, 0xeb, 0x9d, 0x4c, 
 DEFINE_GUID(CLSID_madVR, 0xe1a8b82a, 0x32ce, 0x4b0d, 0xbe, 0x0d, 0xaa, 0x68, 0xc7, 0x72, 0xe4, 0x23);
 // {71F080AA-8661-4093-B15E-4F6903E77D0A}
 DEFINE_GUID(CLSID_MPCVR, 0x71f080aa, 0x8661, 0x4093, 0xb1, 0x5e, 0x4f, 0x69, 0x03, 0xe7, 0x7d, 0x0a);
+// {B864E92A-1BDF-4DA1-9004-CBF467DF239A}
+DEFINE_GUID(CLSID_FrankyRenderer, 0xb864e92a, 0x1bdf, 0x4da1, 0x90, 0x04, 0xcb, 0xf4, 0x67, 0xdf, 0x23, 0x9a);
 
 // BaseClasses expects these when linked into an executable.
 CFactoryTemplate g_Templates[1] = {};
@@ -79,6 +86,7 @@ struct ComPtr {
     operator T*() const { return p; }
 };
 
+bool g_samples = false;     // FrameRecord::luma
 bool g_checksums = true;  // off in the speed test: the byte-wise CRC of a 4K frame takes ~30 ms
 
 uint32_t Crc32(const BYTE* data, size_t n, uint32_t crc) {
@@ -142,6 +150,7 @@ struct FrameRecord {
     bool time_valid = false;
     DWORD flags = 0;  // sync point, discontinuity
     uint32_t crc = 0;
+    std::vector<uint8_t> luma;  // every eighth pixel of every eighth row, if g_samples
     // side data: size and checksum per type (0 = absent)
     size_t hdr = 0, cll = 0, hdr10p = 0, dovi_rpu = 0, dovi_meta = 0;
     uint32_t side_crc = 0;
@@ -351,6 +360,9 @@ public:
             for (int y = 0; y < visible_h_ / 2; ++y) crc = Crc32(uv + static_cast<size_t>(y) * fmt_.stride, row, crc);
         }
         r.crc = crc;
+        if (g_samples)
+            for (int y = 4; y < visible_h_; y += 8)
+                for (int x = 4; x < visible_w_; x += 8) r.luma.push_back(p[static_cast<size_t>(y) * fmt_.stride + (x + 1) * fmt_.bytes_per_px - 1]);
         // GRAPHTEST_DUMP=<dir>: writes output frames 20-24 as raw files (visible area, Y then CbCr).
         // GRAPHTEST_DUMP_RANGE=first,count changes the frames; GRAPHTEST_DUMP_Y8=1 writes only the
         // luma plane as 8 bit (for long motion measurements).
@@ -730,6 +742,10 @@ int RateTest(const Options& o) {
             res.info.avg_time, period, res.frames.size());
     if (res.info.avg_time < period - 1 || res.info.avg_time > period + 1) fail(L"AvgTimePerFrame", 0);
     if (static_cast<int>(res.frames.size()) < expected) fail(L"too few output frames", res.frames.size());
+    // Spacing::Half: every second output frame lies before its time, so it can miss the film frame at its time and show the next one.
+    const filmfi::Settings set = filmfi::Settings::Load();
+    const bool half = set.spacing == filmfi::Spacing::Half && set.mode != filmfi::Mode::Off && filmfi::ModeStrength(set.mode, set.custom) < 1.0 &&
+                      !filmfi::WholeRatio(src_fps, out.value());
     size_t n = 0, repeats = 0, with_side = 0, interpolated = 0, between = 0, as_source = 0;
     std::wstring cadence;
     for (size_t i = 0; i < res.frames.size(); ++i) {
@@ -751,7 +767,7 @@ int RateTest(const Options& o) {
         // carry the side data of one of the two.
         const FrameRecord &a = ref.frames[n], &b = ref.frames[n + 1];
         if (f.start - a.start <= 10'000) {
-            if (f.crc != a.crc) fail(L"shows the wrong source frame", i);
+            if (f.crc != a.crc && !(half && i % 2)) fail(L"shows the wrong source frame", i);
         } else if (phase < 0.05 || phase > 0.95) {
             // Close to a source frame: that frame or an intermediate one.
         } else {
@@ -771,12 +787,12 @@ int RateTest(const Options& o) {
     }
     // = the pair's earlier source frame, > the later one, * new picture (interpolated or blended), | next pair.
     const bool off = o.filmfi_mode == L"off";
-    if (fast_blend || off) wprintf(L"  cadence %s\n", cadence.c_str());
+    wprintf(L"  cadence %s\n", cadence.c_str());
     wprintf(L"  %zu of %zu output frames lie between source frames: %zu interpolated, %zu show a source frame "
             L"(cuts, failed pairs; mode %s); %zu repeat the previous output frame; HDR side data on %zu\n",
             between, res.frames.size(), interpolated, as_source, o.filmfi_mode.c_str(), repeats, with_side);
     // Every mode except off interpolates every shot (fixed strength); only cuts and failed pairs show a source frame.
-    if (o.filmfi_mode != L"off" && !fast_blend && between && interpolated * 10 < between * 9) fail(L"less than 90 % interpolated", 0);
+    if (o.filmfi_mode != L"off" && !fast_blend && !half && filmfi::ModeStrength(set.mode, set.custom) > 0.41 && between && interpolated * 10 < between * 9) fail(L"less than 90 % interpolated", 0);
     if (off) {
         filmfi::FrameRateMeter meter;  // as the filter: the header's rate can be wrong
         for (const FrameRecord& f : ref.frames) meter.Push(f.start);
@@ -789,6 +805,51 @@ int RateTest(const Options& o) {
     }
     wprintf(errors ? L"RESULT: %d errors\n" : L"RESULT: ok (%d errors)\n", errors);
     return errors ? 1 : 0;
+}
+
+// Spacing::Half against the output at twice the rate and full strength, which has a picture at every place it uses.
+int HalfTest(const Options& o) {
+    SetEnvironmentVariableW(L"FILMFI_WAIT_ENGINES", L"1");
+    // What depends on the pictures made before, or on the strength.
+    for (const wchar_t* name : {L"FILMFI_FAST_BLEND", L"FILMFI_KEEP_GRAIN"}) SetEnvironmentVariableW(name, L"0");
+    SetEnvironmentVariableW(L"FILMFI_MAX_FPS", L"120");
+    SetEnvironmentVariableW(L"FILMFI_MODE", L"custom");
+    const auto run = [&](const wchar_t* fps, const wchar_t* strength, const wchar_t* spacing, int frames) {
+        SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", fps);
+        SetEnvironmentVariableW(L"FILMFI_CUSTOM", strength);
+        SetEnvironmentVariableW(L"FILMFI_SPACING", spacing);
+        Options x = o;
+        x.frames = frames;
+        return RunToSink(x, true).frames;
+    };
+    g_samples = true;
+    const auto full = run(L"119.88", L"1", L"0", o.frames * 5), half = run(L"59.94", L"0.5", L"2", o.frames * 5 / 2);
+    const auto diff = [](const FrameRecord& a, const FrameRecord& b) {
+        double sum = 0;
+        for (size_t i = 0; i < a.luma.size() && i < b.luma.size(); ++i) sum += std::abs(a.luma[i] - b.luma[i]);
+        return sum / std::max<size_t>(1, a.luma.size());
+    };
+    double off = 0, next = 0;
+    size_t wrong = 0, compared = 0, same = 0;
+    for (size_t k = 0; k < half.size(); ++k) {
+        const size_t at = 2 * k - k % 2;  // 0.4 film frames each, the odd ones 0.2 earlier
+        if (at >= full.size()) break;
+        ++compared;
+        bool ok = half[k].crc == full[at].crc;
+        if (!ok && k % 2 && at + 1 < full.size()) {
+            const double here = diff(half[k], full[at]), around = std::min(diff(half[k], full[at - 1]), diff(half[k], full[at + 1]));
+            ok = here < 0.5 * around;
+            off += here;
+            next += around;
+            if (!ok) wprintf(L"  output %zu: %.2f / 255 off, %.2f from the nearest neighbour\n", k, here, around);
+        }
+        if (!ok && ++wrong <= 10) wprintf(L"  output %zu is not the picture at %.1f film frames\n", k, at * 0.2);
+        if (k && half[k].crc == half[k - 1].crc) ++same;
+    }
+    const bool ok = compared >= static_cast<size_t>(o.frames) && !wrong;
+    wprintf(L"  odd ones: %.3f / 255 off their place, %.3f off its neighbours (mean)\n", 2 * off / std::max<size_t>(1, compared), 2 * next / std::max<size_t>(1, compared));
+    wprintf(L"  %zu output frames compared, %zu differ, %zu repeat the one before\nRESULT: %s\n", compared, wrong, same, ok ? L"ok" : L"FAILED");
+    return ok ? 0 : 1;
 }
 
 // Seeking while running, stop/run cycles: no hang, output restarts at the new position.
@@ -1257,25 +1318,27 @@ void AddAudio(const Options& o, Graph& g) {
     CHECK(g.graph->ConnectDirect(out, play, nullptr));
 }
 
-int PlayMadVR(const Options& o) {
+int Play(const Options& o) {
+    const bool franky = o.renderer.empty() && o.mode == L"play", madvr = o.renderer.empty() && !franky;
     if (!o.fps.empty() && o.fps != L"display") SetEnvironmentVariableW(L"FILMFI_TARGET_FPS", o.fps.c_str());
-    ComPtr<IBaseFilter> madvr;
+    ComPtr<IBaseFilter> renderer;
     if (o.renderer.empty()) {
-        CHECK(CoCreateInstance(CLSID_madVR, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, reinterpret_cast<void**>(&madvr)));
+        CHECK(CoCreateInstance(franky ? CLSID_FrankyRenderer : CLSID_madVR, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter,
+                               reinterpret_cast<void**>(&renderer)));
     } else {  // from the file, as MPC-HC does: it need not be registered
         const HMODULE dll = LoadLibraryExW(o.renderer.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         const auto get = dll ? reinterpret_cast<LPFNGETCLASSOBJECT>(GetProcAddress(dll, "DllGetClassObject")) : nullptr;
         if (!get) throw std::runtime_error("the renderer cannot be loaded");
         ComPtr<IClassFactory> factory;
         CHECK(get(CLSID_MPCVR, IID_IClassFactory, reinterpret_cast<void**>(&factory)));
-        CHECK(factory->CreateInstance(nullptr, IID_IBaseFilter, reinterpret_cast<void**>(&madvr)));
+        CHECK(factory->CreateInstance(nullptr, IID_IBaseFilter, reinterpret_cast<void**>(&renderer)));
     }
     Graph g;
-    BuildChain(o, g, madvr, !o.without);
+    BuildChain(o, g, renderer, !o.without);
     if (o.audio) AddAudio(o, g);
     ComPtr<IVideoWindow> vw;
     if (SUCCEEDED(g.graph->QueryInterface(IID_IVideoWindow, reinterpret_cast<void**>(&vw)))) {
-        vw->put_Caption(const_cast<BSTR>(o.without ? L"graphtest: LAV -> madVR" : L"graphtest: LAV -> FilmFI -> madVR"));
+        vw->put_Caption(const_cast<BSTR>(o.without ? L"graphtest: LAV -> renderer" : L"graphtest: LAV -> FilmFI -> renderer"));
         if (o.fullscreen) {
             vw->put_WindowStyle(WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
             vw->put_WindowStyleEx(WS_EX_TOPMOST);
@@ -1284,7 +1347,7 @@ int PlayMadVR(const Options& o) {
             vw->SetWindowPosition(40, 40, 1600, 900);
             if (o.audio) vw->put_WindowStyleEx(WS_EX_TOPMOST);  // measured from the screen: nothing may cover it
         }
-        if (!o.renderer.empty()) {  // MPC Video Renderer shows nothing without a window of the player
+        if (!madvr) {  // the others get a window of the player, as in MPC-HC; MPC Video Renderer shows nothing without
             const int w = o.fullscreen ? GetSystemMetrics(SM_CXSCREEN) : 1600, h = o.fullscreen ? GetSystemMetrics(SM_CYSCREEN) : 900;
             WNDCLASSW wc{};
             wc.lpfnWndProc = DefWindowProcW;
@@ -1306,13 +1369,13 @@ int PlayMadVR(const Options& o) {
     ComPtr<IMediaControl> ctl;
     CHECK(g.graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&ctl)));
     CHECK(ctl->Run());
-    wprintf(L"Playing for %.0f s (madVR OSD: Ctrl+J)\n", o.seconds);
+    wprintf(L"Playing for %.0f s\n", o.seconds);
     if (o.fullscreen && vw) vw->SetWindowForeground(OATRUE);
     const DWORD begin = GetTickCount();
     DWORD end = begin + static_cast<DWORD>(o.seconds * 1000);
-    // Renderer statistics after a warm-up of 5 s (loading the engines, filling madVR's queues).
+    // Renderer statistics after a warm-up of 5 s (loading the engines, filling the renderer's queues).
     ComPtr<IQualProp> qual;
-    madvr->QueryInterface(IID_IQualProp, reinterpret_cast<void**>(&qual));
+    renderer->QueryInterface(IID_IQualProp, reinterpret_cast<void**>(&qual));
     double cpu0 = 0;
     int drawn0 = 0, dropped0 = 0;
     DWORD warm = 0;
@@ -1331,7 +1394,7 @@ int PlayMadVR(const Options& o) {
             qual->get_FramesDrawn(&drawn);
             // The counter starts again at 0 with every run.
             const int since = drawn >= drawn_last ? drawn - drawn_last : drawn;
-            if (since < 5 && o.renderer.empty()) {  // MPC Video Renderer resets its counter at other times, too
+            if (since < 5 && (madvr || franky)) {  // MPC Video Renderer resets its counter at other times, too
                 wprintf(L"  %.1f s: only %d frames drawn since step %d\n", (GetTickCount() - begin) / 1000.0, since, seeks);
                 ++errors;
             }
@@ -1399,7 +1462,7 @@ int PlayMadVR(const Options& o) {
         Sleep(500);
         ComPtr<IBasicVideo> video;
         long size = 0;
-        if (SUCCEEDED(madvr->QueryInterface(IID_IBasicVideo, reinterpret_cast<void**>(&video))) &&
+        if (SUCCEEDED(renderer->QueryInterface(IID_IBasicVideo, reinterpret_cast<void**>(&video))) &&
             SUCCEEDED(video->GetCurrentImage(&size, nullptr)) && size > 0) {
             std::vector<BYTE> dib(size);
             FILE* f = nullptr;
@@ -1418,7 +1481,7 @@ int PlayMadVR(const Options& o) {
     ctl->Stop();
     if (vw) {
         vw->put_Visible(OAFALSE);
-        if (!o.renderer.empty()) vw->put_Owner(0);
+        if (!madvr) vw->put_Owner(0);
     }
     return errors ? 1 : 0;
 }
@@ -1475,7 +1538,7 @@ int wmain(int argc, wchar_t** argv) {
                  L"       filmfi_graphtest typeseek <file> --change s [--reject|--lose]\n"
                  L"       filmfi_graphtest copytest\n"
                  L"       filmfi_graphtest soak <file> [--start s] [--seconds n|0] [--seek-every s] [--fail-after n] [--without]\n"
-                 L"       filmfi_graphtest madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|rate]\n");
+                 L"       filmfi_graphtest play|madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|rate]\n");
         return 2;
     }
     // prebuild <setting> [<fast motion 0|1>, default 1] [<double FHD 0|1>, default 1]: builds the engines
@@ -1533,18 +1596,20 @@ int wmain(int argc, wchar_t** argv) {
     if (o.filmfi_mode.empty() && o.mode == L"rate") o.filmfi_mode = L"high";
     if (!o.filmfi_mode.empty()) SetEnvironmentVariableW(L"FILMFI_MODE", o.filmfi_mode.c_str());
     // The debugging switches change the picture: off for the checks, whatever the property page has stored.
-    if (o.mode != L"madvr")
+    const bool plays = o.mode == L"play" || o.mode == L"madvr";
+    if (!plays)
         for (const wchar_t* name : {L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS"})
             if (GetEnvironmentVariableW(name, nullptr, 0) == 0) SetEnvironmentVariableW(name, L"0");
-    if (o.mode == L"madvr" && !fps_given) o.fps = L"display";  // follow the display by default
+    if (plays && !fps_given) o.fps = L"display";  // follow the display by default
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     o.filmfi_path = exe;
     o.filmfi_path = o.filmfi_path.substr(0, o.filmfi_path.find_last_of(L'\\') + 1) + L"filmfi.ax";
 
     CHECK(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
-    int rc = o.mode == L"madvr" ? PlayMadVR(o)
+    int rc = plays ? Play(o)
              : o.mode == L"rate" ? RateTest(o)
+             : o.mode == L"half" ? HalfTest(o)
              : o.mode == L"speed" ? SpeedTest(o)
              : o.mode == L"seek" ? SeekTest(o)
              : o.mode == L"switch" ? SwitchTest(o)

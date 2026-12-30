@@ -26,6 +26,7 @@ private:
     void SetDirty();
     void UpdateStatus();
     void AddTooltips();
+    void ShowSpacing();  // Settings::spacing can only be chosen where it changes something
     void ShowShare();  // slider and text of Settings::blend_shares for the rates being played
 
     IFilmFIStatus* status_ = nullptr;

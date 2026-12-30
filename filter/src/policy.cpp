@@ -1,6 +1,7 @@
 #include "policy.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cwchar>
 #include <cstdlib>
@@ -39,7 +40,7 @@ bool ParseMode(const std::wstring& s, Mode* m, bool* legacy_medium) {
 }
 
 double ModeStrength(Mode m, double custom) {
-    if (m == Mode::Custom) return std::min(kCustomMax, std::max(kCustomMin, custom));
+    if (m == Mode::Custom) return std::min(kCustomMax, std::max(kLeastStrength, custom));
     if (m >= Mode::Level1 && m <= Mode::Level5) return kLevelStrengths[static_cast<int>(m) - 1];
     return 0.0;
 }
@@ -125,6 +126,83 @@ ShareLevel PickShare(double share, double step) {
     return *std::min_element(levels.begin(), levels.end() - 1, [&](const ShareLevel& a, const ShareLevel& b) {
         return std::fabs(a.share - share) < std::fabs(b.share - share);
     });
+}
+
+// Number of output frames after which their places between the film frames repeat (24 -> 60: 5 in 2 film frames), 0: none up to 30.
+static int PatternLength(double step, int* films) {
+    if (!(step > 0)) return 0;
+    for (*films = 1; *films <= 12; ++*films) {
+        const double n = std::round(*films / step);
+        if (n > 30) break;
+        if (n > *films && std::fabs(*films / step / n - 1) <= 2e-3) return static_cast<int>(n);
+    }
+    return 0;
+}
+
+double PatternPhase(double phase, double step) {
+    int films = 0;
+    const int n = PatternLength(step, &films);
+    if (!n) return phase;
+    const double place = std::round(phase * n);
+    return place < n && std::fabs(phase - place / n) < std::min(0.4 / n, 0.025) ? place / n : phase;
+}
+
+constexpr double kPi = 3.14159265358979323846;
+
+// The swing phase - a * (sin(2 pi (phase + shift)) - sin(2 pi shift)) takes steps of step - 2 a sin(pi step) cos(2 pi m), m: the middle of
+// the step on the sine. None may be below 0, which limits a to `least` / cos(2 pi m) at the smallest m. Up to `least` any place on the
+// sine will do. With n places in the pattern the smallest m can be up to 1 / 2n, and a larger accordingly: strength 0 is the largest
+// possible a. Where the strength asks for more than `least`, the sine shifts evenly with it, with the largest a for the shift. While the output frames drift away from the pattern,
+// their own m limits a.
+static double PlaceSwing(double phase, double step, double strength) {
+    int films = 0;
+    const int n = PatternLength(step, &films);
+    if (n) step = static_cast<double>(films) / n;
+    const double least = step / (2.0 * std::sin(kPi * step)), gap = n ? 1.0 / n : 0.0;
+    double a = (1.0 - strength) * least / std::cos(kPi * gap), shift = 0;
+    if (a > least) {
+        phase = PatternPhase(phase, step);
+        // With an odd number of film frames in the pattern the middles lie at 1 / 2n without a shift.
+        if (films % 2 == 0) {
+            shift = -0.5 * gap * (1.0 - strength / (1.0 - std::cos(kPi * gap)));
+            a = least / std::cos(2.0 * kPi * shift);
+        }
+        double m = phase + 0.5 * step + shift;
+        m -= gap * std::round(m / gap);
+        a = std::min(a, least / std::cos(2.0 * kPi * m));
+    }
+    return std::min(1.0, phase - a * (std::sin(2.0 * kPi * (phase + shift)) - std::sin(2.0 * kPi * shift)));
+}
+
+double PlaceFrame(Spacing spacing, double phase, double step, double strength, bool odd) {
+    if (strength <= 0) return 0.0;
+    if (spacing == Spacing::Steps || !(step > 0) || step > 0.5) return phase * strength;
+    return spacing == Spacing::Half ? (odd ? phase - (1.0 - strength) * step : phase) : PlaceSwing(phase, step, strength);
+}
+
+double NearestPhase(double phase, double step) {
+    int films = 0;
+    const int n = PatternLength(step, &films);
+    return n ? std::clamp(std::round(phase * n) / n, 0.0, 1.0) : phase;
+}
+
+double SharedStrength(double strength, double share, double step) {
+    int films = 0;
+    const int n = PatternLength(step, &films), places = n ? n : 100;
+    constexpr int kSteps = 100;
+    std::array<int, kSteps + 1> made{};  // at each strength, of `places`
+    for (int s = 0; s <= kSteps; ++s)
+        for (int i = 0; i < places; ++i) {
+            const double x = PlaceFrame(Spacing::Swing, static_cast<double>(i) / places, step, std::max(kLeastStrength, static_cast<double>(s) / kSteps), false);
+            made[s] += std::fabs(x - std::round(x)) > kSwingNear;
+        }
+    // If no strength has so few: the ones with the fewest.
+    const int most = std::max(static_cast<int>(share * places + 0.5), *std::min_element(made.begin(), made.end()));
+    int high = kSteps;
+    while (made[high] > most) --high;
+    int low = high;
+    while (low > 0 && made[low - 1] <= most) --low;
+    return std::clamp(strength, std::max(kLeastStrength, static_cast<double>(low) / kSteps), static_cast<double>(high) / kSteps);
 }
 
 static bool SameRatio(double a, double b) { return std::fabs(a - b) < 0.005 * b; }

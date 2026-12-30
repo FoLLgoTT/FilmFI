@@ -7,7 +7,8 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 
 | Setting | Registry value | Environment override | Meaning |
 |---|---|---|---|
-| Strength (slider: Off, 5% to 95%, Maximum) | `Mode`: `off` or `custom` with `CustomStrength` 0.05–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default 60%; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
+| Strength (slider: Off, 0% to 95%, Maximum) | `Mode`: `off` or `custom` with `CustomStrength` 0–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default 60%; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
+| Base rate | `FrameSpacing` (1, 2) | `FILMFI_SPACING` | place of the intermediate frames at ratios that are not whole, below full strength: 1 film rate (default), 2 half output rate, see below |
 | Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25 (default), 0.21875 or 0.1875: network size relative to the format: network width = setting × 3840 pixels for UHD, setting × 1920 for FHD and smaller, doubled by the next option (on by default); at most the source width. Up to 1920x1080 counts as FHD, everything above (e.g. 2560x1440) as UHD. Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
 | Double the network size for FHD and smaller | `DoubleFhdNetwork` | `FILMFI_DOUBLE_FHD` (`0`/`1`) | on by default: FHD and smaller get the network of UHD at the same setting (0.25: 960 pixels wide for both), so both share the engines. Off: half of that, for less GPU load |
 | Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
@@ -33,6 +34,33 @@ within about half a second.
 Strength s places the intermediate frame at t · s instead of t (measured from the earlier source
 frame).
 
+At ratios that are not whole (24 → 60) and above twice the film's rate, `FrameSpacing` chooses the place
+(`PlaceFrame`, src/policy.cpp), since t · s would leave an uneven rhythm (`Spacing::Steps`, only for the other ratios); r is the output frame's length in film frames (0.4):
+
+- **Film rate** (`Spacing::Swing`): t − a · (sin 2π(t + d) − sin 2πd). The deviation from even motion has only the film's own rate and its multiples, not the
+  12 Hz of the steps after 3 and 2 output frames. An output frame step whose middle lies at m on the sine has the length
+  r − 2a · sin πr · cos 2πm, so a must not exceed a₀ / cos 2πm for the smallest m, with a₀ = r / (2 · sin πr), or the motion would run
+  backwards. a₀ is allowed anywhere on the sine. If the output frames repeat their places after n frames (`PatternLength`, 5 at
+  24 → 60), the smallest m can be up to 1 / 2n, and a up to a₀ / cos(π / n).
+  - a = (1 − s) · a₀ / cos(π / n) and d = 0, as long as that is not above a₀ (at 24 → 60 from s = 0.19 on).
+  - Below that d goes evenly from 0 to −1 / 2n at s = 0, and a = a₀ / cos 2πd. With an odd number of film frames in the pattern
+    (25 → 60) m is 1 / 2n without a shift: d stays 0 and a follows s.
+  - While the output frames drift away from the pattern (24.000 → 59.94), their own m limits a. Places before the earlier film frame
+    come from the pair before, as with "Half output rate".
+- **Strength 0** is `kLeastStrength` inside: no motion shows, but the frames are placed as above, other than with the mode off. Very
+  fast scenes show the even blend then, as with a relative strength of 0.
+- **Half output rate** (`Spacing::Half`): even output frames at t, odd ones at t − (1 − s) · r. This can lie before the earlier film frame; the frame is then made
+  from the pair before, which the interpolator keeps for one pair longer. If that pair was not interpolated (cut, jump, very fast scene),
+  the film frame is shown. `OutputSlot::odd` counts from the start of the output grid.
+
+An output frame whose place is within 1 % of a film frame shows it, with "Film rate" within 5 % (`kSwingNear`). There the ideal place in the
+repeating pattern counts (`PatternPhase`), as times rounded to milliseconds would otherwise change the choice from round to round at the
+limit. 5 % gives as many film frames as larger limits up to a strength of 40 % at 24 → 60 and changes the rhythm little: the part at
+12 Hz stays below 15 % of that of 3:2 pulldown. At 20 % it would be up to 45 %.
+
+Pairs without usable motion that move on (see "Decisions per pair") are placed the same way. So are very fast scenes with "Reduced
+interpolation", but below the level "all" always with "Film rate" and with a limited strength, see there.
+
 ### Kinds of frames
 
 With `ShowFrameKind` every output frame names what it shows. The second line is the film frame
@@ -48,7 +76,7 @@ The lines below it show the cadence, the rates, the film grain (only with `KeepG
 
 | Text | Meaning |
 |---|---|
-| Cadence: O I I I I | what the output frames of the last whole round showed: O film frame, I new picture, B blend. After a round (at most 12 frames) the output frames stand at the same places between the film frames again. In very fast scenes and while the film time runs slower or faster the letters change with what is shown |
+| Cadence: O I I I I | what the output frames of the last whole round showed: O film frame, I new picture, B blend. After a round (at most 12 frames; twice as many output frames with "Half output rate" if their number is odd) the output frames stand at the same places between the film frames again. In very fast scenes and while the film time runs slower or faster the letters change with what is shown |
 | Cadence: 1 % O, 99 % I | the shares in the last 120 output frames, where a round would be longer |
 | FPS: 23.976 → 59.940 (× 2.5) | rate of the film and of the output, and their ratio |
 | Network: 0.25 | the network resolution that is set; "2 × 0.25" where it is doubled for FHD |
@@ -80,7 +108,7 @@ The first line ("Picture") is one of these:
 | Held, motion unclear | film frame, because the flow explains almost nothing (veto) |
 | Continued, flash or jump; Continued, motion unclear | the same two, moved on |
 | Original, fast scene; Blend, fast scene | even blend on very fast motion (`FastBlend`): film frame, or two of them blended |
-| Interpolated, fast scene | a normal intermediate frame in the same scenes: all frames made at a whole ratio or with `BlendMotion` at 1, or both film frames at the same place |
+| Interpolated, fast scene | a normal intermediate frame in the same scenes: all frames interpolated at a whole ratio or with `BlendMotion` at 1, or both film frames at the same place |
 | Moved a little, fast scene | film frame of the even blend, moved a little (`BlendMotion`) |
 | Original, mode off; Blend, mode off | the same with the strength off |
 | Original, start; end of the film; format change | film frame without a neighbour |
@@ -217,12 +245,13 @@ filmfi_core_test [--ref <dir>] [--onnx <dir>] [--engines <dir>] [--bench n]
 filmfi_graphtest compare <file>   # pass-through must be identical to the graph without FilmFI
 filmfi_graphtest rate <file> [--start s] [--frames n] [--fps 60000/1001] [--mode 5]
 filmfi_graphtest speed <file>     # source frames per second with and without FilmFI
+filmfi_graphtest half <file> [--start s] [--frames n]   # "Half output rate" at 60 fps against the output at 120 fps (film at 24 or 23.976 fps)
 filmfi_graphtest seek <file>      # seeks and stop/run cycles: no hang, output restarts
 filmfi_graphtest switch <file>    # output rate changes during playback: every spacing as expected
 filmfi_graphtest typeseek <file> --change s [--reject|--lose]  # seeks around a frame size change at s
 filmfi_graphtest copytest         # frame copy between formats (no file, no GPU)
 filmfi_graphtest soak <file> [--seconds n|0] [--seek-every s] [--fail-after n] [--apply-at s]
-filmfi_graphtest madvr <file> [--seconds n] [--fps display|rate] [--fullscreen]  # plays into madVR, prints drawn and dropped frames
+filmfi_graphtest play <file> [--seconds n] [--fps display|rate] [--fullscreen]  # plays into FrankyRenderer (madvr: into madVR), prints drawn and dropped frames
                  [--seek-every s] [--shot <bmp>]  # seeks, stop/run and pause in turn; picture at the end
 # --renderer <path of MpcVideoRenderer64.ax>: plays into MPC Video Renderer instead; --audio: with sound, on the default device
 # --native (all modes but madvr and speed): the test's renderer takes D3D11 textures and reads them
@@ -320,7 +349,7 @@ size and bit depth.
   connection itself cannot be changed during playback: if the D3D11 device is lost (driver reset),
   the video has to be opened again.
 - A new frame size replaces all textures; those the renderer still holds are freed when they come back.
-- To compare textures and memory on a GPU: `filmfi_graphtest madvr` with the setting on and off.
+- To compare textures and memory on a GPU: `filmfi_graphtest play` with the setting on and off.
 
 ### GPU core (`core/`)
 
@@ -407,34 +436,35 @@ brightness: correlation in small windows after warping, weighted by their differ
 - The even blend shows the film frames themselves. The output frame in which the film frame changes
   is a blend of both, weighted by time, on a grid shifted by a quarter output frame
   (`BlendWeight`): 23.976 → 59.94 fps gives A A (25 % A + 75 % B) B (75 % B + 25 % C), so every film
-  frame stands for 2.5 output frames instead of the 3:2 alternation of repeated frames. The blend is
+  frame stands for 2.5 output frames instead of the 3:2 pulldown of repeated frames. The blend is
   computed in linear light (`LaunchBlendYuv`; PQ, HLG or gamma 2.2), because blended code values
   come out too dark. Where every film frame lasts a whole number of output frames (`WholeRatio`:
   24 → 48, 72, 120 or 144, 25 → 50, 29.97 → 59.94 fps), repeating them is even already and nothing
   is blended. The source rate for this is measured from the frame times (`FrameRateMeter`), because
   the header can be wrong (soft telecine: 29.97 fps for film at 23.976); the header's rate only
   counts for the first 24 frames.
-- **Even blend with a little motion** (slider "Relative strength", `BlendMotion` times the strength, 0 = off): the film frames
-  do not stand still but move at this share s of the true speed. At the phase p of a pair the earlier frame is shown at s · p and
-  the later one at 1 − s · (1 − p); the blend, with the same weights, covers the rest of the way, which shrinks to 1 − s. At
-  a whole ratio nothing is blended: the earlier frame moves until the next one is due, as in every other scene, only by
-  s. With `BlendMotion` at 1 the pairs are shown like those of every other scene at all ratios. Where the next pair has no usable
-  motion (cut, flash or jump, veto), the last film frame moves on at this speed, as after interpolated pairs. The
-  moved frames get the soft edges. Not with the strength off. Until 28 Dec 2026 the film time was shifted, so that every film frame
-  moved half before and half after its own time; the motion jumped where a fast scene started and ended.
-- **Only a share of the frames made** (slider "Interpolated frames", `BlendShares`; without effect with `BlendMotion` at 0): the other output frames are untouched
+- **With a little motion** (slider "Relative strength", `BlendMotion` times the strength, 0 = off): the film frames do not stand still, but
+  the pairs are shown like those of every other scene, only with this strength s. Where the next pair has no usable motion (cut,
+  flash or jump, veto), the last film frame moves on at this speed, as after interpolated pairs. The frames get the soft
+  edges. Not with the strength off. Only at ratios that are not whole and below twice the film's rate (30 → 50) `Spacing` cannot give an
+  even rhythm. There both film frames move and the blend covers the rest: at the phase p the earlier frame is shown at s · p and the
+  later one at 1 − s · (1 − p), with the weights of the even blend.
+- **Only a share of the frames interpolated** (slider "Interpolated frames", `BlendShares`; without effect with `BlendMotion` at 0): the other output frames are untouched
   film frames. `ShareLevels` gives the numbers the measured rates allow, with the same number between every
   two film frames: from one up to all but one per film frame, which is the level "all" described above.
   24 → 48 fps has only that one (1 of 2), 24 → 60 fps 2 and 4 of 5, 24 → 72 fps 1 and 2 of 3, 24 → 96 fps 1 to
   3 of 4, 24 → 120 fps 1 to 4 of 5, 24 → 144 fps 1 to 5 of 6. If the
   pattern does not repeat within two film frames (24 → 50, 25 → 60 fps), there is one level below "all", with
-  about one made frame per film frame. `PickShare` rounds the stored share to a level. The setting is kept per
+  about one interpolated frame per film frame. `PickShare` rounds the stored share to a level. The setting is kept per
   ratio (`RatioShares`, within 0.5 %, so 23.976 → 59.94 and 24 → 60 fps share one).
-  Below "all", `SharedTime` gives the place x of a made frame between film frames A and B, at even distances:
-  24 → 60 fps A A ½ B ½, 24 → 120 fps A A A A ½, A A A ½ ½ or A A ¼ ½ ¾, 24 → 144 fps A A A ½ ½ ½ or A A ⅓ ⅓ ⅔ ⅔.
-  `BlendMotion` s is the strength: A at s · x and B at 1 − s · (1 − x), blended with the share x of B (at whole ratios the nearer one alone). The
+  Below "all" at whole ratios, `SharedTime` gives the place x of an interpolated frame between film frames A and B, at even distances:
+  24 → 120 fps A A A A ½, A A A ½ ½ or A A ¼ ½ ¾, 24 → 144 fps A A A ½ ½ ½ or A A ⅓ ⅓ ⅔ ⅔. A is moved to s · x. The
   pattern follows the phase in the pair with half a place of tolerance, as film times are often rounded to
   milliseconds. A picture shown several times in a row is computed once.
+  At uneven ratios even distances would leave a rhythm at 12 Hz (24 → 60 as A A ½ B ½: 0.17 of the way between two film frames, 3:2 pulldown 0.21).
+  There the frames are placed with `Spacing::Swing` whatever `FrameSpacing` says, at the strength nearest to s at which no more than the
+  level's share is interpolated (`SharedStrength`): 24 → 60 with 2 of 5 at 9 to 40 %, 25 → 60 with 5 of 12 at up to 11 %. The phase is always
+  the nearest one in the pattern (`NearestPhase`), so that the number also holds while the output frames drift away from it.
 - **Mode off** never interpolates and shows every pair but cuts with the even blend. The network
   still runs, because it tells cuts from fast motion; only at a whole ratio, where nothing is
   blended, the GPU core is not loaded.

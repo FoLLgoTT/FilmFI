@@ -28,6 +28,7 @@ struct OutputSlot {
     double phase = 0.0;         // position between the previous and the current source frame
     bool discontinuity = false; // first output after a reset
     double film_offset = 0;     // film time shown minus output time (100 ns units), see SetCorrection
+    bool odd = false;           // every second output frame since the grid began (Spacing::Half)
     double step = -1;           // progress 0..1 of the step to the next grid with the film frames, -1: none under way
 };
 

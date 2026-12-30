@@ -42,6 +42,9 @@ double ValidCustom(double v, double fallback) { return v >= kCustomMin && v <= k
 // 0..max, else the fallback
 double ValidRange(double v, double max, double fallback) { return v >= 0.0 && v <= max ? v : fallback; }
 
+Spacing ValidSpacing(DWORD v, Spacing fallback) { return v > static_cast<DWORD>(Spacing::Steps) && v < kSpacingCount ? static_cast<Spacing>(v) : fallback; }
+
+
 double ValidRes(double r, double fallback) {
     for (double v : kNetworkResolutions)
         if (std::fabs(r - v) < 1e-6) return v;
@@ -65,6 +68,7 @@ Settings Settings::LoadStored() {
     Mode m;
     bool medium = false;
     if (ReadString(key, L"Mode", &v) && ParseMode(v, &m, &medium)) s.mode = m;
+    if (ReadDword(key, L"FrameSpacing", &d)) s.spacing = ValidSpacing(d, s.spacing);
     if (ReadString(key, L"NetworkResolution", &v)) {
         double r = _wtof(v.c_str());
         // stored by versions with RIFE (0.5 / 0.375; IFRNet ran at half of them); since
@@ -111,6 +115,7 @@ Settings Settings::Load() {
     Mode m;
     bool medium = false;
     if (std::wstring v = Env(L"FILMFI_MODE"); !v.empty() && ParseMode(v, &m, &medium)) s.mode = m;
+    if (std::wstring v = Env(L"FILMFI_SPACING"); !v.empty()) s.spacing = ValidSpacing(wcstoul(v.c_str(), nullptr, 10), s.spacing);
     if (std::wstring v = Env(L"FILMFI_NETWORK_RES"); !v.empty()) s.network_res = ValidRes(_wtof(v.c_str()), s.network_res);
     if (std::wstring v = Env(L"FILMFI_MAX_FPS"); !v.empty()) {
         const double f = _wtof(v.c_str());
@@ -148,6 +153,7 @@ bool Settings::Save() const {
     };
     const std::string name = ModeName(mode);
     bool ok = put_s(L"Mode", std::wstring(name.begin(), name.end()));
+    ok &= put_d(L"FrameSpacing", static_cast<DWORD>(spacing));
     ok &= put_s(L"NetworkResolution", Format(network_res));
     ok &= put_d(L"SettingsVersion", 2);
     ok &= put_s(L"MaxFps", Format(max_fps));
@@ -170,7 +176,7 @@ bool Settings::Save() const {
     ok &= put_s(L"CustomStrength", Format(custom));
     // values of earlier versions (per-shot modes, choice of motion network, static check, split mode)
     for (const wchar_t* old : {L"FullStrengthSlow", L"CustomFast", L"CustomSlow", L"CustomAllShots", L"Model", L"StillObjects", L"MotionNetwork",
-                               L"LargeNetwork", L"CameraFullStrength", L"ShowObjectMask", L"BlendShare"})
+                               L"LargeNetwork", L"CameraFullStrength", L"ShowObjectMask", L"BlendShare", L"OriginalWithin"})
         RegDeleteValueW(key, old);
     RegCloseKey(key);
     return ok;

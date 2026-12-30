@@ -2,7 +2,7 @@
 // No DirectShow or CUDA dependency.
 //
 // Every mode places the intermediate frame at phase t of a pair at t * strength, with one fixed
-// strength for the whole film: levels 1-5 = 0.2, 0.4, 0.6, 0.8, 1.0, Custom its own value (0.05..1). The
+// strength for the whole film: levels 1-5 = 0.2, 0.4, 0.6, 0.8, 1.0, Custom its own value (0..1). The
 // residual judder is the same in every shot, so nothing switches visibly. Only two cases show the
 // source frame instead: a cut (CutDetector, from the GPU core's pair statistics) and a single pair
 // where the flow explains almost nothing (warp ratio > kVetoRatio with motion of at least
@@ -34,7 +34,10 @@ const char* ModeName(Mode m);
 // Custom (*legacy_medium = true: the caller sets the custom strength to 0.6).
 bool ParseMode(const std::wstring& s, Mode* m, bool* legacy_medium = nullptr);
 
-constexpr double kCustomMin = 0.05, kCustomMax = 1.0;
+constexpr double kCustomMin = 0.0, kCustomMax = 1.0;
+// Strength 0 of Custom: no motion that shows, but the frames are placed as at every other strength (PlaceFrame), other than with mode
+// Off and with a pair that is not interpolated (Decision::strength 0).
+constexpr double kLeastStrength = 1e-6;
 constexpr double kVetoRatio = 0.9;   // single pair: flow explains almost nothing -> show the source frame
 constexpr double kSameStructure = 0.43; // the light changed, not the picture (flash, explosion, sparks, muzzle fire)
 // Strong flash, or a flame towards the camera: only part of the structure is left, but the light changes and the
@@ -126,7 +129,36 @@ private:
 // The usual film or video rate within 0.04 % of fps, else the header's rate (0: unknown) if it is, else fps itself.
 // Times rounded to milliseconds leave the mean of some hundred frames that far off, too far for Scheduler::AlignStep.
 double StandardRate(double fps, double header = 0);
-// Strength of a mode (Custom: `custom`, clamped to kCustomMin..kCustomMax); 0 for Off.
+// Where the intermediate frames of a pair stand if the film frames do not last a whole number of output frames (24 -> 60;
+// at whole ratios always Steps). The numbers are for 24 -> 60 at 50 %.
+enum class Spacing {
+    Steps,  // no choice of the user, as it leaves the uneven rhythm; for whole ratios and below twice the film's rate.
+            // phase * strength: the rest of the way comes with the next film frame, after 3 and 2 output frames in turn
+            // (steps 20 20 70 20 70 %): what is left of the 3:2 rhythm
+    Swing,  // slow around every film frame, fast between them, as a sine of the film's rate (32 60 15 60 32): the judder of
+            // the film without the part at 12 Hz. At 19 % it stands still over every second film frame (28 72 0 72 28). Below
+            // that the sine shifts against the film frames, which allows a quarter more judder, up to standing still twice
+            // in two film frames (0 89 0 55 55)
+    Half,   // every second output frame (30 fps) as at full strength, the ones between them at the strength (20 60 20 60)
+};
+constexpr int kSpacingCount = 3;  // Settings::spacing: from Swing on
+// Place in the pair (0: earlier film frame, 1: later one) of the output frame at `phase`; step: output frame / film frame,
+// for Swing from the mean rates. Output frames can lie in the pair before (below 0): with Half the odd ones, at least -step, with
+// Swing any at the lowest strengths. Below twice the film's rate always Steps.
+double PlaceFrame(Spacing spacing, double phase, double step, double strength, bool odd);
+// The phase without the rounding of the film's times to milliseconds, where the output frames repeat a pattern that begins on a film
+// frame (24 -> 60: multiples of 1/5), else as it is. For choices at a limit, which would change from round to round.
+double PatternPhase(double phase, double step);  // step: from the mean rates
+// Always the nearest place in the pattern (1: the later film frame), so that the output frames repeat it even while they drift away from
+// it; `phase` if there is none.
+double NearestPhase(double phase, double step);
+// With Spacing::Swing an output frame whose place is this close to a film frame shows it. That gives as many film frames as possible
+// (24 -> 60: 3 of 5 from 9 % to 40 %) and changes the even rhythm little; larger values would bring back a part of the 3:2 rhythm.
+constexpr double kSwingNear = 0.05 + 2e-3;  // with a margin for places right on the limit
+// Very fast scenes at uneven ratios are placed with Spacing::Swing as well. The strength nearest to `strength` at which no more than
+// `share` of the output frames are made, the others being film frames (24 -> 60, 0.4: 9 % to 40 %).
+double SharedStrength(double strength, double share, double step);
+// Strength of a mode (Custom: `custom`, clamped to kLeastStrength..kCustomMax); 0 for Off.
 double ModeStrength(Mode m, double custom);
 
 // Cut rule over a sequence of pairs (identical to filmvfi.policy.CutDetector). A pair is a cut if

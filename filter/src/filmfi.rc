@@ -6,42 +6,44 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 327
+IDD_FILMFI_PAGE DIALOGEX 0, 0, 280, 343
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 246
+    GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 262
     LTEXT           "Strength:", IDC_STRENGTH_LABEL, 12, 18, 90, 8
     CONTROL         "", IDC_STRENGTH, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 106, 14, 124, 18
     LTEXT           "", IDC_STRENGTH_TEXT, 232, 18, 38, 8
-    LTEXT           "Network resolution:", IDC_NETWORK_RES_LABEL, 12, 37, 90, 8
-    COMBOBOX        IDC_NETWORK_RES, 110, 35, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Maximum output rate:", IDC_MAX_FPS_LABEL, 12, 53, 90, 8
-    COMBOBOX        IDC_MAX_FPS, 110, 51, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    AUTOCHECKBOX    "Double the network size for FHD and smaller", IDC_DOUBLE_FHD, 12, 68, 256, 10
-    AUTOCHECKBOX    "Stable pans (fits the camera motion)", IDC_CAMERA, 12, 82, 256, 10
-    AUTOCHECKBOX    "Detect film grain", IDC_KEEP_GRAIN, 12, 96, 256, 10
-    GROUPBOX        "Fast scenes", -1, 8, 110, 264, 91
-    AUTOCHECKBOX    "Soften motion borders", IDC_SOFT_EDGES, 14, 122, 252, 10
-    AUTOCHECKBOX    "Reduced interpolation", IDC_FAST_BLEND, 14, 136, 252, 10
-    LTEXT           "Interpolated frames:", IDC_BLEND_SHARE_LABEL, 24, 152, 114, 8
-    CONTROL         "", IDC_BLEND_SHARE, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 148, 80, 18
-    LTEXT           "", IDC_BLEND_SHARE_TEXT, 220, 152, 50, 8
-    LTEXT           "Relative strength:", IDC_BLEND_MOTION_LABEL, 24, 168, 114, 8
-    CONTROL         "", IDC_BLEND_MOTION, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 164, 80, 18
-    LTEXT           "", IDC_BLEND_MOTION_TEXT, 220, 168, 50, 8
-    AUTOCHECKBOX    "Reduced network resolution (not recommended)", IDC_ADAPTIVE_RES, 14, 185, 252, 10
-    LTEXT           "D3D11 native (faster; from the next video on):", IDC_NATIVE_LABEL, 12, 206, 158, 8
-    AUTOCHECKBOX    "Input", IDC_NATIVE_INPUT, 172, 205, 40, 10
-    AUTOCHECKBOX    "Output", IDC_NATIVE_OUTPUT, 218, 205, 50, 10
-    AUTOCHECKBOX    "Write a log file", IDC_LOG, 12, 219, 100, 10
-    AUTOCHECKBOX    "Log every frame pair", IDC_LOG_PAIRS, 110, 219, 100, 10
-    PUSHBUTTON      "Open folder", IDC_OPEN_LOG, 218, 217, 50, 14
-    LTEXT           "Debugging:", -1, 12, 234, 44, 8
-    AUTOCHECKBOX    "Show the kind of every frame", IDC_SHOW_KIND, 58, 233, 112, 10
-    AUTOCHECKBOX    "Colour cuts red", IDC_TINT_CUTS, 178, 233, 90, 10
-    GROUPBOX        "Status", -1, 4, 250, 272, 73
-    LTEXT           "", IDC_STATUS, 12, 261, 256, 58
+    LTEXT           "Base rate:", IDC_SPACING_LABEL, 12, 37, 96, 8
+    COMBOBOX        IDC_SPACING, 110, 35, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Network resolution:", IDC_NETWORK_RES_LABEL, 12, 53, 90, 8
+    COMBOBOX        IDC_NETWORK_RES, 110, 51, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Maximum output rate:", IDC_MAX_FPS_LABEL, 12, 69, 90, 8
+    COMBOBOX        IDC_MAX_FPS, 110, 67, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "Double the network size for FHD and smaller", IDC_DOUBLE_FHD, 12, 84, 256, 10
+    AUTOCHECKBOX    "Stable pans (fits the camera motion)", IDC_CAMERA, 12, 98, 256, 10
+    AUTOCHECKBOX    "Detect film grain", IDC_KEEP_GRAIN, 12, 112, 256, 10
+    GROUPBOX        "Fast scenes", -1, 8, 126, 264, 91
+    AUTOCHECKBOX    "Soften motion borders", IDC_SOFT_EDGES, 14, 138, 252, 10
+    AUTOCHECKBOX    "Reduced interpolation", IDC_FAST_BLEND, 14, 152, 252, 10
+    LTEXT           "Interpolated frames:", IDC_BLEND_SHARE_LABEL, 24, 168, 114, 8
+    CONTROL         "", IDC_BLEND_SHARE, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 164, 80, 18
+    LTEXT           "", IDC_BLEND_SHARE_TEXT, 220, 168, 50, 8
+    LTEXT           "Relative strength:", IDC_BLEND_MOTION_LABEL, 24, 184, 114, 8
+    CONTROL         "", IDC_BLEND_MOTION, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 180, 80, 18
+    LTEXT           "", IDC_BLEND_MOTION_TEXT, 220, 184, 50, 8
+    AUTOCHECKBOX    "Reduced network resolution (not recommended)", IDC_ADAPTIVE_RES, 14, 201, 252, 10
+    LTEXT           "D3D11 native (faster; from the next video on):", IDC_NATIVE_LABEL, 12, 222, 158, 8
+    AUTOCHECKBOX    "Input", IDC_NATIVE_INPUT, 172, 221, 40, 10
+    AUTOCHECKBOX    "Output", IDC_NATIVE_OUTPUT, 218, 221, 50, 10
+    AUTOCHECKBOX    "Write a log file", IDC_LOG, 12, 235, 100, 10
+    AUTOCHECKBOX    "Log every frame pair", IDC_LOG_PAIRS, 110, 235, 100, 10
+    PUSHBUTTON      "Open folder", IDC_OPEN_LOG, 218, 233, 50, 14
+    LTEXT           "Debugging:", -1, 12, 250, 44, 8
+    AUTOCHECKBOX    "Show the kind of every frame", IDC_SHOW_KIND, 58, 249, 112, 10
+    AUTOCHECKBOX    "Colour cuts red", IDC_TINT_CUTS, 178, 249, 90, 10
+    GROUPBOX        "Status", -1, 4, 266, 272, 73
+    LTEXT           "", IDC_STATUS, 12, 277, 256, 58
 END
 
 VS_VERSION_INFO VERSIONINFO

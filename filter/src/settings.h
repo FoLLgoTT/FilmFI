@@ -4,7 +4,8 @@
 //   FILMFI_LOG_PAIRS, FILMFI_CAMERA (0/1), FILMFI_ADAPTIVE_RES (0/1), FILMFI_DOUBLE_FHD (0/1),
 //   FILMFI_FAST_BLEND (0/1), FILMFI_SHOW_KIND (0/1), FILMFI_TINT_CUTS (0/1),
 //   FILMFI_NATIVE_INPUT (0/1), FILMFI_NATIVE_OUTPUT (0/1), FILMFI_CLOCK_SYNC (0/1),
-//   FILMFI_SOFT_EDGES (0/1), FILMFI_KEEP_GRAIN (0/1), FILMFI_BLEND_MOTION (0-1), FILMFI_BLEND_SHARE (0-1, for every ratio of the rates).
+//   FILMFI_SOFT_EDGES (0/1), FILMFI_KEEP_GRAIN (0/1), FILMFI_BLEND_MOTION (0-1), FILMFI_BLEND_SHARE (0-1, for every ratio of the rates),
+//   FILMFI_SPACING (base rate: 1 film rate, 2 half output rate).
 // The motion network is always IFRNet-L.
 // The filter reads the settings at every playback start, seek and new segment; the property page
 // writes them.
@@ -25,6 +26,7 @@ constexpr double kBlendMotionMax = 1.0;
 
 struct Settings {
     Mode mode = Mode::Level3;
+    Spacing spacing = Spacing::Swing;  // where the intermediate frames stand at ratios like 24 -> 60, below full strength
     double network_res = 0.25; // network size relative to UHD, or to FHD for FHD and smaller: kNetworkResolutions
     bool double_fhd = true;    // twice network_res for FHD and smaller: the same network as UHD
     bool adaptive_res = false; // very fast motion at kFastNetworkRes: fewer smears, but parts of objects flicker; see ResolutionSwitch

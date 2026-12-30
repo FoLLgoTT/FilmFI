@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 366" width="860" height="366" role="img">
+<title>Stable pans: the background gets one smooth camera motion, everything else keeps the motion of the network</title>
+<style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
+.t{font-size:15px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}.l{font-size:13.5px;font-weight:600;fill:#2b666f}.w{font-size:15px;font-weight:600;fill:#a8590f}
+.c{fill:#fff;stroke:#d3dcdd}.g{fill:#eef5f5;stroke:#c3d8da}
+.pe{fill:#9ab6ba;opacity:.35}
+.f{fill:none;stroke:#9ab6ba;stroke-width:2}.v{fill:none;stroke:#9ab6ba;stroke-dasharray:4 4}.e{fill:none;stroke:#9ab6ba}
+.a{fill:none;stroke:#3a9a4c;stroke-width:2}.h{fill:#3a9a4c}.d{fill:none;stroke:#dd8a35;stroke-width:2}.i{fill:#dd8a35}
+.o{fill:#2f8791}.n{fill:#ffe9d1;stroke:#dd8a35;stroke-width:3}.r{fill:#dcf2df;stroke:#3a9a4c;stroke-width:3}.m{font-size:15px;font-weight:600;fill:#25743a}
+.wh{font-size:14px;font-weight:600;fill:#fff}.nb{fill:#ffe9d1;stroke:#dd8a35;stroke-width:1.5}.bb{fill:#dcf2df;stroke:#3a9a4c;stroke-width:1.5}.bt{font-size:13px;font-weight:600;fill:#25743a}.nt{font-size:13px;font-weight:600;fill:#a8590f}.q{fill:none;stroke:#3a9a4c;stroke-width:2;stroke-dasharray:3 3}.ob{fill:#2f8791;opacity:.3}
+@media (prefers-color-scheme:dark){.t{fill:#eef5f5}.s{fill:#b3c5c8}.l{fill:#7cc3cb}.w{fill:#f0ad66}
+.c{fill:#0d1317;stroke:#26343a}.g{fill:#12222a;stroke:#24424b}.v,.e,.f{stroke:#456a74}
+.pe{fill:#456a74;opacity:.6}.a{stroke:#62c274}.h{fill:#62c274}.d{stroke:#e0913c}.i{fill:#e0913c}.o{fill:#4cb3bf}.n{fill:#4d3014;stroke:#e0913c}.r{fill:#17401f;stroke:#62c274}.m{fill:#7fd08e}.wh{fill:#0d1317}.nb{fill:#4d3014;stroke:#e0913c}.bb{fill:#17401f;stroke:#62c274}.bt{fill:#7fd08e}.nt{fill:#f0ad66}.q{stroke:#62c274}.ob{fill:#4cb3bf}}</style>
+<defs><marker id="h" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="h" d="M0 0L8 4L0 8z"/></marker>
+<marker id="i" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="i" d="M0 0L8 4L0 8z"/></marker></defs>
+<rect class="c" x=".5" y=".5" width="859" height="365" rx="14"/>
+<text class="l" x="36" y="36">“Stable pans”: a slow pan with a person walking through the picture</text>
+<text class="s" x="36" y="56">The arrows show where each place of the picture moves. The errors of the network are drawn larger than they are.</text>
+<text class="t" x="36" y="92">1. Network</text>
+<rect class="g" x="36" y="104" width="250" height="156" rx="10"/>
+<circle class="pe" cx="161" cy="145" r="14"/><path class="pe" d="M134 260V188Q134 163 161 163T188 188V260Z"/>
+<path class="d" d="M69.5 122.5L48.5 125.5" marker-end="url(#i)"/>
+<path class="d" d="M102.4 126.3L83.6 121.7" marker-end="url(#i)"/>
+<path class="d" d="M136.9 126.0L117.1 122.0" marker-end="url(#i)"/>
+<path class="d" d="M170.1 121.8L151.9 126.2" marker-end="url(#i)"/>
+<path class="d" d="M204.4 125.2L185.6 122.8" marker-end="url(#i)"/>
+<path class="d" d="M240.6 125.1L217.4 122.9" marker-end="url(#i)"/>
+<path class="d" d="M273.0 121.9L253.0 126.1" marker-end="url(#i)"/>
+<path class="d" d="M68.8 150.3L49.2 155.7" marker-end="url(#i)"/>
+<path class="d" d="M104.1 154.5L81.9 151.5" marker-end="url(#i)"/>
+<path class="d" d="M136.8 155.2L117.2 150.8" marker-end="url(#i)"/>
+<path class="d" d="M153.0 153.0L169.0 153.0" marker-end="url(#i)"/>
+<path class="d" d="M206.6 155.0L183.4 151.0" marker-end="url(#i)"/>
+<path class="d" d="M238.7 153.1L219.3 152.9" marker-end="url(#i)"/>
+<path class="d" d="M275.9 151.3L250.1 154.7" marker-end="url(#i)"/>
+<path class="d" d="M69.0 179.5L49.0 184.5" marker-end="url(#i)"/>
+<path class="d" d="M103.8 181.6L82.2 182.4" marker-end="url(#i)"/>
+<path class="d" d="M137.5 184.2L116.5 179.8" marker-end="url(#i)"/>
+<path class="d" d="M153.0 182.0L169.0 182.0" marker-end="url(#i)"/>
+<path class="d" d="M207.4 184.6L182.6 179.4" marker-end="url(#i)"/>
+<path class="d" d="M240.7 182.1L217.3 181.9" marker-end="url(#i)"/>
+<path class="d" d="M274.5 181.5L251.5 182.5" marker-end="url(#i)"/>
+<path class="d" d="M71.9 211.2L46.1 210.8" marker-end="url(#i)"/>
+<path class="d" d="M105.9 212.7L80.1 209.3" marker-end="url(#i)"/>
+<path class="d" d="M140.0 208.8L114.0 213.2" marker-end="url(#i)"/>
+<path class="d" d="M153.0 211.0L169.0 211.0" marker-end="url(#i)"/>
+<path class="d" d="M206.8 210.4L183.2 211.6" marker-end="url(#i)"/>
+<path class="d" d="M239.2 213.7L218.8 208.3" marker-end="url(#i)"/>
+<path class="d" d="M276.0 213.7L250.0 208.3" marker-end="url(#i)"/>
+<path class="d" d="M68.2 239.1L49.8 240.9" marker-end="url(#i)"/>
+<path class="d" d="M104.9 237.5L81.1 242.5" marker-end="url(#i)"/>
+<path class="d" d="M139.2 241.7L114.8 238.3" marker-end="url(#i)"/>
+<path class="d" d="M153.0 240.0L169.0 240.0" marker-end="url(#i)"/>
+<path class="d" d="M208.0 238.9L182.0 241.1" marker-end="url(#i)"/>
+<path class="d" d="M238.1 242.9L219.9 237.1" marker-end="url(#i)"/>
+<path class="d" d="M275.3 237.3L250.7 242.7" marker-end="url(#i)"/>
+<text class="s" x="36" y="280">finds every motion, but wavers a little</text>
+<text class="s" x="36" y="297">from place to place</text>
+<text class="t" x="305" y="92">2. Motion of the camera</text>
+<rect class="g" x="305" y="104" width="250" height="156" rx="10"/>
+<path class="a" d="M339.0 124.0L317.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M373.0 124.0L351.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M407.0 124.0L385.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M441.0 124.0L419.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M475.0 124.0L453.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M509.0 124.0L487.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M543.0 124.0L521.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M339.0 153.0L317.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M373.0 153.0L351.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M407.0 153.0L385.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M441.0 153.0L419.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M475.0 153.0L453.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M509.0 153.0L487.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M543.0 153.0L521.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M339.0 182.0L317.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M373.0 182.0L351.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M407.0 182.0L385.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M441.0 182.0L419.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M475.0 182.0L453.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M509.0 182.0L487.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M543.0 182.0L521.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M339.0 211.0L317.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M373.0 211.0L351.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M407.0 211.0L385.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M441.0 211.0L419.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M475.0 211.0L453.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M509.0 211.0L487.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M543.0 211.0L521.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M339.0 240.0L317.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M373.0 240.0L351.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M407.0 240.0L385.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M441.0 240.0L419.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M475.0 240.0L453.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M509.0 240.0L487.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M543.0 240.0L521.0 240.0" marker-end="url(#h)"/>
+<text class="s" x="305" y="280">one smooth motion for the whole</text>
+<text class="s" x="305" y="297">picture, fitted to that of the network</text>
+<text class="t" x="574" y="92">3. Result</text>
+<rect class="g" x="574" y="104" width="250" height="156" rx="10"/>
+<circle class="pe" cx="699" cy="145" r="14"/><path class="pe" d="M672 260V188Q672 163 699 163T726 188V260Z"/>
+<path class="a" d="M608.0 124.0L586.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M642.0 124.0L620.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M676.0 124.0L654.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M710.0 124.0L688.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M744.0 124.0L722.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M778.0 124.0L756.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M812.0 124.0L790.0 124.0" marker-end="url(#h)"/>
+<path class="a" d="M608.0 153.0L586.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M642.0 153.0L620.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M676.0 153.0L654.0 153.0" marker-end="url(#h)"/>
+<path class="d" d="M691.0 153.0L707.0 153.0" marker-end="url(#i)"/>
+<path class="a" d="M744.0 153.0L722.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M778.0 153.0L756.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M812.0 153.0L790.0 153.0" marker-end="url(#h)"/>
+<path class="a" d="M608.0 182.0L586.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M642.0 182.0L620.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M676.0 182.0L654.0 182.0" marker-end="url(#h)"/>
+<path class="d" d="M691.0 182.0L707.0 182.0" marker-end="url(#i)"/>
+<path class="a" d="M744.0 182.0L722.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M778.0 182.0L756.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M812.0 182.0L790.0 182.0" marker-end="url(#h)"/>
+<path class="a" d="M608.0 211.0L586.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M642.0 211.0L620.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M676.0 211.0L654.0 211.0" marker-end="url(#h)"/>
+<path class="d" d="M691.0 211.0L707.0 211.0" marker-end="url(#i)"/>
+<path class="a" d="M744.0 211.0L722.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M778.0 211.0L756.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M812.0 211.0L790.0 211.0" marker-end="url(#h)"/>
+<path class="a" d="M608.0 240.0L586.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M642.0 240.0L620.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M676.0 240.0L654.0 240.0" marker-end="url(#h)"/>
+<path class="d" d="M691.0 240.0L707.0 240.0" marker-end="url(#i)"/>
+<path class="a" d="M744.0 240.0L722.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M778.0 240.0L756.0 240.0" marker-end="url(#h)"/>
+<path class="a" d="M812.0 240.0L790.0 240.0" marker-end="url(#h)"/>
+<text class="s" x="574" y="280">the background follows the camera,</text>
+<text class="s" x="574" y="297">the person the network</text>
+<path class="e" d="M20 318H840"/>
+<path class="d" d="M36 342H60" marker-end="url(#i)"/>
+<text class="s" x="70" y="346">Motion found by the network</text>
+<path class="a" d="M305 342H329" marker-end="url(#h)"/>
+<text class="s" x="339" y="346">Motion of the camera</text>
+</svg>

@@ -14,9 +14,9 @@
 <rect class="c" x=".5" y=".5" width="859" height="489" rx="14"/>
 <text class="l" x="36" y="36">24 fps → 48 Hz</text>
 <text class="w" x="36" y="57">Strength 50%</text>
-<text class="t" x="260" y="36" text-anchor="middle">Source frame A</text>
-<text class="t" x="520" y="36" text-anchor="middle">Source frame B</text>
-<text class="t" x="780" y="36" text-anchor="middle">Source frame C</text>
+<text class="t" x="260" y="36" text-anchor="middle">Film frame A</text>
+<text class="t" x="520" y="36" text-anchor="middle">Film frame B</text>
+<text class="t" x="780" y="36" text-anchor="middle">Film frame C</text>
 <text class="s" x="260" y="54" text-anchor="middle">position of the object</text>
 <text class="s" x="520" y="54" text-anchor="middle">position of the object</text>
 <text class="s" x="780" y="54" text-anchor="middle">position of the object</text>
@@ -25,24 +25,24 @@
 <rect class="g" x="20" y="364" width="820" height="48" rx="10"/>
 <path class="v" d="M260 64V408M520 64V408M780 64V408"/>
 <path class="f" d="M260 100L780 388"/>
-<text class="t" x="36" y="97">Output frame 1</text><text class="s" x="36" y="115">source frame A</text>
+<text class="t" x="36" y="97">Output frame 1</text><text class="s" x="36" y="115">film frame A</text>
 <circle class="o" cx="260" cy="100" r="11"/>
 <text class="t" x="36" y="169">Output frame 2</text><text class="s" x="36" y="187">intermediate frame</text>
 <path class="e" d="M390 161V141M325 183V203"/>
 <path class="a" d="M261 146H389" marker-start="url(#h)" marker-end="url(#h)"/><text class="m" x="284" y="140" text-anchor="middle">100%</text>
 <path class="d" d="M261 198H324" marker-start="url(#i)" marker-end="url(#i)"/><text class="w" x="292.5" y="215" text-anchor="middle">50%</text>
 <circle class="n" cx="325" cy="172" r="10"/><circle class="r" cx="390" cy="172" r="10"/>
-<text class="t" x="36" y="241">Output frame 3</text><text class="s" x="36" y="259">source frame B</text>
+<text class="t" x="36" y="241">Output frame 3</text><text class="s" x="36" y="259">film frame B</text>
 <circle class="o" cx="520" cy="244" r="11"/>
 <text class="t" x="36" y="313">Output frame 4</text><text class="s" x="36" y="331">intermediate frame</text>
 <circle class="n" cx="585" cy="316" r="10"/><circle class="r" cx="650" cy="316" r="10"/>
-<text class="t" x="36" y="385">Output frame 5</text><text class="s" x="36" y="403">source frame C</text>
+<text class="t" x="36" y="385">Output frame 5</text><text class="s" x="36" y="403">film frame C</text>
 <circle class="o" cx="780" cy="388" r="11"/>
 <path class="e" d="M20 422H840"/>
 <circle class="o" cx="47" cy="456" r="11"/>
-<text class="t" x="68" y="452">Source frame</text><text class="s" x="68" y="470">shown unchanged</text>
+<text class="t" x="68" y="452">Film frame</text><text class="s" x="68" y="470">shown unchanged</text>
 <circle class="n" cx="237" cy="456" r="10"/>
-<text class="t" x="258" y="452">Intermediate frame at 50%</text><text class="s" x="258" y="470">halfway from the source frame to the 100% position</text>
+<text class="t" x="258" y="452">Intermediate frame at 50%</text><text class="s" x="258" y="470">halfway from the film frame to the 100% position</text>
 <circle class="r" cx="589" cy="456" r="10"/>
 <text class="t" x="614" y="452">Intermediate frame at 100%</text><text class="s" x="614" y="470">on the straight line: fluid motion</text>
 </svg>
