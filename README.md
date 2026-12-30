@@ -454,7 +454,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
 
 "Apply" takes effect at once. The page also shows the live status: source and output rate,
-network size, engine state, GPU times and the last error. The settings are stored in
+network size, engine state, load and the last error. The settings are stored in
 `HKCU\Software\FilmFI`.
 
 ## Building

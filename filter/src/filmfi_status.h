@@ -21,7 +21,7 @@ struct FilmFIStatus {
     double source_fps = 0, output_fps = 0, display_hz = 0;
     int width = 0, height = 0, net_width = 0, net_height = 0;
     unsigned long long delivered = 0, interpolated = 0, held_back = 0;
-    double ms_push = 0, ms_render = 0, ms_source = 0;  // mean times per step
+    double ms_film = -1;     // time for one film frame with all its output frames, mean of about a second; -1: not measured
     wchar_t message[256] = {};                          // last error, or empty
     double build_progress = -1;                         // engine build running: 0..1, else -1
     double fast_res = 0;                                // network resolution for very fast motion, 0: off

@@ -9,8 +9,9 @@
 // device given to the renderer must be left alone: madVR draws with it, and a change to the state of
 // its context stopped the playback after a few frames.
 //
-// Write and Upload return when the GPU has finished the texture: nothing makes the renderer's device
-// wait, it would read the old picture. Used by one thread at a time.
+// Write, Upload and DrawLayer do not wait for the GPU, so that it always has the next work at hand. Nothing makes the
+// renderer's device wait, it would read the old picture: whoever hands on the texture waits for done() before.
+// Used by one thread at a time.
 #pragma once
 
 #include <cstdint>
@@ -43,7 +44,9 @@ public:
     // Draws a layer over the picture in the target.
     void DrawLayer(const OverlayLayer& layer, ID3D11Texture2D* target);
 
-    // The same as part of the next Write or Upload, without waiting for the GPU twice; the layer must stay until
+    const GpuMark& done() const { return done_; }  // of everything so far
+
+    // The same as part of the next Write or Upload, in one go; the layer must stay until
     // then. nullptr: none.
     void SetLayer(const OverlayLayer* layer) { layer_ = layer; }
 
@@ -66,6 +69,7 @@ private:
     void FinishFrame(Target& t);  // with the layer, if one is set
 
     PlaneDevice planes_;
+    GpuMark done_;
     int width_ = 0, height_ = 0;
     bool nv12_ = false;
     bool cuda_ = true;

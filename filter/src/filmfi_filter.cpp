@@ -406,9 +406,7 @@ void FilmFIFilter::PublishStatus() {
     status_.interpolated = interpolated_;
     status_.blended = blended_;
     status_.held_back = held_back_;
-    status_.ms_push = t_push_.avg();
-    status_.ms_render = t_render_.avg();
-    status_.ms_source = t_source_.avg();
+    status_.ms_film = load_ms_;
 }
 
 CBasePin* FilmFIFilter::GetPin(int n) {
@@ -882,7 +880,7 @@ HRESULT FilmFIFilter::StartStreaming() {
     interpolated_ = 0;
     blended_ = 0;
     held_back_ = 0;
-    t_push_ = t_render_ = t_copy_ = t_source_ = t_receive_ = StepTime{};
+    t_push_ = t_rest_ = t_render_ = t_copy_ = t_source_ = t_receive_ = StepTime{};
     load_frames_ = 0;
     load_ms_ = -1;
     delivery_hr_ = S_OK;
@@ -958,6 +956,7 @@ HRESULT FilmFIFilter::StopStreaming() {
     clock_.Reset();
     if (sender_.joinable()) sender_.join();
     ClearOutbox();
+    last_done_ = {};
     ClearQueue();
     prev_.reset();
     reader_.Release();
@@ -972,12 +971,14 @@ HRESULT FilmFIFilter::StopStreaming() {
             "source frame (mode, cuts)",
             static_cast<unsigned long long>(delivered_), static_cast<unsigned long long>(interpolated_),
             static_cast<unsigned long long>(blended_), static_cast<unsigned long long>(held_back_));
-        Log("mean times: upload+analysis %.2f ms (%llu), interpolated frame %.2f ms (%llu), source frame from GPU "
-            "%.2f ms (%llu), copy %.2f ms (%llu), renderer %.2f ms (%llu)",
+        Log("mean times: %.2f ms per source frame; upload+analysis %.2f ms (%llu), interpolated frame %.2f ms (%llu), source frame "
+            "from GPU %.2f ms (%llu), copy %.2f ms (%llu), renderer %.2f ms (%llu)%s",
+            t_push_.n ? (t_push_.ms + t_render_.ms + t_source_.ms + t_rest_.ms) / static_cast<double>(t_push_.n) : 0.0,
             t_push_.avg(), static_cast<unsigned long long>(t_push_.n), t_render_.avg(),
             static_cast<unsigned long long>(t_render_.n), t_source_.avg(), static_cast<unsigned long long>(t_source_.n),
             t_copy_.avg(), static_cast<unsigned long long>(t_copy_.n), t_receive_.avg(),
-            static_cast<unsigned long long>(t_receive_.n));
+            static_cast<unsigned long long>(t_receive_.n),
+            Out(m_pOutput)->native() ? "; output as textures: the GPU's part of the frames is in the next analysis" : "");
     }
     return S_OK;
 }
@@ -988,6 +989,12 @@ HRESULT FilmFIFilter::StopStreaming() {
 void FilmFIFilter::WorkerLoop() {
     for (;;) {
         QueueItem item;
+        bool idle = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            idle = queue_.empty();
+        }
+        if (idle) WaitRest();
         {
             std::unique_lock<std::mutex> lock(mu_);
             cv_.wait(lock, [&] { return stopping_ || !queue_.empty() || worker_gen_.load() != flush_gen_.load(); });
@@ -1593,7 +1600,7 @@ HRESULT FilmFIFilter::GetOutputBuffer(IMediaSample** out, REFERENCE_TIME* start,
     // The usual answer for "none free" is VFW_E_TIMEOUT, but the allocator may be the renderer's own and
     // answer otherwise: any failure is tried again until the filter is stopped or flushed.
     HRESULT logged = VFW_E_TIMEOUT;
-    for (;;) {
+    for (bool first = true;; first = false) {
         const HRESULT hr = Out(m_pOutput)->allocator()->GetBuffer(out, start, stop, AM_GBF_NOWAIT);
         if (SUCCEEDED(hr) || hr == VFW_E_NOT_COMMITTED || Aborted()) return hr;
         {
@@ -1602,7 +1609,8 @@ HRESULT FilmFIFilter::GetOutputBuffer(IMediaSample** out, REFERENCE_TIME* start,
         }
         if (hr != logged) Log("no output buffer: 0x%08lx, trying again", static_cast<unsigned long>(hr));
         logged = hr;
-        Sleep(1);
+        if (first) WaitRest();
+        else Sleep(1);
     }
 }
 
@@ -1704,11 +1712,12 @@ IMediaSample* FilmFIFilter::NewOutput(const OutputSlot& slot, uint64_t src_seq, 
 }
 
 void FilmFIFilter::SendOutput(IMediaSample* out) {
+    if (const NativeOutput* native = Out(m_pOutput)->native()) last_done_ = native->done();
     {
         std::lock_guard<std::mutex> lock(send_mu_);
         sent_hr_ = S_FALSE;
         if (!send_stop_) {
-            outbox_.push_back({out, worker_gen_.load()});
+            outbox_.push_back({out, worker_gen_.load(), last_done_});
             out = nullptr;
             send_cv_.notify_all();
         }
@@ -1721,6 +1730,21 @@ void FilmFIFilter::SendOutput(IMediaSample* out) {
     if (sent_hr_ == S_OK) pending_type_.reset();
 }
 
+static void WaitDone(const GpuMark& done) {
+    try {
+        done.Wait();
+    } catch (const TextureError& e) {
+        Log("%s", e.what());
+    }
+}
+
+// The output thread is about to be idle: until the GPU is done with the last frame that still counts as work.
+void FilmFIFilter::WaitRest() {
+    const double t0 = NowMs();
+    WaitDone(last_done_);
+    t_rest_.Add(NowMs() - t0);
+}
+
 void FilmFIFilter::SendLoop() {
     std::unique_lock<std::mutex> lock(send_mu_);
     for (;;) {
@@ -1731,6 +1755,8 @@ void FilmFIFilter::SendLoop() {
         sending_ = true;
         lock.unlock();
         HRESULT hr = S_FALSE;
+        // Also for a frame that is dropped: its texture must be finished before anyone else gets it.
+        WaitDone(f.done);
         if (f.gen == flush_gen_.load() && delivery_hr_.load() == S_OK) {
             const double t = NowMs();
             hr = Out(m_pOutput)->downstream_input()->Receive(f.sample);
@@ -1762,7 +1788,10 @@ void FilmFIFilter::ClearOutbox() {
         old.swap(outbox_);
         send_cv_.notify_all();
     }
-    for (const Finished& f : old) f.sample->Release();  // outside the lock: calls into the allocator
+    for (const Finished& f : old) {  // outside the lock: calls into the allocator
+        WaitDone(f.done);
+        f.sample->Release();
+    }
 }
 
 bool FilmFIFilter::OverlayDue() const {
@@ -1806,7 +1835,7 @@ void FilmFIFilter::AddFilmOffset(const OutputSlot& slot) {
 }
 
 void FilmFIFilter::TrackLoad() {
-    const double busy = t_push_.ms + t_render_.ms + t_source_.ms;
+    const double busy = t_push_.ms + t_render_.ms + t_source_.ms + t_rest_.ms;
     if (load_frames_++ == 0) {  // the first one only starts the measurement
         load_from_ = busy;
         return;

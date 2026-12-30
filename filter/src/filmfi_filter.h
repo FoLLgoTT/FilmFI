@@ -276,6 +276,7 @@ private:
     struct Finished {
         IMediaSample* sample;
         uint64_t gen;  // worker_gen_; frames from before a flush are dropped
+        GpuMark done;  // textures: the GPU has finished the picture
     };
     std::mutex send_mu_;
     std::condition_variable send_cv_;
@@ -385,6 +386,8 @@ private:
     void TrackLoad();
     std::wstring LoadText();
     std::wstring RateText();  // rates and network
+    void WaitRest();
+    GpuMark last_done_;  // of the last frame handed to the sending thread
     double load_ms_ = -1, load_from_ = 0;
     int load_frames_ = 0;
     uint64_t shown_seq_ = UINT64_MAX;  // source frame shown last, UINT64_MAX: none or a new picture
@@ -411,7 +414,8 @@ private:
         void Add(double v) { ms += v; ++n; }
         double avg() const { return n ? ms / n : 0; }
     };
-    StepTime t_push_, t_render_, t_copy_, t_source_;
+    StepTime t_push_, t_render_, t_copy_, t_source_;  // with textures, rendering only hands the work to the GPU
+    StepTime t_rest_;  // the rest of this work, where the output thread has nothing else to do (WaitRest)
     StepTime t_receive_;  // sending thread
 
     // Snapshot for IFilmFIStatus (property page), written by the streaming and output threads.

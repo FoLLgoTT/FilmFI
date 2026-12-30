@@ -47,7 +47,26 @@ void WaitForGpu(ID3D11DeviceContext* context, ID3D11Query* event, HANDLE mutex) 
     CheckTexture(hr, "GetData");
 }
 
+void GpuMark::Wait() const {
+    if (!fence || fence->GetCompletedValue() >= value) return;  // a lost device counts as done: the value is then UINT64_MAX
+    CheckTexture(fence->SetEventOnCompletion(value, nullptr), "SetEventOnCompletion");  // without an event it blocks
+}
+
+GpuMark PlaneDevice::Submit() {
+    if (!signal_) {
+        WaitForGpu(context_.Get(), done_.Get(), nullptr);
+        return {};
+    }
+    CheckTexture(signal_->Signal(last_.fence.Get(), ++last_.value), "Signal");
+    context_->Flush();
+    return last_;
+}
+
 PlaneDevice::~PlaneDevice() {
+    try {
+        last_.Wait();  // the planes may still be in use
+    } catch (const TextureError&) {
+    }
     for (cudaGraphicsResource* r : resources_)
         if (r) cudaGraphicsUnregisterResource(r);
 }
@@ -71,6 +90,10 @@ void PlaneDevice::Init(ID3D11Device* other, int width, int height, bool nv12, bo
                  "D3D11CreateDevice");
     const D3D11_QUERY_DESC q{D3D11_QUERY_EVENT, 0};
     CheckTexture(device_->CreateQuery(&q, &done_), "CreateQuery");
+    ComPtr<ID3D11Device5> device5;
+    if (FAILED(device_.As(&device5)) || FAILED(context_.As(&signal_)) ||
+        FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&last_.fence))))
+        signal_.Reset();
     for (int i = 0; i < 2; ++i) {
         const CD3D11_TEXTURE2D_DESC d(PlaneFormat(i, nv12_), width_ >> i, height_ >> i, 1, 1,
                                       D3D11_BIND_SHADER_RESOURCE | (to_cuda_ ? D3D11_BIND_RENDER_TARGET : 0));

@@ -1452,9 +1452,8 @@ int Play(const Options& o) {
     if (g.filmfi && SUCCEEDED(g.filmfi->QueryInterface(filmfi::IID_IFilmFIStatus, reinterpret_cast<void**>(&status)))) {
         filmfi::FilmFIStatus st;
         status->GetStatus(&st);
-        wprintf(L"FilmFI: output %s, %llu frames, %llu interpolated, %dx%d; per frame: analysis %.2f ms, rendered %.2f ms, source %.2f ms\n",
-                st.native_output ? L"D3D11 textures" : L"memory", st.delivered, st.interpolated, st.width, st.height, st.ms_push,
-                st.ms_render, st.ms_source);
+        wprintf(L"FilmFI: output %s, %llu frames, %llu interpolated, %dx%d; %.2f ms per film frame\n",
+                st.native_output ? L"D3D11 textures" : L"memory", st.delivered, st.interpolated, st.width, st.height, st.ms_film);
     }
     // --shot: the picture at the end as BMP.
     if (!o.shot.empty()) {

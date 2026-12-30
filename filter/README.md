@@ -92,7 +92,7 @@ The lines below it show the cadence, the rates, the film grain (only with `KeepG
 | A/V sync: 2 min | the graph below it: how far the picture was ahead of the sound because of the correction (below 0: behind) in the last minutes; the dot is the current frame. Green: the film keeps to its grid. Orange: the film time runs slightly slower (line going down) or faster (going up) until it meets the grid again; during these about 5 s hardly any output frame is an original. The time (1 to 5 min) is chosen so that a whole round fits in, if possible; the height is the largest distance while it keeps to the grid, half a step. Where the film follows evenly, the line stays near 0. It starts anew after a seek |
 | Clock: measuring | the first 30 s with a display or sound device FilmFI does not know yet |
 | Clock: sync off | `ClockSync` 0, or the rate is set by `FILMFI_TARGET_FPS` |
-| Load: 20.0 of 41.7 ms (48 %) | time FilmFI works on one film frame with all its output frames, and the time there is; mean of about a second. Towards 100 % the picture begins to stutter. The renderer uses the same GPU: its work makes the time longer |
+| Load: 20.0 of 41.7 ms (48 %) | time FilmFI works on one film frame with all its output frames, and the time there is; mean of about a second. Work the GPU still has when the output thread has nothing else to do counts, too (`WaitRest`). Towards 100 % the picture begins to stutter. The renderer uses the same GPU: its work makes the time longer |
 
 The first line ("Picture") is one of these:
 
@@ -340,7 +340,9 @@ size and bit depth.
 - `TextureWriter` (`core/texture_writer.h`): CUDA cannot write P010 textures, so it writes a Y and a
   UV texture, and a pixel shader draws them into the target's planes. This runs on a second D3D11
   device, because madVR draws with the first one and a change to its context stops the playback. The
-  sample is delivered when the GPU has finished the texture, else the old picture is read.
+  sample may only be delivered when the GPU has finished the texture, else the old picture is read. The sending thread
+  waits for that (`GpuMark`, a D3D11 fence), while the output thread already hands the next work to the GPU, so that it
+  does not run dry between two frames. Without fences (before Windows 10 1703) the output thread waits.
 - Pictures that are in memory (pass-through, building the engines, messages) are uploaded into the
   textures.
 - Memory is used as before if the setting is off, the renderer does not take textures, it uses

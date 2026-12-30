@@ -41,9 +41,7 @@ void TextureWriter::Write(const void* y, size_t y_pitch, const void* uv, size_t 
     Target& t = Open(target);
     planes_.CopyPlanes({const_cast<void*>(y), const_cast<void*>(uv)}, {y_pitch, uv_pitch}, stream, copied);
     planes_.Draw({planes_.plane_view(0), planes_.plane_view(1)}, {t.views[0].Get(), t.views[1].Get()});
-    FinishFrame(t);
-    // Errors of the CUDA work before; the stream is done.
-    CheckTexture(cudaStreamSynchronize(stream), "CUDA work");
+    FinishFrame(t);  // errors of the CUDA work show at the next wait for it (FilmCore::Stats)
 }
 
 void TextureWriter::Upload(const void* frame, size_t pitch, ID3D11Texture2D* target) {
@@ -54,13 +52,13 @@ void TextureWriter::Upload(const void* frame, size_t pitch, ID3D11Texture2D* tar
 
 void TextureWriter::DrawLayer(const OverlayLayer& layer, ID3D11Texture2D* target) {
     Blend(Open(target), layer);
-    planes_.Finish();
+    done_ = planes_.Submit();
 }
 
 void TextureWriter::FinishFrame(Target& t) {
     if (layer_) Blend(t, *layer_);
     layer_ = nullptr;
-    planes_.Finish();
+    done_ = planes_.Submit();
 }
 
 void TextureWriter::Blend(Target& t, const OverlayLayer& layer) {

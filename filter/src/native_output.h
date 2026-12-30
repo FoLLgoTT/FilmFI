@@ -95,6 +95,7 @@ public:
     bool SetFormat(const FrameFormat& f);
     // Where to put the picture of a sample of our allocator; the memory in it is good for one frame.
     FrameTarget Target(IMediaSample* sample);
+    const GpuMark& done() const { return writer_->done(); }  // when the last frame written is finished
 
 private:
     NativeOutput() = default;

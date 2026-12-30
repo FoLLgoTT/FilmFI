@@ -468,9 +468,12 @@ void FilmFIPropertyPage::UpdateStatus() {
             text += buf;
         }
         if (!failed && !building) {  // the field has room for one of them
-            swprintf_s(buf, L"GPU: analysis %.1f ms, interpolated frame %.1f ms, film frame %.1f ms.\n"
-                            L"Input: %s, output: %s.\n",
-                       st.ms_push, st.ms_render, st.ms_source, st.native_input ? L"D3D11 native" : L"memory",
+            const double budget = st.film_fps > 0 ? 1000 / st.film_fps : 0;
+            if (st.ms_film >= 0 && budget > 0) {
+                swprintf_s(buf, L"Load: %.1f of %.1f ms per film frame (%.0f %%).\n", st.ms_film, budget, 100 * st.ms_film / budget);
+                text += buf;
+            }
+            swprintf_s(buf, L"Input: %s, output: %s.\n", st.native_input ? L"D3D11 native" : L"memory",
                        st.native_output ? L"D3D11 native" : L"memory");
             text += buf;
         }
