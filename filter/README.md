@@ -22,7 +22,7 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | D3D11 native: input | `NativeInput` | `FILMFI_NATIVE_INPUT` (`0`/`1`) | on by default, read when the decoder is connected to the filter; see "Input as textures" |
 | D3D11 native: output | `NativeOutput` | `FILMFI_NATIVE_OUTPUT` (`0`/`1`) | on by default, read when the filter is connected to the renderer; see "Output as textures" |
 | (registry only) | `ClockSync` | `FILMFI_CLOCK_SYNC` (`0`/`1`) | on by default; see "Display clock" |
-| Show the kind of every frame | `ShowFrameKind` | `FILMFI_SHOW_KIND` (`0`/`1`) | debugging, off by default: at the right of the picture, also with Ctrl+J during playback, see "Kinds of frames" |
+| Show OSD | `ShowFrameKind` | `FILMFI_SHOW_KIND` (`0`/`1`) | debugging, off by default: at the right of the picture, also with Ctrl+J during playback, see "Kinds of frames" |
 | Colour cuts red | `TintCuts` | `FILMFI_TINT_CUTS` (`0`/`1`) | debugging, off by default: at every detected cut the output frames from the last film frame of the shot to the cut are tinted red. Not where nothing is analysed: output at the film's own rate, or strength off at a whole ratio |
 | Log file | `Log`, `LogPairs` | `FILMFI_LOG` (path), `FILMFI_LOG_PAIRS` | `%LOCALAPPDATA%\FilmFI\filmfi.log`, restarted above 20 MB (the old one is kept as `.old`) |
 

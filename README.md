@@ -191,7 +191,7 @@ All other scenes stay as they are. "Reduced interpolation" steps in only where m
 the picture's width per film frame at the start of a shot, or 5% within one. The other two begin a little earlier, and "Soften
 motion borders" also works when only a part of the picture moves fast, such as a person running past in front of a calm background.
 
-To see where FilmFI takes a scene as very fast, switch on "Show the kind of every frame" on the property page: most
+To see where FilmFI takes a scene as very fast, switch on "Show OSD" on the property page: most
 frames are then named "fast scene". The exact rules are in the [technical notes](filter/README.md#decisions-per-pair).
 
 ### Soften motion borders
@@ -272,7 +272,7 @@ A camera moves the whole picture in a simple way: a pan, a zoom, a rotation or a
 This also helps with repeating patterns such as railings or windows, where the network can be off by a whole bar or window.
 
 If less than about a third of the picture follows a common motion, the network's motion is used everywhere. The option is on by default.
-"Show the kind of every frame" on the property page shows how much of the picture follows the camera, for example
+"Show OSD" on the property page shows how much of the picture follows the camera, for example
 "Camera: active, 62 % of the picture". The exact rules are in the [technical notes](filter/README.md#camera-motion-fit).
 
 ## Film grain
@@ -292,8 +292,8 @@ where it is on the screen, and is mixed so that it keeps its strength:
 - **Very strong noise** also has coarse blotches. A second round separates those too.
 - **Hardly any grain:** the picture is interpolated as without the option.
 
-The option is on by default. It costs a little GPU time. Whether it is at work is shown in the picture by "Show the kind of
-every frame" on the property page: "Grain: detected", "detected, coarse" for very strong noise, or "too little". The exact
+The option is on by default. It costs a little GPU time. Whether it is at work is shown in the picture by "Show
+OSD" on the property page: "Grain: detected", "detected, coarse" for very strong noise, or "too little". The exact
 rules are in the [technical notes](filter/README.md#film-grain).
 
 ## Cuts and flashes
@@ -334,7 +334,7 @@ question as well and is treated the same way.
 A few flashes still count as cuts, mainly if one of the frames is almost entirely white or black. The two frames
 are then not interpolated, and the last motion goes on, as at a cut.
 
-To see the decisions while a film plays, open the filter's property page: "Show the kind of every frame" names
+To see the decisions while a film plays, open the filter's property page: "Show OSD" names
 each output frame in the picture, and "Colour cuts red" tints the last frames before every detected cut. The exact rules and
 thresholds are in the [technical notes](filter/README.md#decisions-per-pair).
 
@@ -382,7 +382,7 @@ output frame is a film frame here (with the base rate "Film rate" at strengths a
 about 5 seconds, which sets the picture back by 8.3 ms against the sound. So 19% of the output frames are film frames
 instead of 20%, and picture and sound are at most about 4 ms apart.
 
-With "Show the kind of every frame" the picture shows the measured correction and a small graph like the one above: how far
+With "Show OSD" the picture shows the measured correction and a small graph like the one above: how far
 the picture is ahead of the sound, green while the film keeps the pattern and orange while it runs slower or faster. The
 details are in [filter/README.md](filter/README.md#display-clock).
 
@@ -450,7 +450,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | … Relative strength | Off, 10% to 100% (default) of the strength at the top: how far these frames move |
 | Fast scenes: Reduced network resolution | off (default) / on: not recommended, parts of objects flicker visibly more (see [there](#reduced-network-resolution)) |
 | D3D11 native: input, output | on (default) / off, each: decoded frames come from LAV Video, and finished frames go to madVR, as textures on the GPU instead of through memory, which costs less time per frame. The input needs LAV's hardware decoder "D3D11" with the device "Automatic (Native)". Where the other side does not support it, the frames go through memory. Counts from the next video on |
-| Debugging | show the kind of every frame (also Ctrl+J in the player), colour cuts red: both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
+| Debugging | show OSD: what every output frame is, drawn into the picture (also Ctrl+J in the player), colour cuts red: both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
 
 "Apply" takes effect at once. The page also shows the live status: source and output rate,

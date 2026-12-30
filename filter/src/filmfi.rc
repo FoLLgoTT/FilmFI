@@ -40,8 +40,8 @@ BEGIN
     AUTOCHECKBOX    "Log every frame pair", IDC_LOG_PAIRS, 110, 235, 100, 10
     PUSHBUTTON      "Open folder", IDC_OPEN_LOG, 218, 233, 50, 14
     LTEXT           "Debugging:", -1, 12, 250, 44, 8
-    AUTOCHECKBOX    "Show the kind of every frame", IDC_SHOW_KIND, 58, 249, 112, 10
-    AUTOCHECKBOX    "Colour cuts red", IDC_TINT_CUTS, 178, 249, 90, 10
+    AUTOCHECKBOX    "Show OSD", IDC_SHOW_KIND, 58, 249, 50, 10
+    AUTOCHECKBOX    "Colour cuts red", IDC_TINT_CUTS, 110, 249, 100, 10
     GROUPBOX        "Status", -1, 4, 266, 272, 73
     LTEXT           "", IDC_STATUS, 12, 277, 256, 58
 END
