@@ -24,6 +24,7 @@ def scenes(n: int, rng: random.Random):
         length = rng.choice([1, 2, 3, 5, 8, 13, 20, 40, 80, 150])
         motion = rng.choice([0.001, 0.004, 0.01, 0.02, 0.03, 0.05, 0.1])
         ratio = rng.choice([0.1, 0.3, 0.45, 0.6, 0.85, 1.0])
+        steady = rng.uniform(0.08, 0.2) if rng.random() < 0.2 else 0.0
         for k in range(length):
             st = PairStats()
             if k == 0 and out:
@@ -51,6 +52,14 @@ def scenes(n: int, rng: random.Random):
             st.warp_err = st.warp_ratio * st.raw_err
             st.motion_p95 = max(0.0, motion * (0.6 + rng.random() * 0.8))
             st.motion_p50 = st.motion_p95 * (rng.random() * 0.5 if rng.random() < 0.3 else 0.5 + rng.random() * 0.45)
+            if steady and k:
+                # fast flight over a rich picture: every pair differs like a cut; now and then one stands out (jump)
+                st.raw_err = steady * (0.8 + rng.random() * 0.4) * (rng.choice([1.6, 3.0]) if rng.random() < 0.05 else 1.0)
+                st.warp_ratio, st.hist_corr = 0.57 + rng.random() * 0.15, 0.97 + rng.random() * 0.03
+                st.structure, st.anchor = 0.3 + rng.random() * 0.12, rng.random() * 0.4
+                st.warp_err = st.warp_ratio * st.raw_err
+                st.motion_p95 = 0.08 + rng.random() * 0.04
+                st.motion_p50 = st.motion_p95 * (0.3 + rng.random() * 0.4)
             out.append(st)
     out = out[:n]
     det = CutDetector()

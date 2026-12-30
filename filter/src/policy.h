@@ -50,6 +50,13 @@ constexpr double kFlashStructure = 0.25, kFlashStructureVeto = 0.39, kFlashHist 
 // network finds wrong motion and the intermediate frame gets blotchy.
 // No cut in 24 excerpts reached 0.056, and none with a structure of at least 0.3 reached 0.02.
 constexpr double kJumpAnchor = 0.065, kJumpAnchorKept = 0.04, kJumpStructure = 0.3;
+// No jump either if the pair is like the ones before it: a steady fast flight or ride over a rich picture differs as much
+// from frame to frame as a cut, all the time. At least kSteadyPairs before it in the shot (jumps count, too, or a scene
+// that begins like this would consist of jumps only), the median motion at least
+// kSteadyMotion, the light the same, and both differences below kSteadyFactor times their median (up to 1.42 in such a scene;
+// a real jump measured 15).
+constexpr double kSteadyFactor = 1.5, kSteadyMotion = 0.03, kSteadyHist = 0.85;
+constexpr int kSteadyPairs = 3;
 // kSameStructure or the flash rule: the same picture in other light. Neither a cut nor held (veto).
 bool SamePicture(const PairStats& s);
 // Another shot whatever the difference: hardly any structure is left, and the flow finds motion everywhere but
@@ -173,12 +180,13 @@ double ModeStrength(Mode m, double custom);
 // everywhere (kCut...).
 // None of them counts if the local structure is kept (structure >= kSameStructure): a flash,
 // explosion or muzzle fire changes the brightness as much as a cut, but not the picture. Nor if part
-// of it is kept, the light changes and the picture hardly moves (kFlash...). A jump (kJumpAnchor) is no cut either.
+// of it is kept, the light changes and the picture hardly moves (kFlash...). A jump (kJumpAnchor) is no cut either,
+// and in a steady fast scene (kSteady...) the pair is not even a jump.
 class CutDetector {
 public:
     bool Push(const PairStats& s);
     bool jump() const { return jump_; }  // the last pair would have been a cut, but is a jump within the shot
-    void Reset() { prev_.clear(); prev_warp_.clear(); jump_ = false; }
+    void Reset() { prev_.clear(); prev_warp_.clear(); shot_.clear(); shot_warp_.clear(); jump_ = false; }
 
     double warp_ratio = 0.6;  // 0.8 until 19 Dec 2026; IFRNet explains cuts with 0.77-0.80
     double raw_err = 0.12;
@@ -192,6 +200,7 @@ public:
 private:
     std::deque<double> prev_;       // raw_err of the previous pairs
     std::deque<double> prev_warp_;  // warp_err of the previous pairs
+    std::deque<double> shot_, shot_warp_;  // both with the jumps, for the steady scene
     bool jump_ = false;
 };
 

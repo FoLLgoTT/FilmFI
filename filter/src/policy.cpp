@@ -390,6 +390,18 @@ bool CutDetector::Push(const PairStats& s) {
     if (s.structure >= 0 && s.structure < kCutStructure && s.warp_ratio > kCutRatio && s.motion_p50 >= kCutMotion) cut = true;
     if (SamePicture(s)) cut = false;
     jump_ = cut && s.anchor >= (s.structure >= kJumpStructure ? kJumpAnchorKept : kJumpAnchor);
+    if (jump_ && shot_.size() >= kSteadyPairs && s.motion_p50 >= kSteadyMotion && s.hist_corr >= kSteadyHist &&
+        s.raw_err < kSteadyFactor * Median(shot_) && s.warp_err < kSteadyFactor * Median(shot_warp_))
+        cut = jump_ = false;
+    if (cut && !jump_) {
+        shot_.clear();
+        shot_warp_.clear();
+    } else {
+        shot_.push_back(s.raw_err);
+        shot_warp_.push_back(s.warp_err);
+        if (shot_.size() > history) shot_.pop_front();
+        if (shot_warp_.size() > history) shot_warp_.pop_front();
+    }
     if (cut) {  // the pairs before belong to another shot, or say nothing about the ones after the jump
         prev_.clear();
         prev_warp_.clear();

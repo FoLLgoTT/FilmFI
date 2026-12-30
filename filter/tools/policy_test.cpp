@@ -82,6 +82,42 @@ int main(int argc, char** argv) {
                     mode_name.c_str(), lookahead, n, mismatches, cut_mismatches, ok ? "ok" : "FAIL");
     }
     {
+        // A steady fast flight, measured: raw_err, warp_err, hist_corr, motion_p50; no pair is a jump. Then the same pair
+        // standing out, with other light and with little motion: a jump each time, but not the pair after it. Then a
+        // new shot that is as fast from its first pair (or a seek into it): jumps only until three pairs are known.
+        struct Step { double raw, warp, hist, p50; bool jump; };
+        const Step steps[] = {{0.0888, 0.0577, 0.99, 0.054, false}, {0.1014, 0.0618, 0.99, 0.046, false}, {0.1138, 0.0756, 0.98, 0.050, false},
+                              {0.1187, 0.0805, 0.99, 0.058, false}, {0.1271, 0.0847, 0.97, 0.062, false}, {0.1312, 0.0794, 0.99, 0.055, false},
+                              {0.1239, 0.0753, 0.99, 0.061, false}, {0.1469, 0.0893, 0.99, 0.083, false}, {0.2500, 0.1700, 0.99, 0.060, true},
+                              {0.1300, 0.0800, 0.99, 0.060, false}, {0.1000, 0.0650, 0.99, 0.050, false}, {0.1050, 0.0680, 0.99, 0.050, false},
+                              {0.1300, 0.0800, 0.99, 0.060, false}, {0.1100, 0.0700, 0.99, 0.050, false}, {0.1100, 0.0700, 0.99, 0.050, false},
+                              {0.1100, 0.0700, 0.99, 0.050, false}, {0.1300, 0.0800, 0.80, 0.060, true},  {0.1100, 0.0700, 0.99, 0.050, false},
+                              {0.1100, 0.0700, 0.99, 0.050, false}, {0.1100, 0.0700, 0.99, 0.050, false}, {0.1300, 0.0800, 0.99, 0.020, true},
+                              {0, 0, 0, 0, false},                  {0.2000, 0.1300, 0.99, 0.060, true},  {0.2100, 0.1350, 0.99, 0.060, true},
+                              {0.1900, 0.1250, 0.99, 0.060, true},  {0.2200, 0.1400, 0.99, 0.060, false}, {0.2000, 0.1300, 0.99, 0.060, false}};
+        CutDetector cuts;
+        int bad = 0;
+        for (const Step& s : steps) {
+            if (s.raw == 0) {
+                cuts.Reset();
+                continue;
+            }
+            PairStats st;
+            st.raw_err = s.raw;
+            st.warp_err = s.warp;
+            st.warp_ratio = s.warp / s.raw;
+            st.hist_corr = s.hist;
+            st.structure = 0.35;
+            st.anchor = 0.25;
+            st.motion_p50 = s.p50;
+            st.motion_p95 = 0.1;
+            bad += cuts.Push(st) || cuts.jump() != s.jump;
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("steady fast scene: %zu pairs, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad, bad ? "FAIL" : "ok");
+    }
+    {
         // ResolutionSwitch (filmvfi.realtime.AdaptiveVFI): motion_p95, motion_p50 / motion_p95 and
         // cut per pair, expected level of the next pair (0 base, 1 fast). A mostly still picture
         // (ratio below 0.2) neither switches up nor keeps the fast set.

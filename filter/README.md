@@ -407,6 +407,9 @@ brightness: correlation in small windows after warping, weighted by their differ
   more, or by 0.04 or more if the structure is at least 0.3; of about 450 cuts in 24 excerpts none reached
   0.056, and none with that much structure 0.02. Such a pair (reason "jump") does not begin a new shot. It is not
   interpolated either, as the intermediate frame would be blotchy.
+  In a steady fast flight or ride over a rich picture every pair differs as much as a cut. A jump stands out from the pairs before it,
+  such a pair does not: with at least three pairs before it in the shot (jumps included), a median motion of at least 3 % of the width, a histogram
+  correlation of at least 0.85 and both differences (as they are and after warping) below 1.5× their medians it is a pair like any other.
   At a cut the last film frame of the shot moves on until the next one begins, with the motion of the
   pair before and the same strength; at the picture edges and behind moving objects that has to invent
   content. The same goes for every other pair without usable motion (veto, jump), also for up to three in a

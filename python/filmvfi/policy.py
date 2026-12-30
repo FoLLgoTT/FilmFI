@@ -37,6 +37,8 @@ FLASH_STRUCTURE, FLASH_STRUCTURE_VETO, FLASH_HIST, FLASH_MOTION = 0.25, 0.39, 0.
 # matches clearly better than others (realtime.anchor). Not interpolated either.
 # No cut in 24 excerpts reached 0.056, and none with a structure of at least 0.3 reached 0.02.
 JUMP_ANCHOR, JUMP_ANCHOR_KEPT, JUMP_STRUCTURE = 0.065, 0.04, 0.3
+# No jump either if the pair is like the ones before it: a steady fast flight or ride (see filter/src/policy.h).
+STEADY_FACTOR, STEADY_MOTION, STEADY_HIST, STEADY_PAIRS = 1.5, 0.03, 0.85, 3
 # Another shot whatever the difference: hardly any structure left, motion everywhere, badly explained.
 CUT_STRUCTURE, CUT_RATIO, CUT_MOTION = 0.25, 0.75, 0.03
 # Not held (veto) from this structure on if most of the picture moves (water, smoke).
@@ -158,11 +160,15 @@ class CutDetector:
         self.jump_warp, self.warp_factor = jump_warp, warp_factor
         self.prev: list[float] = []
         self.prev_warp: list[float] = []
+        self.shot: list[float] = []       # both with the jumps, for the steady scene
+        self.shot_warp: list[float] = []
         self.jump = False   # the last pair would have been a cut, but is a jump within the shot
 
     def reset(self):
         self.prev = []
         self.prev_warp = []
+        self.shot = []
+        self.shot_warp = []
 
     @staticmethod
     def _median(values):
@@ -181,6 +187,15 @@ class CutDetector:
         if same_picture(st):
             cut = False
         self.jump = cut and st.anchor >= (JUMP_ANCHOR_KEPT if st.structure >= JUMP_STRUCTURE else JUMP_ANCHOR)
+        if (self.jump and len(self.shot) >= STEADY_PAIRS and st.motion_p50 >= STEADY_MOTION and st.hist_corr >= STEADY_HIST
+                and st.raw_err < STEADY_FACTOR * self._median(self.shot)
+                and st.warp_err < STEADY_FACTOR * self._median(self.shot_warp)):
+            cut = self.jump = False
+        if cut and not self.jump:
+            self.shot, self.shot_warp = [], []
+        else:
+            self.shot = (self.shot + [st.raw_err])[-self.history:]
+            self.shot_warp = (self.shot_warp + [st.warp_err])[-self.history:]
         if cut:  # the pairs before belong to another shot, or say nothing about the ones after the jump
             self.prev, self.prev_warp = [], []
             return not self.jump
