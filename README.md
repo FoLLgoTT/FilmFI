@@ -440,7 +440,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 
 | Setting | Choices |
 |---|---|
-| Strength | Off (film frames, evenly blended), 0% to 95% in steps of 5% (default 60%), Maximum |
+| Strength | Off (film frames, evenly blended), 0% to 95% in steps of 5%, Maximum (default) |
 | Base rate | Film rate (default), Half output rate: how the frames are placed where the output rate is no whole multiple of the film rate, such as 24 to 60 (see [24 fps to 60 Hz](#24-fps-to-60-hz)) |
 | Network resolution | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25 (default), 0.21875, 0.1875: network size relative to the format, UHD or FHD (videos up to 1920x1080 count as FHD, larger ones as UHD). Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
 | Double the network size for FHD and smaller | on (default): the same network as for UHD, at 0.25 960 pixels wide / off: half of that, less GPU load |

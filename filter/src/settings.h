@@ -25,7 +25,7 @@ constexpr int kMaxFpsCount = 3;
 constexpr double kBlendMotionMax = 1.0;
 
 struct Settings {
-    Mode mode = Mode::Level3;
+    Mode mode = Mode::Level5;
     Spacing spacing = Spacing::Swing;  // where the intermediate frames stand at ratios like 24 -> 60, below full strength
     double network_res = 0.25; // network size relative to UHD, or to FHD for FHD and smaller: kNetworkResolutions
     bool double_fhd = true;    // twice network_res for FHD and smaller: the same network as UHD
@@ -48,7 +48,7 @@ struct Settings {
     bool native_input = true;  // decoded frames as D3D11 textures, if the decoder has them (read at the connection)
     bool native_output = true; // finished frames as D3D11 textures, if the renderer takes them (read at the connection)
     bool clock_sync = true;    // output frames at the display's measured rate instead of the nominal one (clock_sync.h)
-    double custom = 0.6;       // Custom: fixed strength, kCustomMin..kCustomMax
+    double custom = 1.0;       // Custom: fixed strength, kCustomMin..kCustomMax
     bool log = false;          // write %LOCALAPPDATA%\FilmFI\filmfi.log
     bool log_pairs = false;    // with log: statistics and decision of every pair
 

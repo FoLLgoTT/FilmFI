@@ -82,7 +82,7 @@ struct Tip {
 const Tip kTips[] = {
     {{IDC_STRENGTH, IDC_STRENGTH_LABEL, IDC_STRENGTH_TEXT},
      L"How smooth motion becomes. Low values keep more of the film's motion, Maximum is fully smooth. "
-     L"0% leaves the least motion that is possible. Off shows only the film frames, evenly blended where the rates need it.\n\nDefault: 60%"},
+     L"0% leaves the least motion that is possible. Off shows only the film frames, evenly blended where the rates need it.\n\nDefault: Maximum"},
     {{IDC_SPACING, IDC_SPACING_LABEL},
      L"Where the film rate does not fit into the output rate a whole number of times, as with 24 to 60, 25 to 60 or 24 to 50 fps, a reduced "
      L"strength alone would leave an uneven rhythm such as 3:2 pulldown. This sets the rate whose even judder is left instead. "
