@@ -137,6 +137,8 @@ public:
     Grain GrainUse(int64_t pair);
     // Share of the picture that follows the fitted camera motion in the pair, 0: none fitted (for Settings::show_kind).
     double CameraUse(int64_t pair);
+    // Width of the black bars at the sides as a share of the frame's width; 0: none, or not known yet.
+    double SideBars() const { return Ready() ? core_->SideBars() : 0; }
     // A pushed source frame from the GPU copy.
     bool RenderSource(uint64_t seq, const FrameTarget& dst);
     // Debugging: the frames rendered from here on are tinted red.

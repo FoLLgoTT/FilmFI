@@ -72,7 +72,11 @@ again; the setting itself stays as it is. It takes effect after the frames the r
 with the next frames. The key goes on to the player and the renderer (madVR shows its own statistics with it). FilmFI
 watches it with a keyboard hook, because madVR keeps it from everybody else.
 
-The lines below it show the cadence, the rates, the film grain (only with `KeepGrain`, see "Film grain"), the camera motion, the display clock (see "Display clock") and the load:
+The text is at the right edge of the video frame, in the middle of its height. Black bars at both sides that belong to the
+video (4:3 in a 16:9 frame) move it into the picture: after a second of film, and up to 10 seconds after a change to wider
+bars. What the player cuts off is not known here. Without interpolation nothing is measured, the text stays at the edge.
+
+The lines below these two show the cadence, the rates, the film grain (only with `KeepGrain`, see "Film grain"), the camera motion, the display clock (see "Display clock") and the load:
 
 | Text | Meaning |
 |---|---|
@@ -103,10 +107,10 @@ The first line ("Picture") is one of these:
 | Interpolated | intermediate frame |
 | Held before cut | last film frame of a shot, stands until the cut because no motion of the shot is known |
 | Continued before cut | the same, moved on: the usual case at a cut |
-| Held, flash or jump | film frame before an abrupt change within a shot: lightning, a new pose in drawn animation |
+| Held, abrupt change | film frame before an abrupt change within a shot: lightning, a new pose in drawn animation, something large passing close to the camera |
 | Black, early at cut | the black picture after a cut, before its time |
 | Held, motion unclear | film frame, because the flow explains almost nothing (veto) |
-| Continued, flash or jump; Continued, motion unclear | the same two, moved on |
+| Continued, abrupt change; Continued, motion unclear | the same two, moved on |
 | Original, fast scene; Blend, fast scene | even blend on very fast motion (`FastBlend`): film frame, or two of them blended |
 | Interpolated, fast scene | a normal intermediate frame in the same scenes: all frames interpolated at a whole ratio or with `BlendMotion` at 1, or both film frames at the same place |
 | Moved a little, fast scene | film frame of the even blend, moved a little (`BlendMotion`) |
@@ -430,7 +434,8 @@ brightness: correlation in small windows after warping, weighted by their differ
   motion → even blend (below); otherwise the mode's strength.
 - The motion (median and 95th percentile) is measured without black bars: they stand still and would lower it,
   so that both reactions to very fast motion, the even blend and the smaller network, would come too rarely. A bar
-  is what stayed black (luma up to 6/255) at an edge during the last 10 s (`BarHistory`), so it does not change with
+  is what stayed black (luma up to 6/255, or a raised black of up to 16/255 that is the same in all four corners of
+  the frame) at an edge during the last 10 s (`BarHistory`), so it does not change with
   dark scenes. Each edge counts on its own: nothing is left out that showed a picture or subtitles.
   Pairs with more than a quarter black at an edge are dark pictures and are not used. Black on all four sides is
   text on black, not bars. The difference, histogram and structure values include the bars.

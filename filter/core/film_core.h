@@ -113,11 +113,17 @@ class BarHistory {
 public:
     void Push(const PairStatsRaw& raw, const NetGeometry& g);  // the network size may change from pair to pair
     BlackEdges Get(const NetGeometry& g) const;
+    // Width of the black bars at the sides as a share of the frame's width, 0 without any or before a second of film. Unlike
+    // Get, a scene with dark sides does not count: see FindSides.
+    double Sides() const { return sides_; }
 
 private:
     static constexpr size_t kLength = 240;
     struct Shares { double left, right, top, bottom; };  // of the width or height
+    Shares Narrowest() const;  // not without pairs
+    void FindSides();
     std::deque<Shares> pairs_;
+    double sides_ = 0;
 };
 
 // Page-locks ordinary host memory for faster copies; the memory must not share a page with other data
@@ -209,6 +215,7 @@ public:
     double ChromaGrainLevel();
     bool ChromaGrainSplit() const { return grain_split_ && chroma_split_; }
     // What SetGrain does with this pair (Synthesize with t below 1): too little grain, one round, or two for coarse noise.
+    double SideBars() const { return bars_.Sides(); }  // see BarHistory::Sides
     enum class GrainUse { Little, Fine, Coarse };
     GrainUse PlanGrain(int pair);
     // The output buffer (-1) or a source frame tinted red, into the output buffer.

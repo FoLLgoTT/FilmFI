@@ -47,8 +47,9 @@ public:
     KindOverlay();
     ~KindOverlay();
     // The text with the graph (may be null) as a layer for frames of this format, valid until the next call; null if the
-    // frame is too small or has another layout.
-    const OverlayLayer* Render(const FrameFormat& f, Transfer transfer, const std::wstring& text, const OverlayGraph* graph);
+    // frame is too small or has another layout. bar: width of a black bar at the right as a share of the frame's width, the
+    // text stays to the left of it.
+    const OverlayLayer* Render(const FrameFormat& f, Transfer transfer, const std::wstring& text, const OverlayGraph* graph, double bar);
     // Draws the layer into a frame in memory.
     static void Blend(BYTE* frame, const FrameFormat& f, const OverlayLayer& layer);
 

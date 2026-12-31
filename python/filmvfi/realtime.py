@@ -313,6 +313,15 @@ def structure(w0: torch.Tensor, w1: torch.Tensor) -> float:
 
 
 BAR_LUMA = 6 / 255   # as kBarLuma in filter/core/kernels.h
+RAISED_BLACK, CORNER_SPREAD, CORNER_NOISE = 16 / 255, 1 / 255, 1.5 / 255   # as kRaisedBlack and so on there
+
+
+def black_luma(y: torch.Tensor) -> float:
+    """Luma up to which pixels of the frame (nh x nw) are black bars, as BlackLuma in kernels.cu."""
+    corners = [float(y[r, c]) for r in (0, -1) for c in (0, -1)]
+    if max(corners) <= RAISED_BLACK and max(corners) - min(corners) <= CORNER_SPREAD:
+        return max(BAR_LUMA, max(corners) + CORNER_NOISE)
+    return BAR_LUMA
 
 
 class BarHistory:
@@ -325,7 +334,8 @@ class BarHistory:
     def push(self, x0: torch.Tensor, x1: torch.Tensor) -> tuple[int, int, int, int]:
         """Adds a pair and returns the width of the bars: left, right, upper, lower."""
         nh, nw = x0.shape[-2:]
-        lit = torch.maximum(luma(x0), luma(x1)).reshape(nh, nw) > BAR_LUMA
+        y0, y1 = luma(x0).reshape(nh, nw), luma(x1).reshape(nh, nw)
+        lit = (y0 > black_luma(y0)) | (y1 > black_luma(y1))
         cols, rows = lit.any(0).nonzero().flatten(), lit.any(1).nonzero().flatten()
         size = (nw, nw, nh, nh)
         if len(cols):

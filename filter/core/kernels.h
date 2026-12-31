@@ -160,6 +160,9 @@ constexpr int kHistBins = 32;
 constexpr int kMotionBins = 1024;
 constexpr float kMotionMax = 0.25f;
 constexpr float kBarLuma = 6.0f / 255.0f;  // luma of black bars at most (compression noise); dark scenes are above
+// Some films have bars of a raised black: up to kRaisedBlack if all four corners of the frame are equal within kCornerSpread,
+// and kCornerNoise above them.
+constexpr float kRaisedBlack = 16.0f / 255.0f, kCornerSpread = 1.0f / 255.0f, kCornerNoise = 1.5f / 255.0f;
 // Black at the left, right, upper and lower edge in network pixels.
 struct BlackEdges {
     int left, right, top, bottom;
@@ -171,7 +174,7 @@ struct PairStatsRaw {
     unsigned int hist_a[kHistBins], hist_b[kHistBins];
     unsigned int motion[kMotionBins];  // motion of the inner area without black bars
     // Extent of the picture without black bars in either frame, each counted from the opposite edge
-    // (0: nothing brighter than kBarLuma): nw - left bar, right end, nh - upper bar, lower end.
+    // (0: nothing brighter than black): nw - left bar, right end, nh - upper bar, lower end.
     int from_left, to_right, from_top, to_bottom;
     double struct_sum;       // structure: sum of window difference x window correlation
     double diff_sum;         // sum of the window differences

@@ -295,7 +295,8 @@ void BuildOverlay::Draw(BYTE* frame, const FrameFormat& f, int visible_height, T
 KindOverlay::KindOverlay() = default;
 KindOverlay::~KindOverlay() = default;
 
-const OverlayLayer* KindOverlay::Render(const FrameFormat& f, Transfer transfer, const std::wstring& text, const OverlayGraph* graph) {
+const OverlayLayer* KindOverlay::Render(const FrameFormat& f, Transfer transfer, const std::wstring& text, const OverlayGraph* graph,
+                                        double bar) {
     if (!CanDraw(f, f.height)) return nullptr;
     const int W = f.width, H = f.height;
     const int lines = Lines(text);
@@ -305,7 +306,7 @@ const OverlayLayer* KindOverlay::Render(const FrameFormat& f, Transfer transfer,
     const int pad = line_h / 2 & ~1;
     // Just enough for the longest lines, a cadence of 12 film frames among them.
     const int w = (std::min)(W * 95 / 100, line_h * 66 / 5 + 2 * pad) & ~1, h = text_h + 2 * pad;
-    const int x0 = (W - w - W / 160) & ~1, y0 = (H - h) / 2 & ~1;
+    const int x0 = (W - static_cast<int>(std::ceil(bar * W)) - w - W / 160) & ~1, y0 = (H - h) / 2 & ~1;
     if (x0 < 0 || y0 < 0) return nullptr;
 
     const int mask_w = w - 2 * pad;

@@ -578,6 +578,15 @@ __device__ __forceinline__ int WarpMax(int v) {
     return v;
 }
 
+// Luma up to which a frame's pixels are black bars. The bars reach into the corners, whichever edges they are at.
+__device__ __forceinline__ float BlackLuma(const float* p, const NetGeometry& g) {
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, right = g.nw - 1, below = static_cast<size_t>(g.nh - 1) * g.pw;
+    const float c0 = NetLuma(p, 0, plane), c1 = NetLuma(p, right, plane);
+    const float c2 = NetLuma(p, below, plane), c3 = NetLuma(p, below + right, plane);
+    const float lo = fminf(fminf(c0, c1), fminf(c2, c3)), hi = fmaxf(fmaxf(c0, c1), fmaxf(c2, c3));
+    return hi <= kRaisedBlack && hi - lo <= kCornerSpread ? fmaxf(kBarLuma, hi + kCornerNoise) : kBarLuma;
+}
+
 // Extent of the picture without black bars, one thread per pixel of the nw x nh crop.
 __global__ void PictureExtentKernel(const float* a, const float* b, NetGeometry g, PairStatsRaw* out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -586,7 +595,7 @@ __global__ void PictureExtentKernel(const float* a, const float* b, NetGeometry 
     if (x < g.nw && y < g.nh) {
         const size_t plane = static_cast<size_t>(g.pw) * g.ph;
         const size_t i = static_cast<size_t>(y) * g.pw + x;
-        lit = fmaxf(NetLuma(a, i, plane), NetLuma(b, i, plane)) > kBarLuma;
+        lit = NetLuma(a, i, plane) > BlackLuma(a, g) || NetLuma(b, i, plane) > BlackLuma(b, g);
     }
     const int from_left = WarpMax(lit ? g.nw - x : 0), to_right = WarpMax(lit ? x + 1 : 0);
     const int from_top = WarpMax(lit ? g.nh - y : 0), to_bottom = WarpMax(lit ? y + 1 : 0);

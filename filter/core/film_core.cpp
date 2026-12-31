@@ -773,13 +773,32 @@ void BarHistory::Push(const PairStatsRaw& r, const NetGeometry& g) {
     const double w = g.nw, h = g.nh;
     pairs_.push_back({left / w, right / w, top / h, bottom / h});
     if (pairs_.size() > kLength) pairs_.pop_front();
+    FindSides();
+}
+
+BarHistory::Shares BarHistory::Narrowest() const {
+    Shares m = pairs_.front();
+    for (const Shares& p : pairs_)
+        m = {std::min(m.left, p.left), std::min(m.right, p.right), std::min(m.top, p.top), std::min(m.bottom, p.bottom)};
+    return m;
+}
+
+void BarHistory::FindSides() {
+    const Shares m = Narrowest();
+    const double sides = std::min(m.left, m.right);
+    // Known bars stay until the picture reaches into them, dark scenes only widen the black.
+    if (sides < sides_) sides_ = sides < 0.01 ? 0.0 : sides;
+    // New ones are equally wide at both sides and do not change; the sides of a dark scene differ or move with the picture.
+    // Black all around is text on black, as in Bars (kernels.cu).
+    if (pairs_.size() < 24 || sides < 0.01 || sides <= sides_ || std::fabs(m.left - m.right) > 0.01 || std::min(m.top, m.bottom) > 0.02)
+        return;
+    const auto same = [&](const Shares& p) { return p.left - m.left <= 0.005 && p.right - m.right <= 0.005; };
+    if (2 * std::count_if(pairs_.begin(), pairs_.end(), same) >= static_cast<std::ptrdiff_t>(pairs_.size())) sides_ = sides;
 }
 
 BlackEdges BarHistory::Get(const NetGeometry& g) const {
     if (pairs_.empty()) return {kNoBars, kNoBars, kNoBars, kNoBars};
-    Shares m = pairs_.front();
-    for (const Shares& p : pairs_)
-        m = {std::min(m.left, p.left), std::min(m.right, p.right), std::min(m.top, p.top), std::min(m.bottom, p.bottom)};
+    const Shares m = Narrowest();
     auto px = [](double share, int n) { return static_cast<int>(share * n + 0.5); };
     return {px(m.left, g.nw), px(m.right, g.nw), px(m.top, g.nh), px(m.bottom, g.nh)};
 }

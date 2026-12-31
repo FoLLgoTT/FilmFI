@@ -362,6 +362,7 @@ private:
     // (throws TextureError).
     void DrawKind(const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next = false);
     KindOverlay kind_overlay_;
+    double side_bars_ = 0;           // Interpolator::SideBars, as used for the place of kind_overlay_
     Interpolator::Grain grain_ = Interpolator::Grain::Unknown;  // in the last frame made; source frames leave it
     double camera_used_ = 0;  // likewise: share of the picture that follows the camera motion
     // The last minutes of OutputSlot::film_offset, for the graph.

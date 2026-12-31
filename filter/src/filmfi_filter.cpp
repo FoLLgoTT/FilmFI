@@ -1504,7 +1504,7 @@ void FilmFIFilter::EmitPending(bool final) {
                     DeliverMovingBlend(slot, e, level, step, whole, original);
                 } else if (!uneven && motion_shared_ && level.share < 1.0 && carry > 0 && d.strength < 1e-9 && !d.blend && !(d.black && repeat)) {
                     // As "No usable motion" below, but also here only some of the output frames are made.
-                    DeliverMovingOn(slot, e, level, original, d.cut ? L"Continued before cut" : d.jump ? L"Continued: flash or jump" : L"Continued: motion unclear");
+                    DeliverMovingOn(slot, e, level, original, d.cut ? L"Continued before cut" : d.jump ? L"Continued: abrupt change" : L"Continued: motion unclear");
                 } else if (at <= -limit && !d.blend && back_pair_ >= 0 && back_pair_ == e.pair - 1) {
                     DeliverHeld(slot, *e.a, L"Interpolated", back_pair_, std::min(1.0 + place, 1.0 - kNear));
                 } else if (slot.phase <= kExact) {
@@ -1515,7 +1515,7 @@ void FilmFIFilter::EmitPending(bool final) {
                     DeliverHeld(slot, *e.b, L"Black, early at cut");
                 } else if (d.strength < 1e-9 && !d.blend && at >= limit) {
                     // No usable motion to the next film frame (cut, flash or jump, veto): the last one goes on until then.
-                    DeliverHeld(slot, *e.a, d.cut ? L"Continued before cut" : d.jump ? L"Continued: flash or jump" : L"Continued: motion unclear",
+                    DeliverHeld(slot, *e.a, d.cut ? L"Continued before cut" : d.jump ? L"Continued: abrupt change" : L"Continued: motion unclear",
                                 e.pair, 1.0 + on);
                 } else if (d.blend) {
                     const double weight = BlendWeight(slot.phase, step, repeats), w = whole && !off ? Nearer(weight) : weight;
@@ -1525,7 +1525,7 @@ void FilmFIFilter::EmitPending(bool final) {
                     else DeliverHeld(slot, w < 0.5 ? *e.a : *e.b, off ? L"Blend: mode off" : L"Blend: fast scene", e.pair, w, true);
                 } else if (d.strength < 1e-9 || at < limit) {
                     if (d.strength < 1e-9) ++held_back_;
-                    DeliverHeld(slot, *e.a, d.cut ? L"Held before cut" : d.jump ? L"Held: flash or jump" : d.strength < 1e-9 ? L"Held: motion unclear" : fast ? L"Original: fast scene" : original);
+                    DeliverHeld(slot, *e.a, d.cut ? L"Held before cut" : d.jump ? L"Held: abrupt change" : d.strength < 1e-9 ? L"Held: motion unclear" : fast ? L"Original: fast scene" : original);
                 } else if (at > 1.0 - limit) {
                     DeliverHeld(slot, *e.b, fast ? L"Original: fast scene" : L"Original");
                 } else {
@@ -1989,7 +1989,9 @@ void FilmFIFilter::DrawKind(const FrameTarget& dst, const OutputSlot& slot, cons
         }
         text += LoadText();
     }
-    const OverlayLayer* layer = kind_overlay_.Render(out_fmt_, transfer_, text, graph.points.empty() ? nullptr : &graph);
+    // Measured to about a network pixel: smaller changes do not move the text.
+    if (const double bars = sched_.pass_through() ? 0 : interp_.SideBars(); bars == 0 || std::fabs(bars - side_bars_) > 0.004) side_bars_ = bars;
+    const OverlayLayer* layer = kind_overlay_.Render(out_fmt_, transfer_, text, graph.points.empty() ? nullptr : &graph, side_bars_);
     if (!layer) return;
     if (!dst.texture) KindOverlay::Blend(dst.data, out_fmt_, *layer);
     else if (with_next) dst.writer->SetLayer(layer);
