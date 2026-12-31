@@ -315,11 +315,13 @@ bool ShotPolicy::FastState(const Entry& e) {
 }
 
 Decision ShotPolicy::Decide(const Entry& e) {
-    const bool fast = FastState(e);
+    const bool before = fast_on_, fast = FastState(e);
     Decision d;
+    d.very_fast = fast || (e.cut && before);
     if (e.cut) {
         d.reason = "cut";
         d.cut = true;
+        d.fast_cut = before;
         d.black = e.st.black_b >= kBlackShare;
     } else if (!active_) {
         d.reason = "off";
@@ -330,6 +332,7 @@ Decision ShotPolicy::Decide(const Entry& e) {
     } else if (e.st.warp_ratio > kVetoRatio && e.st.motion_p95 >= kMinMotion && e.st.structure >= 0 && !SamePicture(e.st) &&
                !(e.st.structure >= kMovingStructure && e.st.motion_p50 >= kMovingMotion)) {
         d.reason = "veto";
+        d.veto = true;
     } else if (fast_ && fast) {
         d.reason = "fast";
         d.blend = true;
@@ -389,6 +392,22 @@ bool CutDetector::FastShotGoesOn(const PairStats& s) const {
            s.warp_err < kSteadyFactor * std::max(Median(shot_warp_), shot_warp_.back());
 }
 
+bool CutDetector::StillPassing(const PairStats& s) const {
+    return since_jump_ > 0 && !shot_.empty() && s.hist_corr >= kSteadyHist && s.structure >= kJumpStructure &&
+           s.raw_err < kPassingFactor * shot_.back() && s.warp_err < kPassingFactor * shot_warp_.back();
+}
+
+bool CutDetector::StructureDrops(const PairStats& s) const {
+    return shot_structure_.size() >= kSteadyPairs && s.structure >= 0 && s.structure < kDropStructure && s.warp_ratio > kDropRatio &&
+           s.motion_p50 >= kDropMotion && Median(shot_structure_) >= kDropFrom &&
+           s.warp_err > kDropFactor * std::max(Median(shot_warp_), 0.004);
+}
+
+bool CutDetector::OtherPicture(const PairStats& s) const {
+    return !shot_warp_.empty() && s.structure >= 0 && s.anchor >= 0 && s.anchor < kOtherAnchor && s.hist_corr < kOtherHist && s.warp_ratio > kOtherRatio &&
+           s.warp_err > kDropFactor * Median(shot_warp_);
+}
+
 bool CutDetector::Push(const PairStats& s) {
     bool cut = (s.warp_ratio > warp_ratio && s.raw_err > raw_err) || s.hist_corr < hist;
     if (!cut && s.warp_ratio > warp_ratio && s.raw_err > jump_raw && !prev_.empty())
@@ -396,16 +415,19 @@ bool CutDetector::Push(const PairStats& s) {
     if (!cut && s.warp_ratio > warp_ratio && s.warp_err > jump_warp && !prev_warp_.empty())
         cut = s.warp_err > warp_factor * std::max(Median(prev_warp_), 0.004);
     if (s.structure >= 0 && s.structure < kCutStructure && s.warp_ratio > kCutRatio && s.motion_p50 >= kCutMotion) cut = true;
+    if (StructureDrops(s) || OtherPicture(s)) cut = true;
     if (SamePicture(s)) cut = false;
     jump_ = cut && s.anchor >= (s.structure >= kJumpStructure ? kJumpAnchorKept : kJumpAnchor);
     if (jump_ && shot_.size() >= kSteadyPairs && s.motion_p50 >= kSteadyMotion && s.hist_corr >= kSteadyHist &&
         s.raw_err < kSteadyFactor * Median(shot_) && s.warp_err < kSteadyFactor * Median(shot_warp_))
         cut = jump_ = false;
+    if (jump_ && StillPassing(s)) cut = jump_ = false;
     if (cut && !jump_ && FastShotGoesOn(s)) cut = false;
     if (cut && !jump_) {
         shot_.clear();
         shot_warp_.clear();
         shot_motion_.clear();
+        shot_structure_.clear();
         since_jump_ = history;
     } else {
         since_jump_ = jump_ ? 0 : std::min(since_jump_ + 1, history);
@@ -413,6 +435,8 @@ bool CutDetector::Push(const PairStats& s) {
         if (shot_motion_.size() > kSteadyPairs) shot_motion_.pop_front();
         shot_.push_back(s.raw_err);
         shot_warp_.push_back(s.warp_err);
+        shot_structure_.push_back(s.structure);
+        if (shot_structure_.size() > history) shot_structure_.pop_front();
         if (shot_.size() > history) shot_.pop_front();
         if (shot_warp_.size() > history) shot_warp_.pop_front();
     }

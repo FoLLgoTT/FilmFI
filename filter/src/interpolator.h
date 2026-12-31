@@ -141,8 +141,8 @@ public:
     double SideBars() const { return Ready() ? core_->SideBars() : 0; }
     // A pushed source frame from the GPU copy.
     bool RenderSource(uint64_t seq, const FrameTarget& dst);
-    // Debugging: the frames rendered from here on are tinted red.
-    void SetTint(bool on) { tint_ = on; }
+    // Debugging: the frames rendered from here on are tinted or get a green border.
+    void SetMarks(Tint tint, bool border) { tint_ = tint; border_ = border; }
     // The filter has output every frame of pairs <= pair.
     void Done(int64_t pair);
 
@@ -185,7 +185,8 @@ private:
     bool keep_grain_ = false;         // Settings::keep_grain
     int64_t grain_logged_ = -1;       // last pair whose grain is in the log
     bool camera_ = true;              // camera-motion fit per pair (Settings::camera)
-    bool tint_ = false;
+    Tint tint_ = Tint::None;
+    bool border_ = false;
     // What the core's output picture shows: an output frame with the same picture (SharedTime: halfway, several times
     // in a row) is not computed again. pair -1: unknown.
     struct Made {

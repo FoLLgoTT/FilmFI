@@ -144,7 +144,8 @@ const Tip kTips[] = {
      L"Shows at the right of the picture what every output frame is: film frame, interpolated or blended. "
      L"Ctrl+J in the player switches it on and off for the current film.\n\nDefault: off"},
     {{IDC_TINT_CUTS},
-     L"Colours the picture red at every cut that was found, from the last film frame of the shot to the cut.\n\nDefault: off"},
+     L"Colours the picture where it is not interpolated as usual, until the next film frame:\n"
+     L"Red: cut\nYellow: abrupt change (flash, new pose)\nBlue: motion unclear\nGreen border: very fast scene\n\nDefault: off"},
 };
 
 std::wstring EnvOverrides() {
@@ -235,7 +236,7 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     share_moved_ = false;
     ShowShare();
     CheckDlgButton(m_Dlg, IDC_SHOW_KIND, s.show_kind ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(m_Dlg, IDC_TINT_CUTS, s.tint_cuts ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(m_Dlg, IDC_TINT_CUTS, s.tint_events ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_NATIVE_INPUT, s.native_input ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_NATIVE_OUTPUT, s.native_output ? BST_CHECKED : BST_UNCHECKED);
     loading_ = false;
@@ -306,7 +307,7 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     s.camera = IsDlgButtonChecked(m_Dlg, IDC_CAMERA) == BST_CHECKED;
     s.fast_blend = IsDlgButtonChecked(m_Dlg, IDC_FAST_BLEND) == BST_CHECKED;
     s.show_kind = IsDlgButtonChecked(m_Dlg, IDC_SHOW_KIND) == BST_CHECKED;
-    s.tint_cuts = IsDlgButtonChecked(m_Dlg, IDC_TINT_CUTS) == BST_CHECKED;
+    s.tint_events = IsDlgButtonChecked(m_Dlg, IDC_TINT_CUTS) == BST_CHECKED;
     s.native_input = IsDlgButtonChecked(m_Dlg, IDC_NATIVE_INPUT) == BST_CHECKED;
     s.native_output = IsDlgButtonChecked(m_Dlg, IDC_NATIVE_OUTPUT) == BST_CHECKED;
     if (!s.Save()) MessageBoxW(m_Dlg, L"The settings could not be saved.", L"FilmFI", MB_ICONWARNING);

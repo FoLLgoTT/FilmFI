@@ -41,8 +41,14 @@ JUMP_ANCHOR, JUMP_ANCHOR_KEPT, JUMP_STRUCTURE = 0.065, 0.04, 0.3
 STEADY_FACTOR, STEADY_MOTION, STEADY_HIST, STEADY_PAIRS = 1.5, 0.03, 0.85, 3
 # No cut either if a very fast shot simply goes on (whip pan).
 GOES_ON_MOTION = 0.02
+# No jump if the pair before already differed almost as much: something large passes close to the camera.
+PASSING_FACTOR = 1.75
 # Another shot whatever the difference: hardly any structure left, motion everywhere, badly explained.
 CUT_STRUCTURE, CUT_RATIO, CUT_MOTION = 0.25, 0.75, 0.03
+# The same between two calm dark shots: the structure falls and the warped difference grows.
+DROP_STRUCTURE, DROP_FROM, DROP_RATIO, DROP_MOTION, DROP_FACTOR = 0.21, 0.5, 0.7, 0.01, 2.0
+# Another shot too if the light changes and no shift of the picture matches.
+OTHER_ANCHOR, OTHER_HIST, OTHER_RATIO = 0.03, 0.8, 0.85
 # Not held (veto) from this structure on if most of the picture moves (water, smoke).
 MOVING_STRUCTURE, MOVING_MOTION = 0.3, 0.01
 BLACK = 0.995       # share of darkest pixels in a black picture
@@ -165,6 +171,7 @@ class CutDetector:
         self.shot: list[float] = []       # both with the jumps, for the steady scene
         self.shot_warp: list[float] = []
         self.shot_motion: list[float] = []  # motion_p50
+        self.shot_structure: list[float] = []
         self.since_jump = history  # pairs since the last jump of the shot, at most `history`
         self.jump = False   # the last pair would have been a cut, but is a jump within the shot
 
@@ -174,6 +181,7 @@ class CutDetector:
         self.shot = []
         self.shot_warp = []
         self.shot_motion = []
+        self.shot_structure = []
         self.since_jump = self.history
 
     def _fast_shot_goes_on(self, st) -> bool:
@@ -182,6 +190,19 @@ class CutDetector:
         return (st.motion_p50 >= STEADY_MOTION and st.hist_corr >= STEADY_HIST
                 and st.raw_err < STEADY_FACTOR * max(self._median(self.shot), self.shot[-1])
                 and st.warp_err < STEADY_FACTOR * max(self._median(self.shot_warp), self.shot_warp[-1]))
+
+    def _structure_drops(self, st) -> bool:
+        return (len(self.shot_structure) >= STEADY_PAIRS and 0 <= st.structure < DROP_STRUCTURE and st.warp_ratio > DROP_RATIO
+                and st.motion_p50 >= DROP_MOTION and self._median(self.shot_structure) >= DROP_FROM
+                and st.warp_err > DROP_FACTOR * max(self._median(self.shot_warp), 0.004))
+
+    def _other_picture(self, st) -> bool:
+        return (bool(self.shot_warp) and st.structure >= 0 and 0 <= st.anchor < OTHER_ANCHOR and st.hist_corr < OTHER_HIST and st.warp_ratio > OTHER_RATIO
+                and st.warp_err > DROP_FACTOR * self._median(self.shot_warp))
+
+    def _still_passing(self, st) -> bool:
+        return (self.since_jump > 0 and bool(self.shot) and st.hist_corr >= STEADY_HIST and st.structure >= JUMP_STRUCTURE
+                and st.raw_err < PASSING_FACTOR * self.shot[-1] and st.warp_err < PASSING_FACTOR * self.shot_warp[-1])
 
     @staticmethod
     def _median(values):
@@ -197,6 +218,8 @@ class CutDetector:
             cut = st.warp_err > self.warp_factor * max(self._median(self.prev_warp), 0.004)
         if 0 <= st.structure < CUT_STRUCTURE and st.warp_ratio > CUT_RATIO and st.motion_p50 >= CUT_MOTION:
             cut = True
+        if self._structure_drops(st) or self._other_picture(st):
+            cut = True
         if same_picture(st):
             cut = False
         self.jump = cut and st.anchor >= (JUMP_ANCHOR_KEPT if st.structure >= JUMP_STRUCTURE else JUMP_ANCHOR)
@@ -204,16 +227,19 @@ class CutDetector:
                 and st.raw_err < STEADY_FACTOR * self._median(self.shot)
                 and st.warp_err < STEADY_FACTOR * self._median(self.shot_warp)):
             cut = self.jump = False
+        if self.jump and self._still_passing(st):
+            cut = self.jump = False
         if cut and not self.jump and self._fast_shot_goes_on(st):
             cut = False
         if cut and not self.jump:
-            self.shot, self.shot_warp, self.shot_motion = [], [], []
+            self.shot, self.shot_warp, self.shot_motion, self.shot_structure = [], [], [], []
             self.since_jump = self.history
         else:
             self.since_jump = 0 if self.jump else min(self.since_jump + 1, self.history)
             self.shot_motion = (self.shot_motion + [st.motion_p50])[-STEADY_PAIRS:]
             self.shot = (self.shot + [st.raw_err])[-self.history:]
             self.shot_warp = (self.shot_warp + [st.warp_err])[-self.history:]
+            self.shot_structure = (self.shot_structure + [st.structure])[-self.history:]
         if cut:  # the pairs before belong to another shot, or say nothing about the ones after the jump
             self.prev, self.prev_warp = [], []
             return not self.jump

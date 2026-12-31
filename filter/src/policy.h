@@ -64,11 +64,23 @@ constexpr int kSteadyPairs = 3;
 // row is found as one, and their large differences are no measure. In 27 excerpts (228 detected cuts) all six pairs like this were within a shot. At the real cuts in similar
 // light out of a shot that moved as much, the warped difference grew to at least twice as much.
 constexpr double kGoesOnMotion = 0.02;
+// No jump if the pair before, itself neither a cut nor a jump, already differed almost as much, in the same light and with the
+// structure kept (kSteadyHist, kJumpStructure): something large and fast passes close to the camera over several pairs. Measured
+// 1.5 times the pair before; real jumps in the same light with as much structure at least 6.7 times (warped).
+constexpr double kPassingFactor = 1.75;
 // kSameStructure or the flash rule: the same picture in other light. Neither a cut nor held (veto).
 bool SamePicture(const PairStats& s);
 // Another shot whatever the difference: hardly any structure is left, and the flow finds motion everywhere but
 // explains little. Catches cuts between dark shots, or out of a fast scene, whose difference does not stand out.
 constexpr double kCutStructure = 0.25, kCutRatio = 0.75, kCutMotion = 0.03;
+// The same between two calm dark shots, where the flow finds less motion: the structure falls from kDropFrom (median of the
+// shot, at least kSteadyPairs pairs) below kDropStructure, and the warped difference is above kDropFactor times its median.
+// Measured at eleven such cuts in 10 dark excerpts: from 0.57-0.93 to at most 0.2, 2.1 to 6.9 times, warp ratio at least 0.71.
+constexpr double kDropStructure = 0.21, kDropFrom = 0.5, kDropRatio = 0.7, kDropMotion = 0.01, kDropFactor = 2.0;
+// Another shot too if the light changes and no shift of the picture matches (a flash or jump has an anchor: measured from 0.09
+// on in such light), and the warped difference is above kDropFactor times its median in the shot. For cuts right after
+// something large has passed, whose difference hides them from the comparison with the pairs before. Not without a structure: in a plain picture no shift can match.
+constexpr double kOtherAnchor = 0.03, kOtherHist = 0.8, kOtherRatio = 0.85;
 // Not held (veto) from this structure on if most of the picture moves (water, smoke filling the picture): the
 // intermediate frames are usable. With a small motion (wiper in front of a face) they fall apart.
 constexpr double kMovingStructure = 0.3, kMovingMotion = 0.01;
@@ -194,7 +206,7 @@ class CutDetector {
 public:
     bool Push(const PairStats& s);
     bool jump() const { return jump_; }  // the last pair would have been a cut, but is a jump within the shot
-    void Reset() { prev_.clear(); prev_warp_.clear(); shot_.clear(); shot_warp_.clear(); shot_motion_.clear(); since_jump_ = history; jump_ = false; }
+    void Reset() { prev_.clear(); prev_warp_.clear(); shot_.clear(); shot_warp_.clear(); shot_motion_.clear(); shot_structure_.clear(); since_jump_ = history; jump_ = false; }
 
     double warp_ratio = 0.6;  // 0.8 until 19 Dec 2026; IFRNet explains cuts with 0.77-0.80
     double raw_err = 0.12;
@@ -207,11 +219,15 @@ public:
 
 private:
     bool FastShotGoesOn(const PairStats& s) const;
+    bool StillPassing(const PairStats& s) const;
+    bool StructureDrops(const PairStats& s) const;
+    bool OtherPicture(const PairStats& s) const;
 
     std::deque<double> prev_;       // raw_err of the previous pairs
     std::deque<double> prev_warp_;  // warp_err of the previous pairs
     std::deque<double> shot_, shot_warp_;  // both with the jumps, for the steady scene
     std::deque<double> shot_motion_;       // the same for motion_p50
+    std::deque<double> shot_structure_;    // and for structure
     size_t since_jump_ = 6;                // pairs since the last jump of the shot, at most `history`
     bool jump_ = false;
 };
@@ -263,7 +279,10 @@ struct Decision {
     bool jump = false;        // abrupt change within a shot
     bool black = false;       // cut to a black picture: the earlier frame once, then already the black one
     bool back = false;        // the cut one pair before was a flash: the picture from before it is back (Interpolator)
+    bool veto = false;        // the flow explains almost nothing: no usable motion
+    bool very_fast = false;   // very fast motion, whatever the mode (also at the cut that ends it)
     bool blend = false;       // fast, off: film frames by BlendWeight (else strength 0 shows the earlier one)
+    bool fast_cut = false;    // cut out of very fast motion, whatever the mode: the last film frame stands still until then
 };
 
 class ShotPolicy {

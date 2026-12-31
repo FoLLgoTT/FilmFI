@@ -311,6 +311,8 @@ shot begins exactly on time with its first film frame.
 
 - The same goes for flashes: over up to three film frames in a row, each one moves on with the last known motion.
 - If no motion of the shot is known yet, for example right after another cut, the last film frame is repeated.
+- In [very fast scenes](#optimisation-for-fast-scenes) the last film frame before a cut is repeated as well. The motion found there
+  is often inaccurate, and moving the frame on would distort it.
 - Before a cut to black, the black picture begins up to one film frame early. That is not visible; a
   picture standing still is.
 
@@ -335,7 +337,8 @@ A few flashes still count as cuts, mainly if one of the frames is almost entirel
 are then not interpolated, and the last motion goes on, as at a cut.
 
 To see the decisions while a film plays, open the filter's property page: "Show OSD" names
-each output frame in the picture, and "Colour cuts red" tints the last frames before every detected cut. The exact rules and
+each output frame in the picture, and "Colour events" colours them: red before a cut, yellow at a flash or jump, blue where the motion is unclear.
+[Very fast scenes](#optimisation-for-fast-scenes) get a green border. The exact rules and
 thresholds are in the [technical notes](filter/README.md#decisions-per-pair).
 
 ## Video clock and audio clock
@@ -450,7 +453,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | … Relative strength | Off, 10% to 100% (default) of the strength at the top: how far these frames move |
 | Fast scenes: Reduced network resolution | off (default) / on: not recommended, parts of objects flicker visibly more (see [there](#reduced-network-resolution)) |
 | D3D11 native: input, output | on (default) / off, each: decoded frames come from LAV Video, and finished frames go to madVR, as textures on the GPU instead of through memory, which costs less time per frame. The input needs LAV's hardware decoder "D3D11" with the device "Automatic (Native)". Where the other side does not support it, the frames go through memory. Counts from the next video on |
-| Debugging | show OSD: what every output frame is, drawn into the picture (also Ctrl+J in the player), colour cuts red: both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
+| Debugging | show OSD: what every output frame is, drawn into the picture (also Ctrl+J in the player), colour events: cuts, flashes and jumps, unclear motion and very fast scenes; both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
 
 "Apply" takes effect at once. The page also shows the live status: source and output rate,

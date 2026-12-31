@@ -1461,13 +1461,15 @@ void FilmFIFilter::EmitPending(bool final) {
             d.blend = false;
             d.strength = SharedStrength(FastMotion(), level.share, film_step);
         }
-        // Debugging: the last film frame of a shot is red as long as it stands.
-        interp_.SetTint(settings_.tint_cuts && decided && d.cut);
+        // Debugging: the frames from the earlier film frame of the pair on, until the later one.
+        if (settings_.tint_events && decided)
+            interp_.SetMarks(d.cut ? Tint::Red : d.jump ? Tint::Yellow : d.veto ? Tint::Blue : Tint::None, d.very_fast);
         if (decided && d.back) {  // no cut after all
             motion_pair_ = motion_before_cut_;
             after_cut_ = false;
         }
-        const double carry = decided && motion_pair_ >= 0 && motion_pair_ < e.pair && e.pair - motion_pair_ <= Interpolator::kMaxCarry ? motion_strength_ : 0.0;
+        // Not at a cut out of very fast motion: the errors of its flow would show as a distorted picture.
+        const double carry = decided && !d.fast_cut && motion_pair_ >= 0 && motion_pair_ < e.pair && e.pair - motion_pair_ <= Interpolator::kMaxCarry ? motion_strength_ : 0.0;
         // Also after it, while its last film frame moves on.
         const bool shared = swings || (uneven && motion_shared_ && carry > 0 && d.strength < 1e-9 && !d.blend);
         const Spacing spacing = !uneven ? Spacing::Steps : shared ? Spacing::Swing : settings_.spacing;
@@ -1533,7 +1535,7 @@ void FilmFIFilter::EmitPending(bool final) {
                 }
             }
         }
-        interp_.SetTint(false);
+        interp_.SetMarks(Tint::None, false);
         if (e.pair >= 0) {
             motion_before_cut_ = decided && d.cut ? motion_pair_ : -1;
             if (decided && d.blend && FastMotion() > 0) {

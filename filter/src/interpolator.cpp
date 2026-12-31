@@ -690,8 +690,8 @@ void Interpolator::Upload(int slot, const FrameSource& frame) {
 }
 
 void Interpolator::Output(int slot, const FrameTarget& dst) {
-    if (tint_) {
-        core_->Tint(slot);
+    if (tint_ != Tint::None || border_) {
+        core_->Mark(slot, tint_, border_);
         made_ = {};
         slot = -1;
     }

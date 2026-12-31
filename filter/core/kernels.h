@@ -137,8 +137,11 @@ enum class Curve { Gamma, PQ, HLG };
 void LaunchBlendYuv(const YuvFrame& a, const YuvFrame& b, float w, YuvCoeffs c, Curve curve, const NetGeometry& g,
                     const YuvFrame& out, cudaStream_t s);
 
-// The frame tinted red (marks cuts, for debugging); src and out may be the same.
-void LaunchTintYuv(const YuvFrame& src, const NetGeometry& g, const YuvFrame& out, cudaStream_t s);
+// Marks for debugging: the whole frame tinted, and a green border along the edges of the picture. Pixels, even numbers.
+enum class Tint { None, Red, Yellow, Blue };
+struct Border { int left, top, right, bottom, width; };  // right and bottom are outside, width 0: none
+// src and out may be the same.
+void LaunchMarkYuv(const YuvFrame& src, Tint tint, const Border& border, const NetGeometry& g, const YuvFrame& out, cudaStream_t s);
 
 // Raw statistics of a pair at network resolution (see filmvfi/realtime.py, RealtimeVFI.analyze):
 // sums over the inner area (2 % border left out) of |a - b| and |warped a - warped b| over the

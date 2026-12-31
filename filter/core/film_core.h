@@ -116,10 +116,12 @@ public:
     // Width of the black bars at the sides as a share of the frame's width, 0 without any or before a second of film. Unlike
     // Get, a scene with dark sides does not count: see FindSides.
     double Sides() const { return sides_; }
+    struct Shares { double left, right, top, bottom; };  // of the width or height
+    // The black edges, as in Get; all 0 before the first pair.
+    Shares Edges() const { return pairs_.empty() ? Shares{} : Narrowest(); }
 
 private:
     static constexpr size_t kLength = 240;
-    struct Shares { double left, right, top, bottom; };  // of the width or height
     Shares Narrowest() const;  // not without pairs
     void FindSides();
     std::deque<Shares> pairs_;
@@ -218,8 +220,9 @@ public:
     double SideBars() const { return bars_.Sides(); }  // see BarHistory::Sides
     enum class GrainUse { Little, Fine, Coarse };
     GrainUse PlanGrain(int pair);
-    // The output buffer (-1) or a source frame tinted red, into the output buffer.
-    void Tint(int slot);
+    // The output buffer (-1) or a source frame with marks for debugging, into the output buffer. border: green, around the
+    // picture inside the black bars.
+    void Mark(int slot, Tint tint, bool border);
     // Copies the output buffer, or a source frame, to the host and waits for the render stream.
     void Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch);
     void DownloadFrame(int slot, void* y, size_t y_pitch, void* uv, size_t uv_pitch);

@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
                               {0.1300, 0.0800, 0.99, 0.060, false}, {0.1000, 0.0650, 0.99, 0.050, false}, {0.1050, 0.0680, 0.99, 0.050, false},
                               {0.1300, 0.0800, 0.99, 0.060, false}, {0.1100, 0.0700, 0.99, 0.050, false}, {0.1100, 0.0700, 0.99, 0.050, false},
                               {0.1100, 0.0700, 0.99, 0.050, false}, {0.1300, 0.0800, 0.80, 0.060, true},  {0.1100, 0.0700, 0.99, 0.050, false},
-                              {0.1100, 0.0700, 0.99, 0.050, false}, {0.1100, 0.0700, 0.99, 0.050, false}, {0.1300, 0.0800, 0.99, 0.020, true},
+                              {0.1100, 0.0700, 0.99, 0.050, false}, {0.0700, 0.0450, 0.99, 0.050, false}, {0.1300, 0.0800, 0.99, 0.020, true},
                               {0, 0, 0, 0, false},                  {0.2000, 0.1300, 0.99, 0.060, true},  {0.2100, 0.1350, 0.99, 0.060, true},
                               {0.1900, 0.1250, 0.99, 0.060, true},  {0.2200, 0.1400, 0.99, 0.060, false}, {0.2000, 0.1300, 0.99, 0.060, false}};
         CutDetector cuts;
@@ -152,6 +152,126 @@ int main(int argc, char** argv) {
         failed += bad ? 1 : 0;
         ++runs;
         std::printf("whip pan: %zu pairs, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad, bad ? "FAIL" : "ok");
+    }
+    {
+        // Cuts between calm dark shots, measured: raw_err, warp_err, structure, motion_p50. No cut: the same pair with less motion, with
+        // more structure, after pairs without structure (noise), after two pairs only, and a tiny change after a still picture.
+        struct Step { double raw, warp, structure, p50; bool cut; };
+        const Step calm{0.0072, 0.0045, 0.93, 0.0012, false}, noise{0.0072, 0.0045, 0.4, 0.0012, false}, frozen{0.0002, 0.0001, 0.97, 0.0002, false}, tiny{0.0025, 0.0020, 0.1, 0.0133, false};
+        const Step a{0.0223, 0.0189, 0.085, 0.0226, true}, b{0.0259, 0.0227, 0.092, 0.0240, true}, c{0.0159, 0.0125, 0.105, 0.0169, true};
+        Step still = c, kept = c, plain = c;
+        still.p50 = 0.008;
+        kept.structure = 0.23;
+        still.cut = kept.cut = plain.cut = false;
+        const std::vector<Step> runs_of[] = {{calm, calm, calm, a, calm, calm, calm, b, calm, calm, calm, c}, {calm, calm, calm, still}, {calm, calm, calm, kept},
+                                             {noise, noise, noise, plain}, {calm, calm, plain}, {frozen, frozen, frozen, frozen, tiny}};
+        int bad = 0;
+        for (const auto& steps : runs_of) {
+            CutDetector cuts;
+            for (const Step& s : steps) {
+                PairStats st;
+                st.raw_err = s.raw;
+                st.warp_err = s.warp;
+                st.warp_ratio = s.warp / s.raw;
+                st.hist_corr = 0.999;
+                st.structure = s.structure;
+                st.motion_p50 = s.p50;
+                st.motion_p95 = 0.06;
+                bad += cuts.Push(st) != s.cut || cuts.jump();
+            }
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("cuts between dark shots: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
+    }
+    {
+        // A cut right after something large has passed, measured: raw_err, warp_err, hist_corr, structure, anchor, motion_p50. No cut
+        // with an anchor (a flash), in the same light, in a fade to a plain picture (structure unknown), or if the pairs before differed as much.
+        struct Step { double raw, warp, hist, structure, anchor, p50; bool cut; };
+        const std::vector<Step> before{{0.0118, 0.0083, 1.00, 0.652, -1, 0.0040, false}, {0.0141, 0.0092, 1.00, 0.653, -1, 0.0052, false},
+                                       {0.0192, 0.0119, 0.999, 0.619, -1, 0.0059, false}, {0.0395, 0.0319, 0.957, 0.428, 0.154, 0.0104, false},
+                                       {0.0575, 0.0455, 0.973, 0.399, 0.137, 0.0102, false}, {0.0375, 0.0274, 0.921, 0.542, -1, 0.0041, false}};
+        const Step cut{0.0817, 0.0744, 0.741, 0.346, 0.001, 0.0253, true};
+        Step flash = cut, light = cut, fade = cut, again = cut;
+        flash.anchor = 0.1;
+        light.hist = 0.85;
+        fade.structure = -1;
+        flash.cut = light.cut = fade.cut = again.cut = false;
+        const Step large{0.0700, 0.0500, 0.95, 0.500, -1, 0.0200, false};
+        int bad = 0;
+        for (const auto& [last, fast] : {std::pair{cut, false}, {flash, false}, {light, false}, {fade, false}, {again, true}}) {
+            std::vector<Step> steps = fast ? std::vector<Step>(4, large) : before;
+            steps.push_back(last);
+            CutDetector cuts;
+            for (const Step& s : steps) {
+                PairStats st;
+                st.raw_err = s.raw;
+                st.warp_err = s.warp;
+                st.warp_ratio = s.warp / s.raw;
+                st.hist_corr = s.hist;
+                st.structure = s.structure;
+                st.anchor = s.anchor;
+                st.motion_p50 = s.p50;
+                st.motion_p95 = 0.08;
+                bad += cuts.Push(st) != s.cut;
+            }
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("cut after something large: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
+    }
+    {
+        // Something large passes close to the camera, measured: raw_err, warp_err, hist_corr, structure, anchor. Its second pair is no
+        // jump. The same pair is one after a calm pair, in other light and with less structure.
+        struct Step { double raw, warp, hist, structure, anchor; bool jump; double p50 = 0.0102; };
+        const Step calm{0.0141, 0.0092, 1.00, 0.653, -1, false}, first{0.0395, 0.0319, 0.957, 0.428, 0.154, false}, big{0.0575, 0.0455, 0.973, 0.399, 0.137, true};
+        Step second = big, light = big, blurred = big;
+        second.jump = false;
+        light.hist = 0.8;
+        light.p50 = 0.03;  // else a flash (SamePicture)
+        blurred.structure = 0.28;
+        const std::vector<Step> runs_of[] = {{calm, calm, calm, first, second}, {calm, calm, calm, big}, {calm, calm, calm, first, light}, {calm, calm, calm, first, blurred}};
+        int bad = 0;
+        for (const auto& steps : runs_of) {
+            CutDetector cuts;
+            for (const Step& s : steps) {
+                PairStats st;
+                st.raw_err = s.raw;
+                st.warp_err = s.warp;
+                st.warp_ratio = s.warp / s.raw;
+                st.hist_corr = s.hist;
+                st.structure = s.structure;
+                st.anchor = s.anchor;
+                st.motion_p50 = s.p50;
+                st.motion_p95 = 0.083;
+                bad += cuts.Push(st) || cuts.jump() != s.jump;
+            }
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("passing close to the camera: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
+    }
+    {
+        // Decision::very_fast and fast_cut, the latter only at a cut out of very fast motion, with and without the even blend. Median motion per pair, 0: cut.
+        const double motion[] = {0.01, 0.06, 0, 0.01, 0.06, 0.06, 0, 0, 0.04, 0, 0.04, 0.01, 0.01, 0.01, 0};
+        const bool expected[] = {false, false, false, false, false, false, true, false, false, true, false, false, false, false, false};
+        const bool fast[] = {false, false, false, false, false, true, true, false, true, true, true, true, true, false, false};  // very_fast
+        int bad = 0;
+        for (bool blend : {false, true}) {
+            ShotPolicy pol(Mode::Level3, 0.6, 0, blend);
+            for (size_t i = 0; i < std::size(motion); ++i) {
+                PairStats st;
+                st.motion_p50 = motion[i];
+                st.motion_p95 = 0.1;
+                pol.Push(st, motion[i] == 0, false);
+                pol.Ready(true);
+                const Decision& d = pol.At(static_cast<int64_t>(i));
+                bad += d.fast_cut != expected[i] || d.very_fast != fast[i];
+            }
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("cut out of very fast motion: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
     }
     {
         // ResolutionSwitch (filmvfi.realtime.AdaptiveVFI): motion_p95, motion_p50 / motion_p95 and

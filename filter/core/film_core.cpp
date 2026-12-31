@@ -585,14 +585,22 @@ void FilmCore::Blend(int pair, double w, Curve curve, double ta, double tb, Soft
     LaunchBlendYuv(a, b, static_cast<float>(w), coeffs_, curve, levels_[p.level].geo, out, render_);
 }
 
-void FilmCore::Tint(int slot) {
+void FilmCore::Mark(int slot, Tint tint, bool border) {
     YuvFrame out;
     out.y = out_y_.get();
     out.y_pitch = out_y_.pitch();
     out.uv = out_uv_.get();
     out.uv_pitch = out_uv_.pitch();
     if (slot >= 0) FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(slot), 0));
-    LaunchTintYuv(slot >= 0 ? slots_.at(slot).frame() : out, levels_[0].geo, out, render_);
+    const NetGeometry& g = levels_[0].geo;
+    Border b{0, 0, g.width / 2 * 2, g.height / 2 * 2, 0};
+    if (border) {
+        const BarHistory::Shares bars = bars_.Edges();
+        const auto even = [](double share, int n) { return static_cast<int>(share * n / 2 + 0.5) * 2; };
+        b = {even(bars.left, g.width), even(bars.top, g.height), b.right - even(bars.right, g.width), b.bottom - even(bars.bottom, g.height),
+             std::max(4, g.height / 270 * 2)};
+    }
+    LaunchMarkYuv(slot >= 0 ? slots_.at(slot).frame() : out, tint, b, g, out, render_);
 }
 
 void FilmCore::Download(void* y, size_t y_pitch, void* uv, size_t uv_pitch) {

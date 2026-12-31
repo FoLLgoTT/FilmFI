@@ -23,7 +23,7 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 | D3D11 native: output | `NativeOutput` | `FILMFI_NATIVE_OUTPUT` (`0`/`1`) | on by default, read when the filter is connected to the renderer; see "Output as textures" |
 | (registry only) | `ClockSync` | `FILMFI_CLOCK_SYNC` (`0`/`1`) | on by default; see "Display clock" |
 | Show OSD | `ShowFrameKind` | `FILMFI_SHOW_KIND` (`0`/`1`) | debugging, off by default: at the right of the picture, also with Ctrl+J during playback, see "Kinds of frames" |
-| Colour cuts red | `TintCuts` | `FILMFI_TINT_CUTS` (`0`/`1`) | debugging, off by default: at every detected cut the output frames from the last film frame of the shot to the cut are tinted red. Not where nothing is analysed: output at the film's own rate, or strength off at a whole ratio |
+| Colour events | `TintCuts` | `FILMFI_TINT_CUTS` (`0`/`1`) | debugging, off by default: the output frames from the earlier film frame of a pair to the later one are tinted red at a cut, yellow at an abrupt change (flash, jump) and blue where the motion is unclear (veto). Very fast scenes (as for the even blend, also without `FastBlend`) have a green border along the picture, inside the black bars. Not where nothing is analysed: output at the film's own rate, or strength off at a whole ratio |
 | Log file | `Log`, `LogPairs` | `FILMFI_LOG` (path), `FILMFI_LOG_PAIRS` | `%LOCALAPPDATA%\FilmFI\filmfi.log`, restarted above 20 MB (the old one is kept as `.old`) |
 
 The registry values are in `HKCU\Software\FilmFI`. The page names any environment override that
@@ -105,7 +105,7 @@ The first line ("Picture") is one of these:
 | Original | film frame |
 | Original, first after cut | film frame that begins a shot |
 | Interpolated | intermediate frame |
-| Held before cut | last film frame of a shot, stands until the cut because no motion of the shot is known |
+| Held before cut | last film frame of a shot, stands until the cut because no motion of the shot is known, or because it moved very fast |
 | Continued before cut | the same, moved on: the usual case at a cut |
 | Held, abrupt change | film frame before an abrupt change within a shot: lightning, a new pose in drawn animation, something large passing close to the camera |
 | Black, early at cut | the black picture after a cut, before its time |
@@ -392,7 +392,11 @@ brightness: correlation in small windows after warping, weighted by their differ
   median of the previous 6 pairs; or warp ratio > 0.6 with a warped difference > 0.03 that is
   more than 5× its median of the previous 6 pairs (both medians only within the shot); or, whatever the
   difference, structure below 0.25 with a warp ratio > 0.75 and a median motion of at least 3 % of the
-  width (cuts between dark shots or out of a fast scene). The two frames of a cut are never blended.
+  width (cuts between dark shots or out of a fast scene). Between calm dark shots the flow finds less motion: there it is a cut if the
+  structure falls from a median of at least 0.5 over the previous pairs of the shot (three to six) to below 0.21, with a warp ratio > 0.7,
+  a median motion of at least 1 % and a warped difference above 2× its median (taken as at least 0.004). It is a cut too if the histogram correlation is below 0.8
+  and no shift of the picture matches (below 0.03, see the jumps below) although there is structure to compare, with a warp ratio > 0.85 and a warped difference above 2× its
+  median: a cut right after something large has passed the camera does not stand out from the pairs before. The two frames of a cut are never blended.
   A structure of at least 0.43 is never a cut: a flash, an explosion or muzzle fire changes the
   brightness as much as a cut, but not the picture. In 17 excerpts (films, series, animation) real
   cuts reached at most 0.30 and large jumps in drawn animation 0.40; most flashes are at 0.45-0.99.
@@ -420,11 +424,15 @@ brightness: correlation in small windows after warping, weighted by their differ
   of the shot had a median motion of at least 2 % of the width, none of the last six was a jump and the pair fulfils the same limits (the differences compared with the pair before it, if
   that one is above the median), the shot simply goes on and the pair is interpolated. At real cuts between shots in similar light the warped
   difference grows to at least twice as much, or the motion begins only there.
+  Something large and fast that passes close to the camera differs as much as a jump, but over several pairs. If the pair before was neither a cut
+  nor a jump, both differences are below 1.75× those of that pair, the histogram correlation is at least 0.85 and the structure at least 0.3,
+  it is a pair like any other. Real jumps in the same light grow to at least 6.7× (after warping).
   At a cut the last film frame of the shot moves on until the next one begins, with the motion of the
   pair before and the same strength; at the picture edges and behind moving objects that has to invent
   content. The same goes for every other pair without usable motion (veto, jump), also for up to three in a
   row (`Interpolator::kMaxCarry`): each film frame moves on with the motion of the last interpolated pair. It
-  stands still only if there is none in the shot.
+  stands still if there is none in the shot, and at a cut out of very fast motion (as defined for the even blend below, also without
+  `FastBlend`; `Decision::fast_cut`): the flow is often wrong there, and moving on would distort the picture.
   A flash can pass for a cut into the flash and be followed by another pair without usable motion. Then the
   frame before the flash is compared with the one after it (`AnchorAcross`, by 0.065 as above; 368 detected cuts
   in 29 excerpts: of the six followed by such a pair two reached it, a flash and smoke within one shot; the
@@ -458,8 +466,8 @@ brightness: correlation in small windows after warping, weighted by their differ
   the header can be wrong (soft telecine: 29.97 fps for film at 23.976); the header's rate only
   counts for the first 24 frames.
 - **With a little motion** (slider "Relative strength", `BlendMotion` times the strength, 0 = off): the film frames do not stand still, but
-  the pairs are shown like those of every other scene, only with this strength s. Where the next pair has no usable motion (cut,
-  flash or jump, veto), the last film frame moves on at this speed, as after interpolated pairs. The frames get the soft
+  the pairs are shown like those of every other scene, only with this strength s. Where the next pair has no usable motion (flash
+  or jump, veto), the last film frame moves on at this speed, as after interpolated pairs; before a cut it stands still. The frames get the soft
   edges. Not with the strength off. Only at ratios that are not whole and below twice the film's rate (30 → 50) `Spacing` cannot give an
   even rhythm. There both film frames move and the blend covers the rest: at the phase p the earlier frame is shown at s · p and the
   later one at 1 − s · (1 − p), with the weights of the even blend.

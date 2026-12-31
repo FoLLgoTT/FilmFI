@@ -1395,17 +1395,21 @@ void LaunchSplitGrain(const YuvFrame& a, const YuvFrame& b, const float* fm05, c
     PlaneCoarse<2>(out_chroma, gg, &coarse_luma, fm05, g, other, m, s);
 }
 
-// ---------------------------------------------------------------- tint
+// ---------------------------------------------------------------- marks
 namespace kdetail {
 
-// Mixes a plane with fixed code values (10 bit), c1 for every second sample.
-__global__ void TintKernel(const void* src, size_t src_pitch, int w, int h, bool nv12, float c0, float c1, float share,
-                           void* out, size_t out_pitch) {
+// Mixes a plane with fixed code values (10 bit), c1 for every second sample, and draws the border in b0, b1.
+// step: samples per pixel column of the plane (2: chroma, whose border is given in its own columns and rows).
+__global__ void MarkKernel(const void* src, size_t src_pitch, int w, int h, bool nv12, float c0, float c1, float share,
+                           float b0, float b1, Border b, int step, void* out, size_t out_pitch) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
     const float v = Load10(static_cast<const char*>(src) + y * src_pitch, x, nv12);
-    const float r = v + (((x & 1) ? c1 : c0) - v) * share;
+    const int px = x / step;
+    const bool picture = px >= b.left && px < b.right && y >= b.top && y < b.bottom;
+    const bool inner = px >= b.left + b.width && px < b.right - b.width && y >= b.top + b.width && y < b.bottom - b.width;
+    const float r = b.width > 0 && picture && !inner ? ((x & 1) ? b1 : b0) : v + (((x & 1) ? c1 : c0) - v) * share;
     char* o = static_cast<char*>(out) + y * out_pitch;
     if (nv12) reinterpret_cast<uint8_t*>(o)[x] = static_cast<uint8_t>(r / 4.0f + 0.5f);
     else reinterpret_cast<uint16_t*>(o)[x] = static_cast<uint16_t>(static_cast<uint16_t>(r + 0.5f) << 6);
@@ -1413,13 +1417,18 @@ __global__ void TintKernel(const void* src, size_t src_pitch, int w, int h, bool
 
 }  // namespace kdetail
 
-void LaunchTintYuv(const YuvFrame& src, const NetGeometry& g, const YuvFrame& out, cudaStream_t s) {
-    TintKernel<<<Grid(g.width, g.height), dim3(kBlockX, kBlockY), 0, s>>>(src.y, src.y_pitch, g.width, g.height, g.nv12,
-                                                                          400.0f, 400.0f, 0.3f, out.y, out.y_pitch);
+void LaunchMarkYuv(const YuvFrame& src, Tint tint, const Border& border, const NetGeometry& g, const YuvFrame& out, cudaStream_t s) {
+    struct Colour { float y, cb, cr; };
+    constexpr Colour kRed{400.0f, 420.0f, 800.0f}, kYellow{600.0f, 200.0f, 570.0f}, kBlue{350.0f, 800.0f, 440.0f}, kGreen{500.0f, 260.0f, 220.0f};
+    const Colour c = tint == Tint::Yellow ? kYellow : tint == Tint::Blue ? kBlue : kRed;
+    const bool on = tint != Tint::None;
+    MarkKernel<<<Grid(g.width, g.height), dim3(kBlockX, kBlockY), 0, s>>>(src.y, src.y_pitch, g.width, g.height, g.nv12, c.y, c.y, on ? 0.3f : 0.0f,
+                                                                          kGreen.y, kGreen.y, border, 1, out.y, out.y_pitch);
     FILMFI_CUDA(cudaGetLastError());
     const int w = g.width / 2 * 2, h = g.height / 2;
-    TintKernel<<<Grid(w, h), dim3(kBlockX, kBlockY), 0, s>>>(src.uv, src.uv_pitch, w, h, g.nv12, 420.0f, 800.0f, 0.7f,
-                                                             out.uv, out.uv_pitch);
+    const Border half{border.left / 2, border.top / 2, border.right / 2, border.bottom / 2, border.width / 2};
+    MarkKernel<<<Grid(w, h), dim3(kBlockX, kBlockY), 0, s>>>(src.uv, src.uv_pitch, w, h, g.nv12, c.cb, c.cr, on ? 0.7f : 0.0f,
+                                                             kGreen.cb, kGreen.cr, half, 2, out.uv, out.uv_pitch);
     FILMFI_CUDA(cudaGetLastError());
 }
 

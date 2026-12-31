@@ -19,13 +19,15 @@ from filmvfi.realtime import PairStats
 
 def scenes(n: int, rng: random.Random):
     """Random shots: each with its own motion level, flow quality and occasional bad pairs (vetoes)."""
-    out = []
+    out, dark = [], False
     while len(out) < n:
         length = rng.choice([1, 2, 3, 5, 8, 13, 20, 40, 80, 150])
         motion = rng.choice([0.001, 0.004, 0.01, 0.02, 0.03, 0.05, 0.1])
         ratio = rng.choice([0.1, 0.3, 0.45, 0.6, 0.85, 1.0])
         steady = rng.uniform(0.08, 0.2) if rng.random() < 0.2 else 0.0
         whip = rng.uniform(0.03, 0.15) if not steady and rng.random() < 0.2 else 0.0
+        passing = rng.randrange(1, length) if length > 3 and not steady and not whip and rng.random() < 0.3 else -1
+        was_dark, dark = dark, not steady and not whip and passing < 0 and rng.random() < 0.3
         for k in range(length):
             st = PairStats()
             if k == 0 and out:
@@ -69,6 +71,21 @@ def scenes(n: int, rng: random.Random):
                 st.warp_err = st.warp_ratio * st.raw_err
                 st.motion_p95 = 0.08 + rng.random() * 0.06
                 st.motion_p50 = st.motion_p95 * (0.2 + rng.random() * 0.6)
+            if dark and k:
+                st.raw_err, st.structure = 0.005 + rng.random() * 0.005, 0.5 + rng.random() * 0.5
+                st.warp_err = st.warp_ratio * st.raw_err
+            if k == 0 and out and was_dark:
+                # cut between calm dark shots: small difference, hardly any structure
+                st.raw_err, st.warp_ratio, st.hist_corr = 0.012 + rng.random() * 0.02, 0.7 + rng.random() * 0.25, 0.99 + rng.random() * 0.01
+                st.structure, st.anchor = 0.05 + rng.random() * 0.15, -1.0
+                st.warp_err = st.warp_ratio * st.raw_err
+                st.motion_p95, st.motion_p50 = 0.05 + rng.random() * 0.03, 0.005 + rng.random() * 0.03
+            if passing > 0 and passing <= k < passing + 2:
+                # something large passes close to the camera: two pairs with large differences, the second at times found as a jump
+                st.raw_err = (0.04 if k == passing else 0.06) * (0.8 + rng.random() * 0.5)
+                st.warp_ratio, st.hist_corr = 0.7 + rng.random() * 0.15, 0.82 + rng.random() * 0.18
+                st.structure, st.anchor = 0.27 + rng.random() * 0.15, rng.random() * 0.2
+                st.warp_err = st.warp_ratio * st.raw_err
             out.append(st)
     out = out[:n]
     det = CutDetector()
