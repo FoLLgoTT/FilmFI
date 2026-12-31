@@ -61,6 +61,15 @@ limit. 5 % gives as many film frames as larger limits up to a strength of 40 % a
 Pairs without usable motion that move on (see "Decisions per pair") are placed the same way. So are very fast scenes with "Reduced
 interpolation", but below the level "all" always with "Film rate" and with a limited strength, see there.
 
+### Keys for the strength
+
+Ctrl+Shift+Page Up / Page Down move the strength to the next multiple of 5 %, Ctrl+Shift+End switches it off and on again (`PressStrengthKey`).
+While it is off, the other two keys switch it on with the last value as well. They come through the keyboard hook of Ctrl+J (see "Kinds of frames") and go on to the player;
+MPC-HC does not use them itself. The output thread applies them before the next source frame, without a seek: the state of the shot, the
+clock and the held frames stay. From the first key on the core stays loaded in mode off too, so that switching on again takes effect at once.
+Every change is saved at the key press (`Settings::SaveStrength`), also while paused, when the picture shows it only after going on. An open property page follows it. Not while `FILMFI_MODE` or `FILMFI_CUSTOM` is set: then it holds until the next seek. For two seconds the picture shows it at the place of
+the display below. Without conversion it has no effect, which is shown too.
+
 ### Kinds of frames
 
 With `ShowFrameKind` every output frame names what it shows. The second line is the film frame
@@ -76,10 +85,11 @@ The text is at the right edge of the video frame, in the middle of its height. B
 video (4:3 in a 16:9 frame) move it into the picture: after a second of film, and up to 10 seconds after a change to wider
 bars. What the player cuts off is not known here. Without interpolation nothing is measured, the text stays at the edge.
 
-The lines below these two show the cadence, the rates, the film grain (only with `KeepGrain`, see "Film grain"), the camera motion, the display clock (see "Display clock") and the load:
+The lines below these two show the strength, the cadence, the rates, the film grain (only with `KeepGrain`, see "Film grain"), the camera motion, the display clock (see "Display clock") and the load:
 
 | Text | Meaning |
 |---|---|
+| Strength: 60 % | the strength in use: from the settings or the keys; Off, Maximum |
 | Cadence: O I I I I | what the output frames of the last whole round showed: O film frame, I new picture, B blend. After a round (at most 12 frames; twice as many output frames with "Half output rate" if their number is odd) the output frames stand at the same places between the film frames again. In very fast scenes and while the film time runs slower or faster the letters change with what is shown |
 | Cadence: 1 % O, 99 % I | the shares in the last 120 output frames, where a round would be longer |
 | FPS: 23.976 → 59.940 (× 2.5) | rate of the film and of the output, and their ratio |
@@ -278,6 +288,7 @@ Diagnostic variables:
 | `FILMFI_WAIT_ENGINES` | the output thread waits for the engines instead of repeating frames |
 | `FILMFI_LOG_BUILD` | logs TensorRT's build phases |
 | `FILMFI_TEST_GPU` | simulates a computer that cannot interpolate: `oldgpu`, `newgpu`, `nogpu`, `olddriver`, `nodriver`, `error` |
+| `FILMFI_TEST_KEYS` | presses the keys for the strength at these source frames: `100u,200d,300t` (up, down, off/on) |
 | `FILMFI_TEST_FAIL_AFTER` | simulates a GPU error after n source frames |
 | `FILMFI_TEST_FAIL_LOAD` | makes the first n attempts to load the engines fail like too little video memory |
 | `FILMFI_TEST_FAIL_GRAIN` | set: the memory for the film grain cannot be had |

@@ -221,6 +221,48 @@ int main(int argc, char** argv) {
         std::printf("cut after something large: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
     }
     {
+        // The keys for the strength, and a change in the middle of a shot: only the strength differs, very fast motion goes on.
+        Mode mode = Mode::Level3;
+        double custom = 1.0;
+        int bad = 0;
+        const auto press = [&](StrengthKey key, Mode m, double s) {
+            PressStrengthKey(key, &mode, &custom);
+            bad += mode != m || std::fabs(custom - s) > 1e-9;
+        };
+        press(StrengthKey::Up, Mode::Custom, 0.65);
+        press(StrengthKey::Down, Mode::Custom, 0.6);
+        press(StrengthKey::Toggle, Mode::Off, 0.6);
+        press(StrengthKey::Up, Mode::Custom, 0.6);
+        press(StrengthKey::Toggle, Mode::Off, 0.6);
+        press(StrengthKey::Toggle, Mode::Custom, 0.6);
+        custom = 0.62;
+        press(StrengthKey::Down, Mode::Custom, 0.6);
+        for (int i = 0; i < 30; ++i) PressStrengthKey(StrengthKey::Down, &mode, &custom);
+        press(StrengthKey::Down, Mode::Custom, 0.0);
+        for (int i = 1; i <= 20; ++i) press(StrengthKey::Up, Mode::Custom, 0.05 * i);
+        press(StrengthKey::Up, Mode::Custom, 1.0);
+        ShotPolicy pol(Mode::Custom, 0.6, 0, true);
+        PairStats st;
+        st.motion_p50 = 0.1;
+        const auto next = [&](int64_t i) {
+            pol.Push(st, false);
+            pol.Ready();
+            return pol.At(i);
+        };
+        bad += next(0).reason != std::string("fast");
+        pol.SetStrength(Mode::Off, 0.6);
+        bad += next(1).reason != std::string("off");
+        pol.SetStrength(Mode::Custom, 0.8);
+        st.motion_p50 = kFastOff * 1.01;  // would not begin very fast motion
+        bad += next(2).reason != std::string("fast");
+        st.motion_p50 = 0;
+        for (int i = 3; i < 3 + kFastHold; ++i) next(i);
+        bad += std::fabs(next(3 + kFastHold).strength - 0.8) > 1e-9;
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("keys for the strength: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
+    }
+    {
         // Cuts between pictures blurred by fast motion, measured: raw_err, warp_err, hist_corr, structure, anchor, motion_p50. No cut with an
         // anchor, with more structure, with less motion, or if the pair before or most pairs of the shot differed as much.
         struct Step { double raw, warp, hist, structure, anchor, p50; bool cut; };

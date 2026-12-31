@@ -193,6 +193,12 @@ double SharedStrength(double strength, double share, double step);
 // Strength of a mode (Custom: `custom`, clamped to kLeastStrength..kCustomMax); 0 for Off.
 double ModeStrength(Mode m, double custom);
 
+// The keys for the strength in the player: Off is only reached and left by Toggle, the others switch it on again first.
+enum class StrengthKey { Up, Down, Toggle };
+constexpr double kStrengthStep = 0.05;
+// custom: the strength, kept while the mode is Off.
+void PressStrengthKey(StrengthKey key, Mode* mode, double* custom);
+
 // Cut rule over a sequence of pairs (identical to filmvfi.policy.CutDetector). A pair is a cut if
 // the flow explains it badly and the frames differ strongly (warp_ratio > 0.6, raw_err > 0.12), or
 // the luma histograms differ (hist_corr < 0.6), or - for HDR material and shots that look alike,
@@ -296,6 +302,8 @@ class ShotPolicy {
 public:
     ShotPolicy(Mode mode = Mode::Level3, double custom = 0.6, int lookahead = 0, bool fast = false);
     void Reset();
+    // Another strength from the next decision on; the state of the shot stays.
+    void SetStrength(Mode mode, double custom);
 
     int lookahead() const { return lookahead_; }
     // Statistics of the next pair (in order); `cut` and `jump` from the cut rule.

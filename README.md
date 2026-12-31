@@ -440,7 +440,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 
 | Setting | Choices |
 |---|---|
-| Strength | Off (film frames, evenly blended), 0% to 95% in steps of 5%, Maximum (default) |
+| Strength | Off (film frames, evenly blended), 0% to 95% in steps of 5%, Maximum (default). [Keys](#keys-in-the-player) change it during playback |
 | Base rate | Film rate (default), Half output rate: how the frames are placed where the output rate is no whole multiple of the film rate, such as 24 to 60 (see [24 fps to 60 Hz](#24-fps-to-60-hz)) |
 | Network resolution | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25 (default), 0.21875, 0.1875: network size relative to the format, UHD or FHD (videos up to 1920x1080 count as FHD, larger ones as UHD). Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
 | Double the network size for FHD and smaller | on (default): the same network as for UHD, at 0.25 960 pixels wide / off: half of that, less GPU load |
@@ -455,6 +455,19 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 | D3D11 native: input, output | on (default) / off, each: decoded frames come from LAV Video, and finished frames go to madVR, as textures on the GPU instead of through memory, which costs less time per frame. The input needs LAV's hardware decoder "D3D11" with the device "Automatic (Native)". Where the other side does not support it, the frames go through memory. Counts from the next video on |
 | Debugging | show OSD: what every output frame is, drawn into the picture (also Ctrl+J in the player), colour events: cuts, flashes and jumps, unclear motion and very fast scenes; both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |
+
+### Keys in the player
+
+| Key | Effect |
+|---|---|
+| Ctrl+Shift+Page Up / Page Down | strength 5% higher / lower |
+| Ctrl+Shift+End | strength off, and on again with the last value, to compare directly |
+| Ctrl+J | show or hide the OSD |
+
+The keys work while the player is in front. The picture shows the new strength for two seconds. While
+paused, it does so after going on. The strength is saved at once, like a change on the property page; also "off". Ctrl+J holds only until the film is opened again.
+
+### Property page
 
 "Apply" takes effect at once. The page also shows the live status: source and output rate,
 network size, engine state, load and the last error. The settings are stored in

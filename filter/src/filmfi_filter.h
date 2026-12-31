@@ -308,7 +308,23 @@ private:
     std::thread rate_thread_;
     // Ctrl+J in the player switches the display of Settings::show_kind until the setting changes. The key goes
     // on to the player and the renderer. By a hook, because madVR keeps it from everybody else.
+    // Ctrl+Shift+Page Up / Page Down / End change the strength and save it at once, also while paused (PressKey). The
+    // output thread applies it with the next source frame (ApplyKeys), and for a moment the picture shows it.
     void KeyLoop();
+    void PressKey(StrengthKey key);
+    void ApplyKeys(uint64_t seq);
+    std::mutex keys_mu_;
+    // Under keys_mu_: the strength as loaded or set by the keys, and whether a key was pressed that is not yet applied.
+    Mode key_mode_ = Mode::Off;
+    double key_custom_ = 0;
+    bool key_pressed_ = false;
+    bool keys_used_ = false;         // the core stays loaded in mode off from then on, to switch on again at once
+    static constexpr uint64_t kStrengthShownMs = 2'000;
+    uint64_t strength_until_ = 0;  // GetTickCount64
+    std::wstring StrengthText() const;
+    // What is drawn into the output frames, read once per frame.
+    enum class Osd { None, Strength, All };
+    Osd OsdNow() const { return show_kind_ ? Osd::All : GetTickCount64() < strength_until_ ? Osd::Strength : Osd::None; }
     std::thread key_thread_;
     std::atomic<bool> key_stop_{false};
     std::atomic<bool> show_kind_{false};
@@ -360,7 +376,8 @@ private:
     // does (ApplyClock), and a graph how far the picture is ahead of the sound.
     // Into the memory; for a texture as part of the next picture written to it (with_next), or at once
     // (throws TextureError).
-    void DrawKind(const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next = false);
+    // osd: with Osd::Strength only that line.
+    void DrawKind(Osd osd, const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next = false);
     KindOverlay kind_overlay_;
     double side_bars_ = 0;           // Interpolator::SideBars, as used for the place of kind_overlay_
     Interpolator::Grain grain_ = Interpolator::Grain::Unknown;  // in the last frame made; source frames leave it

@@ -81,6 +81,8 @@ public:
     // between streams (start, seek), when no pairs are held. Returns false if this format cannot
     // be interpolated.
     bool Configure(const StreamFormat& f, const Settings& s);
+    // Another strength during playback, from the next pair on; pairs may be held.
+    void SetStrength(Mode mode, double custom);
     // Loading the engines failed (e.g. too little free video memory at the start) some seconds
     // ago and retries are left: Configure with the same format tries again.
     bool LoadRetryDue() const;

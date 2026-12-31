@@ -57,6 +57,17 @@ std::wstring Format(double v) {
     return buf;
 }
 
+bool PutString(HKEY key, const wchar_t* name, const std::wstring& v) {
+    return RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(v.c_str()),
+                          static_cast<DWORD>((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+bool PutStrength(HKEY key, const Settings& s) {
+    const std::string mode = ModeName(s.mode);
+    const bool ok = PutString(key, L"Mode", std::wstring(mode.begin(), mode.end()));
+    return PutString(key, L"CustomStrength", Format(s.custom)) && ok;
+}
+
 }  // namespace
 
 Settings Settings::LoadStored() {
@@ -144,15 +155,11 @@ bool Settings::Save() const {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS)
         return false;
-    auto put_s = [&](const wchar_t* name, const std::wstring& v) {
-        return RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(v.c_str()),
-                              static_cast<DWORD>((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
-    };
+    auto put_s = [&](const wchar_t* name, const std::wstring& v) { return PutString(key, name, v); };
     auto put_d = [&](const wchar_t* name, DWORD v) {
         return RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v)) == ERROR_SUCCESS;
     };
-    const std::string name = ModeName(mode);
-    bool ok = put_s(L"Mode", std::wstring(name.begin(), name.end()));
+    bool ok = PutStrength(key, *this);
     ok &= put_d(L"FrameSpacing", static_cast<DWORD>(spacing));
     ok &= put_s(L"NetworkResolution", Format(network_res));
     ok &= put_d(L"SettingsVersion", 2);
@@ -173,11 +180,19 @@ bool Settings::Save() const {
     ok &= put_d(L"NativeInput", native_input ? 1 : 0);
     ok &= put_d(L"NativeOutput", native_output ? 1 : 0);
     ok &= put_d(L"ClockSync", clock_sync ? 1 : 0);
-    ok &= put_s(L"CustomStrength", Format(custom));
     // values of earlier versions (per-shot modes, choice of motion network, static check, split mode)
     for (const wchar_t* old : {L"FullStrengthSlow", L"CustomFast", L"CustomSlow", L"CustomAllShots", L"Model", L"StillObjects", L"MotionNetwork",
                                L"LargeNetwork", L"CameraFullStrength", L"ShowObjectMask", L"BlendShare", L"OriginalWithin"})
         RegDeleteValueW(key, old);
+    RegCloseKey(key);
+    return ok;
+}
+
+bool Settings::SaveStrength() const {
+    if (!Env(L"FILMFI_MODE").empty() || !Env(L"FILMFI_CUSTOM").empty()) return true;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    const bool ok = PutStrength(key, *this);
     RegCloseKey(key);
     return ok;
 }

@@ -9,6 +9,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 
 #include "native_output.h"
 #include "side_data.h"
@@ -661,7 +662,13 @@ Rational FilmFIFilter::TargetRefresh(bool* from_target) {
 }
 
 void FilmFIFilter::ReloadSettings() {
-    settings_ = Settings::Load();
+    {
+        // Under the lock, so that a key pressed meanwhile is not lost.
+        std::lock_guard<std::mutex> lock(keys_mu_);
+        settings_ = Settings::Load();
+        key_mode_ = settings_.mode;
+        key_custom_ = settings_.custom;
+    }
     // Ctrl+J holds until the setting itself changes.
     if (settings_.show_kind != show_kind_set_) show_kind_ = show_kind_set_ = settings_.show_kind;
     clock_sync_ = settings_.clock_sync;
@@ -1069,7 +1076,7 @@ void FilmFIFilter::ConfigureInterpolator(const CMediaType& mt, const FrameFormat
     }
     // Mode off blends the film frames evenly; the core finds the cuts, which must not be blended (the
     // network tells them from fast motion). At a whole ratio repeating is even already: no core needed.
-    if (settings_.mode == Mode::Off && FilmFramesFit()) {
+    if (settings_.mode == Mode::Off && !keys_used_ && FilmFramesFit()) {
         Log("interpolation off: mode off, the film frames are repeated evenly");
         interp_.Release();  // also when switched to off during playback
         fit_released_ = true;
@@ -1119,6 +1126,7 @@ void FilmFIFilter::ProcessFrame(SourceFrame&& frame) {
     // look-ahead slots; review 21 Dec 2026).
     if (Aborted()) return;
     worker_fmt_ = frame.fmt;
+    ApplyKeys(frame.seq);
     source_rate_.Push(frame.start);
     if (!pushed) in_order = sched_.Push(frame.start, slots_);
     if (!in_order) return;  // timestamp not after the previous frame: drop
@@ -1267,12 +1275,32 @@ void FilmFIFilter::StopRateThread() {
 
 // Of the thread that installed the hook, which is also the one it is called on.
 static thread_local std::atomic<bool>* t_switch = nullptr;
+static thread_local const std::function<void(StrengthKey)>* t_strength = nullptr;
 static thread_local bool t_key_down = false;
+static thread_local DWORD t_strength_down = 0;       // the strength key that is held
+static thread_local ULONGLONG t_strength_at = 0;     // when it last counted
 
 static bool PlayerInFront() {
     DWORD process = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &process);
     return process == GetCurrentProcessId();
+}
+
+// Ctrl+Shift+Page Up / Page Down / End. Held, the first two repeat slowly enough to stop at a value.
+static void StrengthKeys(DWORD key, WPARAM message) {
+    constexpr ULONGLONG kRepeatMs = 200;
+    if (key != VK_PRIOR && key != VK_NEXT && key != VK_END) return;
+    if (message != WM_KEYDOWN) {
+        if (key == t_strength_down) t_strength_down = 0;
+        return;
+    }
+    const auto down = [](int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; };
+    if (!down(VK_CONTROL) || !down(VK_SHIFT) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) || !PlayerInFront()) return;
+    const ULONGLONG now = GetTickCount64();
+    if (key == t_strength_down && (key == VK_END || now - t_strength_at < kRepeatMs)) return;
+    t_strength_down = key;
+    t_strength_at = now;
+    (*t_strength)(key == VK_PRIOR ? StrengthKey::Up : key == VK_NEXT ? StrengthKey::Down : StrengthKey::Toggle);
 }
 
 static LRESULT CALLBACK KeyHook(int code, WPARAM message, LPARAM data) {
@@ -1287,11 +1315,61 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM message, LPARAM data) {
             Log("frame display switched %s (Ctrl+J)", on ? "on" : "off");
         }
     }
+    if (code == HC_ACTION) StrengthKeys(reinterpret_cast<const KBDLLHOOKSTRUCT*>(data)->vkCode, message);
     return CallNextHookEx(nullptr, code, message, data);
+}
+
+void FilmFIFilter::PressKey(StrengthKey key) {
+    std::lock_guard<std::mutex> lock(keys_mu_);
+    Settings s;
+    s.mode = key_mode_;
+    s.custom = key_custom_;
+    PressStrengthKey(key, &s.mode, &s.custom);
+    key_pressed_ = true;
+    if (s.mode == key_mode_ && s.custom == key_custom_) return;  // at the end of the range
+    key_mode_ = s.mode;
+    key_custom_ = s.custom;
+    if (!s.SaveStrength()) Log("the strength could not be saved");
+}
+
+// Output thread, before each source frame.
+void FilmFIFilter::ApplyKeys(uint64_t seq) {
+    // Tests: FILMFI_TEST_KEYS=100u,200d,300t presses a key (up, down, toggle) at these source frames.
+    static const std::string test = [] {
+        char buf[256];
+        const DWORD n = GetEnvironmentVariableA("FILMFI_TEST_KEYS", buf, 256);
+        return n < 256 ? "," + std::string(buf, n) + "," : std::string();
+    }();
+    if (test.size() > 2)
+        for (const auto& [letter, key] : {std::pair{'u', StrengthKey::Up}, {'d', StrengthKey::Down}, {'t', StrengthKey::Toggle}})
+            if (test.find("," + std::to_string(seq) + letter + ",") != std::string::npos) PressKey(key);
+    {
+        std::lock_guard<std::mutex> lock(keys_mu_);
+        if (!key_pressed_) return;
+        key_pressed_ = false;
+        strength_until_ = GetTickCount64() + kStrengthShownMs;
+        if (settings_.mode == key_mode_ && settings_.custom == key_custom_) return;
+        settings_.mode = key_mode_;
+        settings_.custom = key_custom_;
+    }
+    keys_used_ = true;
+    if (sched_.pass_through() || !worker_type_) return;
+    // Switched off, the core stays loaded, so that switching on again takes effect at once.
+    if (fit_released_ && settings_.mode != Mode::Off) ConfigureInterpolator(*worker_type_, worker_fmt_);
+    else interp_.SetStrength(settings_.mode, settings_.custom);
+}
+
+std::wstring FilmFIFilter::StrengthText() const {
+    const double s = ModeStrength(settings_.mode, settings_.custom);
+    std::wstring text = settings_.mode == Mode::Off ? L"Off" : s >= 1.0 ? L"Maximum" : std::to_wstring(std::lround(s * 100)) + L" %";
+    if (sched_.pass_through()) text += L", no effect";
+    return L"Strength:\t" + text;
 }
 
 void FilmFIFilter::KeyLoop() {
     t_switch = &show_kind_;
+    const std::function<void(StrengthKey)> strength = [this](StrengthKey key) { PressKey(key); };
+    t_strength = &strength;
     HHOOK hook = nullptr;
     do {
         // Hooks installed later are asked first, and the renderer may install its own at any time: so again and again.
@@ -1951,7 +2029,7 @@ int FilmFIFilter::FilmOffsetGraph(OverlayGraph* graph) const {
     return minutes;
 }
 
-void FilmFIFilter::DrawKind(const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next) {
+void FilmFIFilter::DrawKind(Osd osd, const FrameTarget& dst, const OutputSlot& slot, const wchar_t* kind, uint64_t seq, double offset, bool with_next) {
     const bool source = offset < 0;
     std::wstring what = kind;
     if (const size_t colon = what.find(L':'); colon != std::wstring::npos) what[colon] = L',';
@@ -1959,9 +2037,10 @@ void FilmFIFilter::DrawKind(const FrameTarget& dst, const OutputSlot& slot, cons
     if (source) swprintf_s(buf, L"Picture:\t%s\nFrame:\t%llu%s", what.c_str(), static_cast<unsigned long long>(seq), seq == shown_seq_ ? L" (repeated)" : L"");
     else swprintf_s(buf, L"Picture:\t%s\nFrame:\t%llu + %.2f", what.c_str(), static_cast<unsigned long long>(seq), offset);
     shown_seq_ = source ? seq : UINT64_MAX;
-    std::wstring text = buf;
-    if (!sched_.pass_through()) text += CadenceText() + RateText();
-    if (settings_.keep_grain && !sched_.pass_through()) {
+    const bool all = osd == Osd::All, converting = all && !sched_.pass_through();
+    std::wstring text = all ? std::wstring(buf) + L"\n" + StrengthText() : StrengthText();
+    if (converting) text += CadenceText() + RateText();
+    if (settings_.keep_grain && converting) {
         switch (grain_) {
         case Interpolator::Grain::Unknown: text += L"\nGrain:\tmeasuring"; break;
         case Interpolator::Grain::Unused: text += L"\nGrain:\tnot separated"; break;
@@ -1970,13 +2049,13 @@ void FilmFIFilter::DrawKind(const FrameTarget& dst, const OutputSlot& slot, cons
         case Interpolator::Grain::Coarse: text += L"\nGrain:\tdetected, coarse"; break;
         }
     }
-    if (settings_.camera && !sched_.pass_through()) {
+    if (settings_.camera && converting) {
         if (camera_used_ >= 0.01) swprintf_s(buf, L"\nCamera:\tactive, %.0f %% of the picture", camera_used_ * 100);
         else swprintf_s(buf, L"\nCamera:\tnot active");
         text += buf;
     }
     OverlayGraph graph;
-    if (!sched_.pass_through()) {
+    if (converting) {
         if (refresh_forced_ || !clock_sync_) {
             text += L"\n\nClock:\tsync off";
         } else if (clock_phase_ < 0 && clock_correction_ == 0) {
@@ -2014,7 +2093,7 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
     const double t0 = NowMs();
     // Nothing to draw into the picture: straight from the decoder's buffer or texture to the texture.
     const bool overlay = !pass && OverlayDue();
-    const bool show_kind = show_kind_;
+    const Osd osd = OsdNow();
     TrackFilmOffset(slot);
     const bool direct = dst.texture && !overlay && src.fmt.subtype == out_fmt_.subtype && src.fmt.width == out_fmt_.width &&
                         src.fmt.height == out_fmt_.height;
@@ -2040,7 +2119,7 @@ void FilmFIFilter::Deliver(const OutputSlot& slot, const SourceFrame& src) {
             if (overlay) DrawOverlay(dst.data);
             if (dst.texture) dst.writer->Upload(direct ? data : dst.data, direct ? src.fmt.stride : dst.stride, dst.texture);
         }
-        if (show_kind) DrawKind(dst, slot, pass ? L"Original: not converted" : L"Original: not interpolating", src.seq, -1.0);
+        if (osd != Osd::None) DrawKind(osd, dst, slot, pass ? L"Original: not converted" : L"Original: not interpolating", src.seq, -1.0);
     } catch (const TextureError& e) {
         Log("%s", e.what());
         out->Release();
@@ -2070,11 +2149,11 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
     const double t0 = NowMs();
     bool ok = false;
     wchar_t shown = L'O';  // for TrackCadence
-    const bool show_kind = show_kind_;
+    const Osd osd = OsdNow();
     TrackFilmOffset(slot);
     // A new picture is named by the pair's earlier frame; src is the nearer one.
     const auto name = [&](bool source, bool before) {
-        if (!show_kind || before != (dst.texture != nullptr)) return;
+        if (osd == Osd::None || before != (dst.texture != nullptr)) return;
         const bool later = !source && interp_t >= 0.5 && interp_t <= 1.0;
         if (!source) {
             // Only where the picture is moved between its two frames: not in plain blends and not past the pair.
@@ -2082,7 +2161,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
             grain_ = moved ? interp_.GrainUse(pair) : Interpolator::Grain::Unused;
             camera_used_ = moved ? interp_.CameraUse(pair) : 0;
         }
-        DrawKind(dst, slot, source && interp_t >= 0 ? L"Original: rendering failed" : kind, later ? src.seq - 1 : src.seq,
+        DrawKind(osd, dst, slot, source && interp_t >= 0 ? L"Original: rendering failed" : kind, later ? src.seq - 1 : src.seq,
                  source ? -1.0 : interp_t > 1.0 ? interp_t - 1.0 : interp_t, before);
     };
     if (interp_t >= 0) name(false, true);

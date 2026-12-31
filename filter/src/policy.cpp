@@ -45,6 +45,20 @@ double ModeStrength(Mode m, double custom) {
     return 0.0;
 }
 
+void PressStrengthKey(StrengthKey key, Mode* mode, double* custom) {
+    if (*mode == Mode::Off) {
+        *mode = Mode::Custom;
+        return;
+    }
+    if (*mode != Mode::Custom) *custom = ModeStrength(*mode, *custom);
+    *mode = key == StrengthKey::Toggle ? Mode::Off : Mode::Custom;
+    if (key == StrengthKey::Toggle) return;
+    // To the next multiple, also from a value between them.
+    const double at = *custom / kStrengthStep;
+    const double to = key == StrengthKey::Up ? std::floor(at + 1e-6) + 1 : std::ceil(at - 1e-6) - 1;
+    *custom = std::clamp(to * kStrengthStep, kCustomMin, kCustomMax);
+}
+
 bool WholeRatio(double source_fps, double output_fps) {
     if (!(source_fps > 0) || !(output_fps > 0)) return false;
     const double ratio = output_fps / source_fps, n = std::round(ratio);
@@ -260,6 +274,11 @@ double SharedTime(double phase, const ShareLevel& level) {
 
 ShotPolicy::ShotPolicy(Mode mode, double custom, int lookahead, bool fast)
     : active_(mode != Mode::Off), strength_(ModeStrength(mode, custom)), fast_(fast), lookahead_(lookahead) {}
+
+void ShotPolicy::SetStrength(Mode mode, double custom) {
+    active_ = mode != Mode::Off;
+    strength_ = ModeStrength(mode, custom);
+}
 
 void ShotPolicy::Reset() {
     pending_.clear();

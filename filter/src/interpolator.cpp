@@ -393,6 +393,13 @@ bool Interpolator::LoadRetryDue() const {
            GetTickCount64() - failed_at_ >= kLoadRetryMs;
 }
 
+void Interpolator::SetStrength(Mode mode, double custom) {
+    mode_ = mode;
+    custom_ = custom;
+    policy_.SetStrength(mode, custom);
+    Log("interpolation: mode %s%s", ModeName(mode_), PolicyNote().c_str());
+}
+
 bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     log_pairs_ = s.log_pairs;
     camera_ = s.camera;

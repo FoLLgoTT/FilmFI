@@ -57,6 +57,8 @@ struct Settings {
     // Registry values only (what the property page edits).
     static Settings LoadStored();
     bool Save() const;
+    // Only mode and custom, for the keys in the player. Not while environment variables set them (tests).
+    bool SaveStrength() const;
 
     // Log file: FILMFI_LOG if set, else the default file if `log`, else empty (no log).
     std::wstring LogPath() const;

@@ -24,6 +24,7 @@ private:
     INT_PTR OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) override;
 
     void SetDirty();
+    void FollowKeys();  // the keys in the player change the stored strength
     void UpdateStatus();
     void AddTooltips();
     void ShowSpacing();  // Settings::spacing can only be chosen where it changes something
@@ -32,6 +33,7 @@ private:
     IFilmFIStatus* status_ = nullptr;
     RatioShares shares_;        // as set on the page
     double share_step_ = -1;    // rates the slider was filled for: source / output, 0: no video
+    int strength_pos_ = 0;       // position of the stored strength when it was last read
     bool share_moved_ = false;
     HWND tooltip_ = nullptr;    // of all options, while the page is active
     bool loading_ = false;  // filling the controls; no dirty flag

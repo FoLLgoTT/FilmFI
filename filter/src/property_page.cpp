@@ -82,7 +82,8 @@ struct Tip {
 const Tip kTips[] = {
     {{IDC_STRENGTH, IDC_STRENGTH_LABEL, IDC_STRENGTH_TEXT},
      L"How smooth motion becomes. Low values keep more of the film's motion, Maximum is fully smooth. "
-     L"0% leaves the least motion that is possible. Off shows only the film frames, evenly blended where the rates need it.\n\nDefault: Maximum"},
+     L"0% leaves the least motion that is possible. Off shows only the film frames, evenly blended where the rates need it.\n\n"
+     L"In the player Ctrl+Shift+Page Up and Page Down change it by 5%, Ctrl+Shift+End switches it off and on.\n\nDefault: Maximum"},
     {{IDC_SPACING, IDC_SPACING_LABEL},
      L"Where the film rate does not fit into the output rate a whole number of times, as with 24 to 60, 25 to 60 or 24 to 50 fps, a reduced "
      L"strength alone would leave an uneven rhythm such as 3:2 pulldown. This sets the rate whose even judder is left instead. "
@@ -204,7 +205,8 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     loading_ = true;
     SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETRANGE, FALSE, MAKELPARAM(0, kSliderMax));
     SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPAGESIZE, 0, 2);
-    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, SliderPos(s.mode, s.custom));
+    strength_pos_ = SliderPos(s.mode, s.custom);
+    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, strength_pos_);
     ShowStrength(m_Dlg);
     Fill(m_Dlg, IDC_SPACING, kSpacingNames, kSpacingCount - 1, static_cast<int>(s.spacing) - 1);
     ShowSpacing();
@@ -289,6 +291,7 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     if (const int pos = StrengthSel(m_Dlg); pos != SliderPos(s.mode, s.custom)) {
         s.mode = pos > 0 ? Mode::Custom : Mode::Off;
         if (pos > 0) s.custom = static_cast<double>(pos - 1) / kStrengthSteps;
+        strength_pos_ = pos;
     }
     if (const int spacing = Sel(m_Dlg, IDC_SPACING); spacing >= 0) s.spacing = static_cast<Spacing>(spacing + 1);
     const int res = Sel(m_Dlg, IDC_NETWORK_RES);
@@ -427,7 +430,17 @@ void FilmFIPropertyPage::ShowShare() {
     ShowBlend(m_Dlg, shares_, share_step_);
 }
 
+void FilmFIPropertyPage::FollowKeys() {
+    const Settings s = Settings::LoadStored();
+    const int pos = SliderPos(s.mode, s.custom);
+    if (pos == strength_pos_) return;
+    strength_pos_ = pos;
+    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, pos);
+    ShowStrength(m_Dlg);
+}
+
 void FilmFIPropertyPage::UpdateStatus() {
+    FollowKeys();
     ShowSpacing();
     ShowShare();
     FilmFIStatus st;
