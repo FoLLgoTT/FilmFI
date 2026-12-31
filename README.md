@@ -20,8 +20,8 @@ interpolation whose strength could be set freely. FilmFI closes that gap.
 
 ## Features
 
-- **Adjustable smoothness:** any strength from 0% to 100% in steps of 5%. Low strengths keep more of the film's motion
-  character and judder, full strength is completely fluid. It is fixed for the whole film, so nothing switches between
+- **Adjustable smoothness:** a strength from 0% to 100%, in steps that look about equally large. Low strengths
+  keep more of the film's motion character and judder, full strength is completely fluid. It is fixed for the whole film, so nothing switches between
   scenes, apart from very fast ones (see [Adjustable interpolation](#adjustable-interpolation)).
 - **No 3:2 pulldown, even at reduced strength:** from 24 fps to 60 Hz, a reduced strength alone would leave a part of the uneven
   3:2 rhythm in the motion. FilmFI places the intermediate frames so that the remaining judder is even
@@ -81,6 +81,14 @@ property page keeps it.
 
 The strength sets how far the motion goes from that of the film (0%) to completely fluid motion (100%). The diagrams show
 an object that moves evenly across the picture, one row per output frame, at a strength of 50%.
+
+### The levels of the strength
+
+<p align="center"><img src="docs/strength-levels.svg" alt="How smooth the motion looks over the strength: the curve rises slowly at first and ever more steeply towards 100%. The levels Minimum 0%, Low 40%, Medium 65% and High 80% are about equal steps for the eye on it; Maximum, 100%, has no judder" width="560"></p>
+
+The eye judges a change in relation to what was there before (Weber–Fechner law). So every level takes away about the same share of the
+judder that is left, about two fifths, and Maximum the rest. The levels should then look about equally far apart (calculated, not measured with viewers). Low lies
+at 40% because this is the highest strength that still shows [3 of 5 output frames as film frames](#film-frames-instead-of-nearly-the-same-ones) from 24 fps to 60 Hz.
 
 ### 24 fps to 48 Hz
 
@@ -440,7 +448,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 
 | Setting | Choices |
 |---|---|
-| Strength | Off (film frames, evenly blended), 0% to 95% in steps of 5%, Maximum (default). [Keys](#keys-in-the-player) change it during playback |
+| Strength | Off (film frames, evenly blended), Minimum (0%), Low (40%), Medium (65%), High (80%), Maximum (100%, default). See [why these levels](#the-levels-of-the-strength). [Keys](#keys-in-the-player) change it during playback |
 | Base rate | Film rate (default), Half output rate: how the frames are placed where the output rate is no whole multiple of the film rate, such as 24 to 60 (see [24 fps to 60 Hz](#24-fps-to-60-hz)) |
 | Network resolution | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25 (default), 0.21875, 0.1875: network size relative to the format, UHD or FHD (videos up to 1920x1080 count as FHD, larger ones as UHD). Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
 | Double the network size for FHD and smaller | on (default): the same network as for UHD, at 0.25 960 pixels wide / off: half of that, less GPU load |
@@ -460,7 +468,7 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 
 | Key | Effect |
 |---|---|
-| Ctrl+Shift+Page Up / Page Down | strength 5% higher / lower |
+| Ctrl+Shift+Page Up / Page Down | strength one step higher / lower |
 | Ctrl+Shift+End | strength off, and on again with the last value, to compare directly |
 | Ctrl+J | show or hide the OSD |
 

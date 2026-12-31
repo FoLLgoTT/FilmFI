@@ -24,6 +24,8 @@ private:
     INT_PTR OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) override;
 
     void SetDirty();
+    double Strength() const;  // of the slider: the stored one as long as it is not moved; 0 for Off
+    void ShowStrength();
     void FollowKeys();  // the keys in the player change the stored strength
     void UpdateStatus();
     void AddTooltips();
@@ -33,7 +35,8 @@ private:
     IFilmFIStatus* status_ = nullptr;
     RatioShares shares_;        // as set on the page
     double share_step_ = -1;    // rates the slider was filled for: source / output, 0: no video
-    int strength_pos_ = 0;       // position of the stored strength when it was last read
+    double strength_ = 0;       // the stored strength (ModeStrength) when it was last read; it can lie between the slider's steps
+    bool strength_moved_ = false;  // the slider, since then
     bool share_moved_ = false;
     HWND tooltip_ = nullptr;    // of all options, while the page is active
     bool loading_ = false;  // filling the controls; no dirty flag

@@ -1360,8 +1360,7 @@ void FilmFIFilter::ApplyKeys(uint64_t seq) {
 }
 
 std::wstring FilmFIFilter::StrengthText() const {
-    const double s = ModeStrength(settings_.mode, settings_.custom);
-    std::wstring text = settings_.mode == Mode::Off ? L"Off" : s >= 1.0 ? L"Maximum" : std::to_wstring(std::lround(s * 100)) + L" %";
+    std::wstring text = StrengthLabel(settings_.mode, settings_.custom, L" %");
     if (sched_.pass_through()) text += L", no effect";
     return L"Strength:\t" + text;
 }

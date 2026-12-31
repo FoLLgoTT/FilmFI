@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 376" width="560" height="376" role="img">
+<title>Weber–Fechner law: the levels of FilmFI are about equal steps for the eye</title>
+<style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
+.l{font-size:13.5px;font-weight:600;fill:#2b666f}.t{font-size:13.5px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}
+.c{fill:#fff;stroke:#d3dcdd}.g{fill:#eef5f5;stroke:#c3d8da}.x{fill:none;stroke:#9ab6ba}.v{fill:none;stroke:#9ab6ba;stroke-dasharray:4 4}.k{fill:none;stroke:#46595e;stroke-width:2.5}
+.o{fill:#2f8791}.q{stroke:#2f8791;stroke-width:8}
+@media (prefers-color-scheme:dark){.l{fill:#7cc3cb}.t{fill:#eef5f5}.s{fill:#b3c5c8}
+.c{fill:#0d1317;stroke:#26343a}.g{fill:#12222a;stroke:#24424b}.x,.v{stroke:#456a74}.k{stroke:#b3c5c8}.o{fill:#4cb3bf}.q{stroke:#4cb3bf}}</style>
+<rect class="c" x=".5" y=".5" width="559" height="375" rx="14"/>
+<text class="l" x="36" y="36">Weber–Fechner law: the levels are about equal steps for the eye</text>
+<rect class="g" x="20" y="54" width="520" height="306" rx="10"/>
+<path class="x" d="M140 88V312H516"/>
+<path class="v" d="M480 88V312"/>
+<text class="s" x="480" y="80" text-anchor="middle">no judder</text>
+<text class="t" transform="translate(58 225.1) rotate(-90)" text-anchor="middle">Equal steps for the eye</text>
+<text class="s" transform="translate(76 225.1) rotate(-90)" text-anchor="middle">looks smoother →</text>
+<path class="v" d="M140 256.8H276.0V312"/>
+<path class="v" d="M140 198.6H361.0V312"/>
+<path class="v" d="M140 138.2H412.0V312"/>
+<path class="q" d="M128 310.5V258.3"/>
+<text class="s" x="116" y="288.4" text-anchor="end">+1</text>
+<path class="q" d="M128 255.3V200.1"/>
+<text class="s" x="116" y="231.7" text-anchor="end">+1</text>
+<path class="q" d="M128 197.1V139.7"/>
+<text class="s" x="116" y="172.4" text-anchor="end">+1</text>
+<path class="k" d="M140.0 312.0L144.9 310.4L149.7 308.9L154.6 307.3L159.5 305.6L164.4 304.0L169.2 302.3L174.1 300.6L179.0 298.8L183.9 297.1L188.7 295.3L193.6 293.5L198.5 291.6L203.4 289.7L208.2 287.8L213.1 285.9L218.0 283.9L222.8 281.8L227.7 279.8L232.6 277.7L237.5 275.5L242.3 273.3L247.2 271.1L252.1 268.8L257.0 266.5L261.8 264.1L266.7 261.6L271.6 259.1L276.5 256.6L281.3 254.0L286.2 251.3L291.1 248.5L295.9 245.7L300.8 242.8L305.7 239.8L310.6 236.8L315.4 233.6L320.3 230.4L325.2 227.0L330.1 223.6L334.9 220.0L339.8 216.3L344.7 212.5L349.6 208.5L354.4 204.4L359.3 200.2L364.2 195.7L369.0 191.1L373.9 186.2L378.8 181.1L383.7 175.8L388.5 170.2L393.4 164.3L398.3 158.0L403.2 151.4L408.0 144.3L412.9 136.7L417.8 128.6L422.7 119.8L427.5 110.2L432.4 99.7"/>
+<circle class="o" cx="140.0" cy="312.0" r="5"/>
+<circle class="o" cx="276.0" cy="256.8" r="5"/>
+<circle class="o" cx="361.0" cy="198.6" r="5"/>
+<circle class="o" cx="412.0" cy="138.2" r="5"/>
+<text class="t" x="140.0" y="331" text-anchor="middle">Minimum</text>
+<text class="s" x="140.0" y="348" text-anchor="middle">0%</text>
+<text class="t" x="276.0" y="331" text-anchor="middle">Low</text>
+<text class="s" x="276.0" y="348" text-anchor="middle">40%</text>
+<text class="t" x="361.0" y="331" text-anchor="middle">Medium</text>
+<text class="s" x="361.0" y="348" text-anchor="middle">65%</text>
+<text class="t" x="412.0" y="331" text-anchor="middle">High</text>
+<text class="s" x="412.0" y="348" text-anchor="middle">80%</text>
+<text class="t" x="480.0" y="331" text-anchor="middle">Maximum</text>
+<text class="s" x="480.0" y="348" text-anchor="middle">100%</text>
+</svg>

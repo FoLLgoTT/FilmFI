@@ -12,8 +12,8 @@ FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     GROUPBOX        FILMFI_PAGE_HEADING, -1, 4, 2, 272, 262
     LTEXT           "Strength:", IDC_STRENGTH_LABEL, 12, 18, 90, 8
-    CONTROL         "", IDC_STRENGTH, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 106, 14, 124, 18
-    LTEXT           "", IDC_STRENGTH_TEXT, 232, 18, 38, 8
+    CONTROL         "", IDC_STRENGTH, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 106, 14, 96, 18
+    LTEXT           "", IDC_STRENGTH_TEXT, 206, 18, 66, 8
     LTEXT           "Base rate:", IDC_SPACING_LABEL, 12, 37, 96, 8
     COMBOBOX        IDC_SPACING, 110, 35, 158, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     LTEXT           "Network resolution:", IDC_NETWORK_RES_LABEL, 12, 53, 90, 8

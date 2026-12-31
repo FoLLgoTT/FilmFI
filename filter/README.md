@@ -7,7 +7,7 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 
 | Setting | Registry value | Environment override | Meaning |
 |---|---|---|---|
-| Strength (slider: Off, 0% to 95%, Maximum) | `Mode`: `off` or `custom` with `CustomStrength` 0–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default Maximum; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
+| Strength (slider: Off, Minimum 0%, Low 40%, Medium 65%, High 80%, Maximum 100%) | `Mode`: `off` or `custom` with `CustomStrength` 0–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default Maximum; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
 | Base rate | `FrameSpacing` (1, 2) | `FILMFI_SPACING` | place of the intermediate frames at ratios that are not whole, below full strength: 1 film rate (default), 2 half output rate, see below |
 | Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25 (default), 0.21875 or 0.1875: network size relative to the format: network width = setting × 3840 pixels for UHD, setting × 1920 for FHD and smaller, doubled by the next option (on by default); at most the source width. Up to 1920x1080 counts as FHD, everything above (e.g. 2560x1440) as UHD. Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
 | Double the network size for FHD and smaller | `DoubleFhdNetwork` | `FILMFI_DOUBLE_FHD` (`0`/`1`) | on by default: FHD and smaller get the network of UHD at the same setting (0.25: 960 pixels wide for both), so both share the engines. Off: half of that, for less GPU load |
@@ -61,9 +61,18 @@ limit. 5 % gives as many film frames as larger limits up to a strength of 40 % a
 Pairs without usable motion that move on (see "Decisions per pair") are placed the same way. So are very fast scenes with "Reduced
 interpolation", but below the level "all" always with "Film rate" and with a limited strength, see there.
 
+### Steps of the strength
+
+The slider and the keys share the steps of `kStrengthSteps`, with the names of `kStrengthNames`. The strength lowers what is left of the judder in proportion, about
+1 − strength, while the eye rather judges the ratio of two amounts (Weber–Fechner law). In equal steps of 5 % the lowest would take away
+a twentieth of the judder and the one from 90 % to 95 % half of it. Now each step takes away about two fifths of what is left
+(40 % to 43 %), and the last one, from 80 % to Maximum, all of it. This follows from the formula, it is not measured with viewers.
+40 % is also the highest strength that shows 3 of 5 output frames as film frames from 24 to 60 fps with "Film rate". A stored strength between the steps stays
+as it is until the slider is moved or a key is pressed, and the property page shows its own number.
+
 ### Keys for the strength
 
-Ctrl+Shift+Page Up / Page Down move the strength to the next multiple of 5 %, Ctrl+Shift+End switches it off and on again (`PressStrengthKey`).
+Ctrl+Shift+Page Up / Page Down move the strength to the next of the slider's steps (`kStrengthSteps`), Ctrl+Shift+End switches it off and on again (`PressStrengthKey`).
 While it is off, the other two keys switch it on with the last value as well. They come through the keyboard hook of Ctrl+J (see "Kinds of frames") and go on to the player;
 MPC-HC does not use them itself. The output thread applies them before the next source frame, without a seek: the state of the shot, the
 clock and the held frames stay. From the first key on the core stays loaded in mode off too, so that switching on again takes effect at once.
@@ -89,7 +98,7 @@ The lines below these two show the strength, the cadence, the rates, the film gr
 
 | Text | Meaning |
 |---|---|
-| Strength: 60 % | the strength in use: from the settings or the keys; Off, Maximum |
+| Strength: Medium (65 %) | the strength in use: from the settings or the keys; Off; between the steps only the number |
 | Cadence: O I I I I | what the output frames of the last whole round showed: O film frame, I new picture, B blend. After a round (at most 12 frames; twice as many output frames with "Half output rate" if their number is odd) the output frames stand at the same places between the film frames again. In very fast scenes and while the film time runs slower or faster the letters change with what is shown |
 | Cadence: 1 % O, 99 % I | the shares in the last 120 output frames, where a round would be longer |
 | FPS: 23.976 → 59.940 (× 2.5) | rate of the film and of the output, and their ratio |

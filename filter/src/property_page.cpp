@@ -16,27 +16,28 @@ namespace filmfi {
 namespace {
 
 constexpr UINT_PTR kTimer = 1;
-// The strength slider: position 0 = Off, 1 = 0 %, then steps of 5 % up to 21 = Maximum.
-constexpr int kStrengthSteps = 20, kSliderMax = kStrengthSteps + 1;
+// The strength slider: position 0 = Off, then kStrengthSteps from 0 % to Maximum.
+constexpr int kSliderMax = static_cast<int>(kStrengthSteps.size());
+// The nearest position: a stored strength can lie between them.
 int SliderPos(Mode mode, double custom) {
-    return mode == Mode::Off ? 0 : std::clamp(1 + static_cast<int>(std::lround(ModeStrength(mode, custom) * kStrengthSteps)), 1, kSliderMax);
-}
-std::wstring StrengthLabel(int pos) {
-    return pos <= 0 ? L"Off" : pos >= kSliderMax ? L"Maximum" : std::to_wstring((pos - 1) * 100 / kStrengthSteps) + L"%";
+    if (mode == Mode::Off) return 0;
+    const double strength = ModeStrength(mode, custom);
+    const auto nearer = [&](double a, double b) { return std::fabs(a - strength) < std::fabs(b - strength); };
+    return 1 + static_cast<int>(std::min_element(kStrengthSteps.begin(), kStrengthSteps.end(), nearer) - kStrengthSteps.begin());
 }
 int StrengthSel(HWND dlg) { return static_cast<int>(SendDlgItemMessageW(dlg, IDC_STRENGTH, TBM_GETPOS, 0, 0)); }
-void ShowStrength(HWND dlg) { SetDlgItemTextW(dlg, IDC_STRENGTH_TEXT, StrengthLabel(StrengthSel(dlg)).c_str()); }
 // The slider for the motion of very fast scenes, only with the even blend: steps of 10 %.
 constexpr int kBlendSteps = 10, kBlendMax = 10;
 static_assert(kBlendMotionMax == static_cast<double>(kBlendMax) / kBlendSteps);
 int BlendPos(double v) { return std::clamp(static_cast<int>(std::lround(v * kBlendSteps)), 0, kBlendMax); }
 int BlendSel(HWND dlg) { return static_cast<int>(SendDlgItemMessageW(dlg, IDC_BLEND_MOTION, TBM_GETPOS, 0, 0)); }
-void ShowBlend(HWND dlg, const RatioShares& shares, double step) {
+// strength: 0 for Off.
+void ShowBlend(HWND dlg, const RatioShares& shares, double step, double strength) {
     // Relative to the strength; what comes out of it follows in brackets if it differs.
-    const int pos = BlendSel(dlg), strength = StrengthSel(dlg);
+    const int pos = BlendSel(dlg);
     std::wstring text = pos <= 0 ? L"Off" : std::to_wstring(pos * 100 / kBlendSteps) + L"%";
     if (pos > 0 && strength > 0) {
-        double result = static_cast<double>(pos * (strength - 1)) / (kBlendSteps * kStrengthSteps);
+        double result = pos * strength / kBlendSteps;
         // During playback also with the limits for the frames made (SharedStrength).
         const ShareLevel level = PickShare(shares.Get(step), step);
         if (step > 0 && step <= 0.5 && !WholeRatio(step, 1.0) && level.share < 1.0 && result > 0) result = SharedStrength(result, level.share, step);
@@ -82,8 +83,8 @@ struct Tip {
 const Tip kTips[] = {
     {{IDC_STRENGTH, IDC_STRENGTH_LABEL, IDC_STRENGTH_TEXT},
      L"How smooth motion becomes. Low values keep more of the film's motion, Maximum is fully smooth. "
-     L"0% leaves the least motion that is possible. Off shows only the film frames, evenly blended where the rates need it.\n\n"
-     L"In the player Ctrl+Shift+Page Up and Page Down change it by 5%, Ctrl+Shift+End switches it off and on.\n\nDefault: Maximum"},
+     L"Minimum leaves the least motion that is possible. Off shows only the film frames, evenly blended where the rates need it.\n\n"
+     L"In the player Ctrl+Shift+Page Up and Page Down change it by one step, Ctrl+Shift+End switches it off and on.\n\nDefault: Maximum"},
     {{IDC_SPACING, IDC_SPACING_LABEL},
      L"Where the film rate does not fit into the output rate a whole number of times, as with 24 to 60, 25 to 60 or 24 to 50 fps, a reduced "
      L"strength alone would leave an uneven rhythm such as 3:2 pulldown. This sets the rate whose even judder is left instead. "
@@ -205,9 +206,10 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     loading_ = true;
     SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETRANGE, FALSE, MAKELPARAM(0, kSliderMax));
     SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPAGESIZE, 0, 2);
-    strength_pos_ = SliderPos(s.mode, s.custom);
-    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, strength_pos_);
-    ShowStrength(m_Dlg);
+    strength_ = ModeStrength(s.mode, s.custom);
+    strength_moved_ = false;
+    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, SliderPos(s.mode, s.custom));
+    ShowStrength();
     Fill(m_Dlg, IDC_SPACING, kSpacingNames, kSpacingCount - 1, static_cast<int>(s.spacing) - 1);
     ShowSpacing();
     int res_sel = 0;  // for a value that is not in the list (tests): the default
@@ -232,7 +234,7 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPAGESIZE, 0, 1);
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPOS, TRUE, BlendPos(s.blend_motion));
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_SHARE, TBM_SETPAGESIZE, 0, 1);
-    ShowBlend(m_Dlg, shares_, share_step_);
+    ShowBlend(m_Dlg, shares_, share_step_, Strength());
     shares_ = s.blend_shares;
     share_step_ = -1;  // fills the slider
     share_moved_ = false;
@@ -288,10 +290,12 @@ void FilmFIPropertyPage::AddTooltips() {
 HRESULT FilmFIPropertyPage::OnApplyChanges() {
     Settings s = Settings::LoadStored();
     // Only if it was moved: a stored value between the steps stays.
-    if (const int pos = StrengthSel(m_Dlg); pos != SliderPos(s.mode, s.custom)) {
+    if (strength_moved_) {
+        const int pos = StrengthSel(m_Dlg);
         s.mode = pos > 0 ? Mode::Custom : Mode::Off;
-        if (pos > 0) s.custom = static_cast<double>(pos - 1) / kStrengthSteps;
-        strength_pos_ = pos;
+        if (pos > 0) s.custom = kStrengthSteps[pos - 1];
+        strength_ = ModeStrength(s.mode, s.custom);
+        strength_moved_ = false;
     }
     if (const int spacing = Sel(m_Dlg, IDC_SPACING); spacing >= 0) s.spacing = static_cast<Spacing>(spacing + 1);
     const int res = Sel(m_Dlg, IDC_NETWORK_RES);
@@ -337,7 +341,7 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
             if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_SOFT_EDGES || id == IDC_KEEP_GRAIN || id == IDC_CAMERA || id == IDC_FAST_BLEND || id == IDC_SHOW_KIND || id == IDC_TINT_CUTS ||
                                                                               id == IDC_NATIVE_INPUT || id == IDC_NATIVE_OUTPUT))) {
                 if (id == IDC_FAST_BLEND) {
-                    ShowBlend(hwnd, shares_, share_step_);
+                    ShowBlend(hwnd, shares_, share_step_, Strength());
                     ShowShare();
                 }
                 SetDirty();
@@ -353,14 +357,15 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
         }
         case WM_HSCROLL:
             if (lparam && reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, IDC_STRENGTH)) {
-                ShowStrength(hwnd);
+                strength_moved_ = true;
+                ShowStrength();
                 ShowSpacing();
-                ShowBlend(hwnd, shares_, share_step_);
+                ShowBlend(hwnd, shares_, share_step_, Strength());
                 SetDirty();
                 return TRUE;
             }
             if (lparam && reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, IDC_BLEND_MOTION)) {
-                ShowBlend(hwnd, shares_, share_step_);
+                ShowBlend(hwnd, shares_, share_step_, Strength());
                 ShowShare();
                 SetDirty();
                 return TRUE;
@@ -394,8 +399,7 @@ void FilmFIPropertyPage::ShowSpacing() {
         const double film = st.film_fps > 0 ? st.film_fps : st.source_fps;
         none = !st.converting || film > 0.5 * st.output_fps || WholeRatio(film, st.output_fps);
     }
-    const int strength = StrengthSel(m_Dlg);
-    EnableWindow(GetDlgItem(m_Dlg, IDC_SPACING), !none && strength > 0 && strength < kSliderMax);
+    EnableWindow(GetDlgItem(m_Dlg, IDC_SPACING), !none && StrengthSel(m_Dlg) > 0 && Strength() < 1.0);
 }
 
 void FilmFIPropertyPage::ShowShare() {
@@ -427,16 +431,27 @@ void FilmFIPropertyPage::ShowShare() {
     const BOOL moves = on && BlendSel(m_Dlg) > 0;  // else no frame is made
     // Nothing to choose with a single level (24 to 48, 25 to 50) or without a video: the whole line is grey.
     for (const int id : {IDC_BLEND_SHARE, IDC_BLEND_SHARE_LABEL, IDC_BLEND_SHARE_TEXT}) EnableWindow(GetDlgItem(m_Dlg, id), moves && last > 0);
-    ShowBlend(m_Dlg, shares_, share_step_);
+    ShowBlend(m_Dlg, shares_, share_step_, Strength());
+}
+
+double FilmFIPropertyPage::Strength() const {
+    if (!strength_moved_) return strength_;
+    const int pos = StrengthSel(m_Dlg);
+    return pos > 0 ? kStrengthSteps[pos - 1] : 0.0;
+}
+
+void FilmFIPropertyPage::ShowStrength() {
+    SetDlgItemTextW(m_Dlg, IDC_STRENGTH_TEXT, StrengthLabel(StrengthSel(m_Dlg) <= 0 ? Mode::Off : Mode::Custom, Strength(), L"%").c_str());
 }
 
 void FilmFIPropertyPage::FollowKeys() {
     const Settings s = Settings::LoadStored();
-    const int pos = SliderPos(s.mode, s.custom);
-    if (pos == strength_pos_) return;
-    strength_pos_ = pos;
-    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, pos);
-    ShowStrength(m_Dlg);
+    const double strength = ModeStrength(s.mode, s.custom);
+    if (strength == strength_) return;
+    strength_ = strength;
+    strength_moved_ = false;
+    SendDlgItemMessageW(m_Dlg, IDC_STRENGTH, TBM_SETPOS, TRUE, SliderPos(s.mode, s.custom));
+    ShowStrength();
 }
 
 void FilmFIPropertyPage::UpdateStatus() {
@@ -462,7 +477,7 @@ void FilmFIPropertyPage::UpdateStatus() {
         const bool failed = st.engine == 3 && st.message[0];
         if (failed) text += std::wstring(L"Off after an error: ") + st.message + L"\n";
         swprintf_s(buf, L"Frame %dx%d, network %.5g = %dx%d, strength %s, %s.\n", st.width, st.height, st.network_res,
-                   st.net_width, st.net_height, StrengthLabel(st.mode == 0 ? 0 : SliderPos(Mode::Custom, st.strength)).c_str(),
+                   st.net_width, st.net_height, StrengthLabel(st.mode == 0 ? Mode::Off : Mode::Custom, st.strength, L"%").c_str(),
                    st.engine == 1 && st.build_progress >= 0 ? L"building the engines" : EngineName(st.engine));
         text += buf;
         if (!failed && st.fast_res > 0) {

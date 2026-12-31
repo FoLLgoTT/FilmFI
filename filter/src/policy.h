@@ -17,6 +17,7 @@
 // Mode Off never interpolates: every pair but cuts shows the film frames evenly in the same way.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -195,7 +196,13 @@ double ModeStrength(Mode m, double custom);
 
 // The keys for the strength in the player: Off is only reached and left by Toggle, the others switch it on again first.
 enum class StrengthKey { Up, Down, Toggle };
-constexpr double kStrengthStep = 0.05;
+// The choices of the keys and of the slider. The strength lowers what is left of the judder evenly, but the eye sees rather the
+// ratio of two amounts: so each step takes away about two fifths of what is left, and the last one all of it.
+// 0.4 is the highest strength with 3 of 5 film frames from 24 to 60 fps (Spacing::Swing).
+constexpr std::array<double, 5> kStrengthSteps = {0.0, 0.4, 0.65, 0.8, 1.0};
+constexpr std::array<const wchar_t*, kStrengthSteps.size()> kStrengthNames = {L"Minimum", L"Low", L"Medium", L"High", L"Maximum"};
+// "Off", "Medium (65%)", or only "55%" between the steps. percent: "%" or " %".
+std::wstring StrengthLabel(Mode m, double custom, const wchar_t* percent);
 // custom: the strength, kept while the mode is Off.
 void PressStrengthKey(StrengthKey key, Mode* mode, double* custom);
 

@@ -45,6 +45,15 @@ double ModeStrength(Mode m, double custom) {
     return 0.0;
 }
 
+std::wstring StrengthLabel(Mode m, double custom, const wchar_t* percent) {
+    if (m == Mode::Off) return L"Off";
+    const double strength = ModeStrength(m, custom);
+    const std::wstring number = std::to_wstring(std::lround(strength * 100)) + percent;
+    for (size_t i = 0; i < kStrengthSteps.size(); ++i)
+        if (std::fabs(strength - kStrengthSteps[i]) < 1e-4) return std::wstring(kStrengthNames[i]) + L" (" + number + L")";
+    return number;
+}
+
 void PressStrengthKey(StrengthKey key, Mode* mode, double* custom) {
     if (*mode == Mode::Off) {
         *mode = Mode::Custom;
@@ -53,10 +62,12 @@ void PressStrengthKey(StrengthKey key, Mode* mode, double* custom) {
     if (*mode != Mode::Custom) *custom = ModeStrength(*mode, *custom);
     *mode = key == StrengthKey::Toggle ? Mode::Off : Mode::Custom;
     if (key == StrengthKey::Toggle) return;
-    // To the next multiple, also from a value between them.
-    const double at = *custom / kStrengthStep;
-    const double to = key == StrengthKey::Up ? std::floor(at + 1e-6) + 1 : std::ceil(at - 1e-6) - 1;
-    *custom = std::clamp(to * kStrengthStep, kCustomMin, kCustomMax);
+    // To the next choice, also from a value between them.
+    constexpr double kSame = 1e-6;
+    double to = key == StrengthKey::Up ? kStrengthSteps.back() : kStrengthSteps.front();
+    for (const double s : kStrengthSteps)
+        if (key == StrengthKey::Up ? s > *custom + kSame : s < *custom - kSame) to = key == StrengthKey::Up ? std::min(to, s) : std::max(to, s);
+    *custom = to;
 }
 
 bool WholeRatio(double source_fps, double output_fps) {
