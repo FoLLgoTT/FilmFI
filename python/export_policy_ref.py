@@ -25,6 +25,7 @@ def scenes(n: int, rng: random.Random):
         motion = rng.choice([0.001, 0.004, 0.01, 0.02, 0.03, 0.05, 0.1])
         ratio = rng.choice([0.1, 0.3, 0.45, 0.6, 0.85, 1.0])
         steady = rng.uniform(0.08, 0.2) if rng.random() < 0.2 else 0.0
+        whip = rng.uniform(0.03, 0.15) if not steady and rng.random() < 0.2 else 0.0
         for k in range(length):
             st = PairStats()
             if k == 0 and out:
@@ -60,6 +61,14 @@ def scenes(n: int, rng: random.Random):
                 st.warp_err = st.warp_ratio * st.raw_err
                 st.motion_p95 = 0.08 + rng.random() * 0.04
                 st.motion_p50 = st.motion_p95 * (0.3 + rng.random() * 0.4)
+            elif whip and k:
+                # whip pan: motion beyond the network, every pair looks like a cut without a match; sometimes one stands out
+                st.raw_err = whip * (0.7 + rng.random() * 0.6) * (3.0 if rng.random() < 0.05 else 1.0)
+                st.warp_ratio, st.hist_corr = 0.65 + rng.random() * 0.3, 0.83 + rng.random() * 0.17
+                st.structure, st.anchor = 0.18 + rng.random() * 0.15, rng.random() * 0.03
+                st.warp_err = st.warp_ratio * st.raw_err
+                st.motion_p95 = 0.08 + rng.random() * 0.06
+                st.motion_p50 = st.motion_p95 * (0.2 + rng.random() * 0.6)
             out.append(st)
     out = out[:n]
     det = CutDetector()

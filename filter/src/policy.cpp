@@ -381,6 +381,14 @@ bool SamePicture(const PairStats& s) {
            s.structure >= (s.warp_ratio > kVetoRatio ? kFlashStructureVeto : kFlashStructure);
 }
 
+bool CutDetector::FastShotGoesOn(const PairStats& s) const {
+    if (since_jump_ < history) return false;
+    if (shot_motion_.size() < kSteadyPairs || *std::min_element(shot_motion_.begin(), shot_motion_.end()) < kGoesOnMotion) return false;
+    return s.motion_p50 >= kSteadyMotion && s.hist_corr >= kSteadyHist &&
+           s.raw_err < kSteadyFactor * std::max(Median(shot_), shot_.back()) &&
+           s.warp_err < kSteadyFactor * std::max(Median(shot_warp_), shot_warp_.back());
+}
+
 bool CutDetector::Push(const PairStats& s) {
     bool cut = (s.warp_ratio > warp_ratio && s.raw_err > raw_err) || s.hist_corr < hist;
     if (!cut && s.warp_ratio > warp_ratio && s.raw_err > jump_raw && !prev_.empty())
@@ -393,10 +401,16 @@ bool CutDetector::Push(const PairStats& s) {
     if (jump_ && shot_.size() >= kSteadyPairs && s.motion_p50 >= kSteadyMotion && s.hist_corr >= kSteadyHist &&
         s.raw_err < kSteadyFactor * Median(shot_) && s.warp_err < kSteadyFactor * Median(shot_warp_))
         cut = jump_ = false;
+    if (cut && !jump_ && FastShotGoesOn(s)) cut = false;
     if (cut && !jump_) {
         shot_.clear();
         shot_warp_.clear();
+        shot_motion_.clear();
+        since_jump_ = history;
     } else {
+        since_jump_ = jump_ ? 0 : std::min(since_jump_ + 1, history);
+        shot_motion_.push_back(s.motion_p50);
+        if (shot_motion_.size() > kSteadyPairs) shot_motion_.pop_front();
         shot_.push_back(s.raw_err);
         shot_warp_.push_back(s.warp_err);
         if (shot_.size() > history) shot_.pop_front();

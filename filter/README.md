@@ -416,6 +416,10 @@ brightness: correlation in small windows after warping, weighted by their differ
   In a steady fast flight or ride over a rich picture every pair differs as much as a cut. A jump stands out from the pairs before it,
   such a pair does not: with at least three pairs before it in the shot (jumps included), a median motion of at least 3 % of the width, a histogram
   correlation of at least 0.85 and both differences (as they are and after warping) below 1.5× their medians it is a pair like any other.
+  A whip pan is too fast for the network and hardly keeps any structure, so that single pairs look like cuts without any match. If the last three pairs
+  of the shot had a median motion of at least 2 % of the width, none of the last six was a jump and the pair fulfils the same limits (the differences compared with the pair before it, if
+  that one is above the median), the shot simply goes on and the pair is interpolated. At real cuts between shots in similar light the warped
+  difference grows to at least twice as much, or the motion begins only there.
   At a cut the last film frame of the shot moves on until the next one begins, with the motion of the
   pair before and the same strength; at the picture edges and behind moving objects that has to invent
   content. The same goes for every other pair without usable motion (veto, jump), also for up to three in a

@@ -118,6 +118,42 @@ int main(int argc, char** argv) {
         std::printf("steady fast scene: %zu pairs, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad, bad ? "FAIL" : "ok");
     }
     {
+        // A whip pan, measured: raw_err, warp_err, hist_corr, structure, motion_p50. The motion is beyond the network and every
+        // pair looks like a cut, but only the one with other light is one. Then the same pair standing out, and after a
+        // still picture: a cut each time. At last a cut right after one, two and four new poses in
+        // a row (only the first is found as a jump): their large differences are no measure.
+        struct Step { double raw, warp, hist, structure, p50; bool cut, jump = false; };
+        const Step steps[] = {{0.0714, 0.0341, 0.98, 0.378, 0.082, false}, {0.0723, 0.0409, 0.99, 0.326, 0.081, false}, {0.0666, 0.0427, 1.00, 0.273, 0.082, false},
+                              {0.0492, 0.0376, 0.99, 0.233, 0.072, false}, {0.0274, 0.0258, 1.00, 0.187, 0.073, false}, {0.0201, 0.0173, 1.00, 0.210, 0.066, false},
+                              {0.0700, 0.0633, 0.38, 0.153, 0.074, true},  {0.0507, 0.0354, 0.98, 0.421, 0.048, false}, {0.0403, 0.0344, 0.94, 0.350, 0.043, false},
+                              {0.0431, 0.0356, 1.00, 0.359, 0.040, false}, {0.0850, 0.0700, 0.99, 0.200, 0.060, true},  {0.0050, 0.0010, 1.00, 0.900, 0.001, false},
+                              {0.0500, 0.0250, 0.99, 0.300, 0.050, false}, {0.0500, 0.0350, 0.99, 0.300, 0.050, false}, {0.0500, 0.0400, 0.99, 0.200, 0.050, true},
+                              {0.0409, 0.0067, 1.00, 0.884, 0.024, false}, {0.0445, 0.0079, 1.00, 0.850, 0.030, false}, {0.0450, 0.0080, 1.00, 0.850, 0.027, false},
+                              {0.0728, 0.0442, 0.98, 0.233, 0.027, false, true}, {0.0850, 0.0650, 0.95, 0.200, 0.040, true},
+                              {0.0409, 0.0067, 1.00, 0.884, 0.024, false}, {0.0445, 0.0079, 1.00, 0.850, 0.030, false}, {0.0450, 0.0080, 1.00, 0.850, 0.027, false},
+                              {0.0728, 0.0442, 0.98, 0.233, 0.027, false, true}, {0.0728, 0.0442, 0.98, 0.233, 0.027, false}, {0.0850, 0.0650, 0.95, 0.200, 0.040, true},
+                              {0.0409, 0.0067, 1.00, 0.884, 0.024, false}, {0.0445, 0.0079, 1.00, 0.850, 0.030, false}, {0.0450, 0.0080, 1.00, 0.850, 0.027, false},
+                              {0.0728, 0.0442, 0.98, 0.233, 0.027, false, true}, {0.0728, 0.0442, 0.98, 0.233, 0.027, false}, {0.0728, 0.0442, 0.98, 0.233, 0.027, false}, {0.0728, 0.0442, 0.98, 0.233, 0.027, false},
+                              {0.0850, 0.0650, 0.95, 0.200, 0.040, true}};
+        CutDetector cuts;
+        int bad = 0;
+        for (const Step& s : steps) {
+            PairStats st;
+            st.raw_err = s.raw;
+            st.warp_err = s.warp;
+            st.warp_ratio = s.warp / s.raw;
+            st.hist_corr = s.hist;
+            st.structure = s.structure;
+            st.anchor = s.jump ? 0.1 : 0.004;
+            st.motion_p50 = s.p50;
+            st.motion_p95 = 0.11;
+            bad += cuts.Push(st) != s.cut || cuts.jump() != s.jump;
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("whip pan: %zu pairs, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad, bad ? "FAIL" : "ok");
+    }
+    {
         // ResolutionSwitch (filmvfi.realtime.AdaptiveVFI): motion_p95, motion_p50 / motion_p95 and
         // cut per pair, expected level of the next pair (0 base, 1 fast). A mostly still picture
         // (ratio below 0.2) neither switches up nor keeps the fast set.

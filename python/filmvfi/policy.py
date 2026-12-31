@@ -39,6 +39,8 @@ FLASH_STRUCTURE, FLASH_STRUCTURE_VETO, FLASH_HIST, FLASH_MOTION = 0.25, 0.39, 0.
 JUMP_ANCHOR, JUMP_ANCHOR_KEPT, JUMP_STRUCTURE = 0.065, 0.04, 0.3
 # No jump either if the pair is like the ones before it: a steady fast flight or ride (see filter/src/policy.h).
 STEADY_FACTOR, STEADY_MOTION, STEADY_HIST, STEADY_PAIRS = 1.5, 0.03, 0.85, 3
+# No cut either if a very fast shot simply goes on (whip pan).
+GOES_ON_MOTION = 0.02
 # Another shot whatever the difference: hardly any structure left, motion everywhere, badly explained.
 CUT_STRUCTURE, CUT_RATIO, CUT_MOTION = 0.25, 0.75, 0.03
 # Not held (veto) from this structure on if most of the picture moves (water, smoke).
@@ -162,6 +164,8 @@ class CutDetector:
         self.prev_warp: list[float] = []
         self.shot: list[float] = []       # both with the jumps, for the steady scene
         self.shot_warp: list[float] = []
+        self.shot_motion: list[float] = []  # motion_p50
+        self.since_jump = history  # pairs since the last jump of the shot, at most `history`
         self.jump = False   # the last pair would have been a cut, but is a jump within the shot
 
     def reset(self):
@@ -169,6 +173,15 @@ class CutDetector:
         self.prev_warp = []
         self.shot = []
         self.shot_warp = []
+        self.shot_motion = []
+        self.since_jump = self.history
+
+    def _fast_shot_goes_on(self, st) -> bool:
+        if self.since_jump < self.history or len(self.shot_motion) < STEADY_PAIRS or min(self.shot_motion) < GOES_ON_MOTION:
+            return False
+        return (st.motion_p50 >= STEADY_MOTION and st.hist_corr >= STEADY_HIST
+                and st.raw_err < STEADY_FACTOR * max(self._median(self.shot), self.shot[-1])
+                and st.warp_err < STEADY_FACTOR * max(self._median(self.shot_warp), self.shot_warp[-1]))
 
     @staticmethod
     def _median(values):
@@ -191,9 +204,14 @@ class CutDetector:
                 and st.raw_err < STEADY_FACTOR * self._median(self.shot)
                 and st.warp_err < STEADY_FACTOR * self._median(self.shot_warp)):
             cut = self.jump = False
+        if cut and not self.jump and self._fast_shot_goes_on(st):
+            cut = False
         if cut and not self.jump:
-            self.shot, self.shot_warp = [], []
+            self.shot, self.shot_warp, self.shot_motion = [], [], []
+            self.since_jump = self.history
         else:
+            self.since_jump = 0 if self.jump else min(self.since_jump + 1, self.history)
+            self.shot_motion = (self.shot_motion + [st.motion_p50])[-STEADY_PAIRS:]
             self.shot = (self.shot + [st.raw_err])[-self.history:]
             self.shot_warp = (self.shot_warp + [st.warp_err])[-self.history:]
         if cut:  # the pairs before belong to another shot, or say nothing about the ones after the jump

@@ -57,6 +57,13 @@ constexpr double kJumpAnchor = 0.065, kJumpAnchorKept = 0.04, kJumpStructure = 0
 // a real jump measured 15).
 constexpr double kSteadyFactor = 1.5, kSteadyMotion = 0.03, kSteadyHist = 0.85;
 constexpr int kSteadyPairs = 3;
+// No cut either if a very fast shot simply goes on: motion too large for the network, as in a whip pan, looks like a cut from pair
+// to pair. The kSteadyPairs pairs before it moved already, with a median of at least kGoesOnMotion, and motion, light and
+// differences are as for the steady scene, but compared with the pair before it if that one differed more than the median: the
+// motion may grow. Not with a jump among the last pairs (CutDetector::history): often only the first of several new poses in a
+// row is found as one, and their large differences are no measure. In 27 excerpts (228 detected cuts) all six pairs like this were within a shot. At the real cuts in similar
+// light out of a shot that moved as much, the warped difference grew to at least twice as much.
+constexpr double kGoesOnMotion = 0.02;
 // kSameStructure or the flash rule: the same picture in other light. Neither a cut nor held (veto).
 bool SamePicture(const PairStats& s);
 // Another shot whatever the difference: hardly any structure is left, and the flow finds motion everywhere but
@@ -182,11 +189,12 @@ double ModeStrength(Mode m, double custom);
 // explosion or muzzle fire changes the brightness as much as a cut, but not the picture. Nor if part
 // of it is kept, the light changes and the picture hardly moves (kFlash...). A jump (kJumpAnchor) is no cut either,
 // and in a steady fast scene (kSteady...) the pair is not even a jump.
+// Nor is it a cut if a very fast shot simply goes on (kGoesOnMotion).
 class CutDetector {
 public:
     bool Push(const PairStats& s);
     bool jump() const { return jump_; }  // the last pair would have been a cut, but is a jump within the shot
-    void Reset() { prev_.clear(); prev_warp_.clear(); shot_.clear(); shot_warp_.clear(); jump_ = false; }
+    void Reset() { prev_.clear(); prev_warp_.clear(); shot_.clear(); shot_warp_.clear(); shot_motion_.clear(); since_jump_ = history; jump_ = false; }
 
     double warp_ratio = 0.6;  // 0.8 until 19 Dec 2026; IFRNet explains cuts with 0.77-0.80
     double raw_err = 0.12;
@@ -198,9 +206,13 @@ public:
     size_t history = 6;
 
 private:
+    bool FastShotGoesOn(const PairStats& s) const;
+
     std::deque<double> prev_;       // raw_err of the previous pairs
     std::deque<double> prev_warp_;  // warp_err of the previous pairs
     std::deque<double> shot_, shot_warp_;  // both with the jumps, for the steady scene
+    std::deque<double> shot_motion_;       // the same for motion_p50
+    size_t since_jump_ = 6;                // pairs since the last jump of the shot, at most `history`
     bool jump_ = false;
 };
 
