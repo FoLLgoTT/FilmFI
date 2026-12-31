@@ -49,6 +49,8 @@ CUT_STRUCTURE, CUT_RATIO, CUT_MOTION = 0.25, 0.75, 0.03
 DROP_STRUCTURE, DROP_FROM, DROP_RATIO, DROP_MOTION, DROP_FACTOR = 0.21, 0.5, 0.7, 0.01, 2.0
 # Another shot too if the light changes and no shift of the picture matches.
 OTHER_ANCHOR, OTHER_HIST, OTHER_RATIO = 0.03, 0.8, 0.85
+# The same in similar light, between blurred pictures: little structure left, motion everywhere, a leap from the pair before.
+BLURRED_STRUCTURE, BLURRED_RATIO = 0.27, 0.7
 # Not held (veto) from this structure on if most of the picture moves (water, smoke).
 MOVING_STRUCTURE, MOVING_MOTION = 0.3, 0.01
 BLACK = 0.995       # share of darkest pixels in a black picture
@@ -200,6 +202,11 @@ class CutDetector:
         return (bool(self.shot_warp) and st.structure >= 0 and 0 <= st.anchor < OTHER_ANCHOR and st.hist_corr < OTHER_HIST and st.warp_ratio > OTHER_RATIO
                 and st.warp_err > DROP_FACTOR * self._median(self.shot_warp))
 
+    def _blurred_cut(self, st) -> bool:
+        return (bool(self.shot_warp) and 0 <= st.structure < BLURRED_STRUCTURE and 0 <= st.anchor < OTHER_ANCHOR and st.warp_ratio > BLURRED_RATIO
+                and st.motion_p50 >= CUT_MOTION and st.warp_err > DROP_FACTOR * max(self.shot_warp[-1], 0.004)
+                and st.warp_err > STEADY_FACTOR * self._median(self.shot_warp))
+
     def _still_passing(self, st) -> bool:
         return (self.since_jump > 0 and bool(self.shot) and st.hist_corr >= STEADY_HIST and st.structure >= JUMP_STRUCTURE
                 and st.raw_err < PASSING_FACTOR * self.shot[-1] and st.warp_err < PASSING_FACTOR * self.shot_warp[-1])
@@ -218,7 +225,7 @@ class CutDetector:
             cut = st.warp_err > self.warp_factor * max(self._median(self.prev_warp), 0.004)
         if 0 <= st.structure < CUT_STRUCTURE and st.warp_ratio > CUT_RATIO and st.motion_p50 >= CUT_MOTION:
             cut = True
-        if self._structure_drops(st) or self._other_picture(st):
+        if self._structure_drops(st) or self._other_picture(st) or self._blurred_cut(st):
             cut = True
         if same_picture(st):
             cut = False

@@ -221,6 +221,45 @@ int main(int argc, char** argv) {
         std::printf("cut after something large: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
     }
     {
+        // Cuts between pictures blurred by fast motion, measured: raw_err, warp_err, hist_corr, structure, anchor, motion_p50. No cut with an
+        // anchor, with more structure, with less motion, or if the pair before or most pairs of the shot differed as much.
+        struct Step { double raw, warp, hist, structure, anchor, p50; bool cut; };
+        const std::vector<Step> one{{0.0436, 0.0164, 0.997, 0.634, -1, 0.0231, false}, {0.0447, 0.0166, 0.998, 0.614, -1, 0.0187, false},
+                                    {0.0631, 0.0324, 0.989, 0.399, 0.266, 0.0144, false}},
+            two{{0.0798, 0.0591, 0.960, 0.331, 0.160, 0.0411, false}, {0.0885, 0.0595, 0.933, 0.372, 0.111, 0.0266, false},
+                {0.0757, 0.0382, 0.984, 0.448, -1, 0.0495, false}};
+        const Step a{0.1056, 0.0788, 0.960, 0.251, 0.002, 0.0704, true}, b{0.1029, 0.0925, 0.869, 0.258, 0.014, 0.0517, true};
+        Step shift = a, kept = a, slow = a, again = a;
+        shift.anchor = 0.05;
+        kept.structure = 0.28;
+        slow.p50 = 0.025;
+        shift.cut = kept.cut = slow.cut = again.cut = false;
+        const Step blurred{0.0800, 0.0500, 0.960, 0.400, -1, 0.0400, false};
+        const Step fast{0.0950, 0.0700, 0.950, 0.262, 0.010, 0.0500, false}, calmer{0.0600, 0.0300, 0.980, 0.420, 0.100, 0.0150, false};
+        const std::vector<Step> unsteady{fast, fast, fast, calmer};
+        int bad = 0;
+        for (const auto& [before, last] : {std::pair{one, a}, {two, b}, {one, shift}, {one, kept}, {one, slow}, {std::vector<Step>(4, blurred), again}, {unsteady, fast}}) {
+            std::vector<Step> steps = before;
+            steps.push_back(last);
+            CutDetector cuts;
+            for (const Step& s : steps) {
+                PairStats st;
+                st.raw_err = s.raw;
+                st.warp_err = s.warp;
+                st.warp_ratio = s.warp / s.raw;
+                st.hist_corr = s.hist;
+                st.structure = s.structure;
+                st.anchor = s.anchor;
+                st.motion_p50 = s.p50;
+                st.motion_p95 = 0.1;
+                bad += cuts.Push(st) != s.cut || cuts.jump();
+            }
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("cuts between blurred pictures: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
+    }
+    {
         // Something large passes close to the camera, measured: raw_err, warp_err, hist_corr, structure, anchor. Its second pair is no
         // jump. The same pair is one after a calm pair, in other light and with less structure.
         struct Step { double raw, warp, hist, structure, anchor; bool jump; double p50 = 0.0102; };

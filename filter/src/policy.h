@@ -81,6 +81,12 @@ constexpr double kDropStructure = 0.21, kDropFrom = 0.5, kDropRatio = 0.7, kDrop
 // on in such light), and the warped difference is above kDropFactor times its median in the shot. For cuts right after
 // something large has passed, whose difference hides them from the comparison with the pairs before. Not without a structure: in a plain picture no shift can match.
 constexpr double kOtherAnchor = 0.03, kOtherHist = 0.8, kOtherRatio = 0.85;
+// The same in similar light, between pictures blurred by fast motion: little structure is left, the flow finds motion everywhere
+// (kCutMotion), no shift matches (kOtherAnchor), and the warped difference is above kDropFactor times that of the pair before
+// and kSteadyFactor times its median in the shot (one calmer pair in a fast shot does not make the next one a cut).
+// Measured at four such cuts: structure 0.251 to 0.258, warp ratio 0.75 to 0.92, 2.4 to 5.2 times the pair before (others at most 1.3)
+// and 1.56 to 4.9 times the median.
+constexpr double kBlurredStructure = 0.27, kBlurredRatio = 0.7;
 // Not held (veto) from this structure on if most of the picture moves (water, smoke filling the picture): the
 // intermediate frames are usable. With a small motion (wiper in front of a face) they fall apart.
 constexpr double kMovingStructure = 0.3, kMovingMotion = 0.01;
@@ -222,6 +228,7 @@ private:
     bool StillPassing(const PairStats& s) const;
     bool StructureDrops(const PairStats& s) const;
     bool OtherPicture(const PairStats& s) const;
+    bool BlurredCut(const PairStats& s) const;
 
     std::deque<double> prev_;       // raw_err of the previous pairs
     std::deque<double> prev_warp_;  // warp_err of the previous pairs

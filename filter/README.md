@@ -396,7 +396,9 @@ brightness: correlation in small windows after warping, weighted by their differ
   structure falls from a median of at least 0.5 over the previous pairs of the shot (three to six) to below 0.21, with a warp ratio > 0.7,
   a median motion of at least 1 % and a warped difference above 2× its median (taken as at least 0.004). It is a cut too if the histogram correlation is below 0.8
   and no shift of the picture matches (below 0.03, see the jumps below) although there is structure to compare, with a warp ratio > 0.85 and a warped difference above 2× its
-  median: a cut right after something large has passed the camera does not stand out from the pairs before. The two frames of a cut are never blended.
+  median: a cut right after something large has passed the camera does not stand out from the pairs before. In similar light it is one if no shift matches either, the structure is below 0.27,
+  the warp ratio > 0.7, the median motion at least 3 % and the warped difference above 2× that of the pair before (at least 0.004) and 1.5× its median: cuts
+  between pictures blurred by fast motion. The two frames of a cut are never blended.
   A structure of at least 0.43 is never a cut: a flash, an explosion or muzzle fire changes the
   brightness as much as a cut, but not the picture. In 17 excerpts (films, series, animation) real
   cuts reached at most 0.30 and large jumps in drawn animation 0.40; most flashes are at 0.45-0.99.

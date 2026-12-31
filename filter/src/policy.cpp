@@ -408,6 +408,12 @@ bool CutDetector::OtherPicture(const PairStats& s) const {
            s.warp_err > kDropFactor * Median(shot_warp_);
 }
 
+bool CutDetector::BlurredCut(const PairStats& s) const {
+    return !shot_warp_.empty() && s.structure >= 0 && s.structure < kBlurredStructure && s.anchor >= 0 && s.anchor < kOtherAnchor &&
+           s.warp_ratio > kBlurredRatio && s.motion_p50 >= kCutMotion && s.warp_err > kDropFactor * std::max(shot_warp_.back(), 0.004) &&
+           s.warp_err > kSteadyFactor * Median(shot_warp_);
+}
+
 bool CutDetector::Push(const PairStats& s) {
     bool cut = (s.warp_ratio > warp_ratio && s.raw_err > raw_err) || s.hist_corr < hist;
     if (!cut && s.warp_ratio > warp_ratio && s.raw_err > jump_raw && !prev_.empty())
@@ -415,7 +421,7 @@ bool CutDetector::Push(const PairStats& s) {
     if (!cut && s.warp_ratio > warp_ratio && s.warp_err > jump_warp && !prev_warp_.empty())
         cut = s.warp_err > warp_factor * std::max(Median(prev_warp_), 0.004);
     if (s.structure >= 0 && s.structure < kCutStructure && s.warp_ratio > kCutRatio && s.motion_p50 >= kCutMotion) cut = true;
-    if (StructureDrops(s) || OtherPicture(s)) cut = true;
+    if (StructureDrops(s) || OtherPicture(s) || BlurredCut(s)) cut = true;
     if (SamePicture(s)) cut = false;
     jump_ = cut && s.anchor >= (s.structure >= kJumpStructure ? kJumpAnchorKept : kJumpAnchor);
     if (jump_ && shot_.size() >= kSteadyPairs && s.motion_p50 >= kSteadyMotion && s.hist_corr >= kSteadyHist &&

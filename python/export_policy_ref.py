@@ -86,6 +86,12 @@ def scenes(n: int, rng: random.Random):
                 st.warp_ratio, st.hist_corr = 0.7 + rng.random() * 0.15, 0.82 + rng.random() * 0.18
                 st.structure, st.anchor = 0.27 + rng.random() * 0.15, rng.random() * 0.2
                 st.warp_err = st.warp_ratio * st.raw_err
+            if passing > 0 and k == passing + 2 and rng.random() < 0.5:
+                # cut between blurred pictures: no shift matches
+                st.raw_err, st.warp_ratio, st.hist_corr = 0.08 + rng.random() * 0.06, 0.65 + rng.random() * 0.3, 0.7 + rng.random() * 0.3
+                st.structure, st.anchor = 0.2 + rng.random() * 0.1, rng.random() * 0.04
+                st.warp_err = st.warp_ratio * st.raw_err
+                st.motion_p95, st.motion_p50 = 0.1, 0.02 + rng.random() * 0.05
             out.append(st)
     out = out[:n]
     det = CutDetector()
