@@ -398,9 +398,6 @@ void FilmFIFilter::PublishStatus() {
     status_.mode = static_cast<int>(settings_.mode);
     status_.strength = ModeStrength(settings_.mode, settings_.custom);
     status_.network_res = FrameNetworkRes(in_fmt_.width, in_fmt_.height, settings_.network_res, settings_.double_fhd);
-    status_.fast_res = interp_.fast_res();
-    status_.pairs = interp_.pair_count();
-    status_.fast_pairs = interp_.fast_pair_count();
     status_.width = in_fmt_.width;
     status_.height = in_fmt_.height;
     status_.delivered = delivered_;
@@ -1086,7 +1083,7 @@ void FilmFIFilter::ConfigureInterpolator(const CMediaType& mt, const FrameFormat
     transfer_ = DetectTransfer(mt, f);
     sf.network_res = settings_.network_res;
     sf.double_fhd = settings_.double_fhd;
-    sf.fast_res = settings_.adaptive_res ? kFastNetworkRes : 0.0;
+    sf.dual = settings_.repair;
     interp_.Configure(sf, settings_);
 }
 
@@ -1545,8 +1542,7 @@ void FilmFIFilter::EmitPending(bool final) {
             motion_pair_ = motion_before_cut_;
             after_cut_ = false;
         }
-        // Not at a cut out of very fast motion: the errors of its flow would show as a distorted picture.
-        const double carry = decided && !d.fast_cut && motion_pair_ >= 0 && motion_pair_ < e.pair && e.pair - motion_pair_ <= Interpolator::kMaxCarry ? motion_strength_ : 0.0;
+        const double carry = decided && motion_pair_ >= 0 && motion_pair_ < e.pair && e.pair - motion_pair_ <= Interpolator::kMaxCarry ? motion_strength_ : 0.0;
         // Also after it, while its last film frame moves on.
         const bool shared = swings || (uneven && motion_shared_ && carry > 0 && d.strength < 1e-9 && !d.blend);
         const Spacing spacing = !uneven ? Spacing::Steps : shared ? Spacing::Swing : settings_.spacing;
@@ -2053,6 +2049,11 @@ void FilmFIFilter::DrawKind(Osd osd, const FrameTarget& dst, const OutputSlot& s
         else swprintf_s(buf, L"\nCamera:\tnot active");
         text += buf;
     }
+    if (settings_.repair && converting) {
+        if (repaired_ >= 0.001) swprintf_s(buf, L"\nDual net:\tactive, %.*f %% of the picture", repaired_ < 0.0995 ? 1 : 0, repaired_ * 100);
+        else swprintf_s(buf, L"\nDual net:\tnot active");
+        text += buf;
+    }
     OverlayGraph graph;
     if (converting) {
         if (refresh_forced_ || !clock_sync_) {
@@ -2159,6 +2160,7 @@ bool FilmFIFilter::DeliverHeld(const OutputSlot& slot, const HeldFrame& src, con
             const bool moved = blend ? ta > 0.0 || tb < 1.0 : interp_t < 1.0;
             grain_ = moved ? interp_.GrainUse(pair) : Interpolator::Grain::Unused;
             camera_used_ = moved ? interp_.CameraUse(pair) : 0;
+            repaired_ = moved ? interp_.RepairUse(pair) : -1;
         }
         DrawKind(osd, dst, slot, source && interp_t >= 0 ? L"Original: rendering failed" : kind, later ? src.seq - 1 : src.seq,
                  source ? -1.0 : interp_t > 1.0 ? interp_t - 1.0 : interp_t, before);

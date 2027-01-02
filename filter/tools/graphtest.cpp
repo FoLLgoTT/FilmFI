@@ -835,7 +835,8 @@ int HalfTest(const Options& o) {
         const size_t at = 2 * k - k % 2;  // 0.4 film frames each, the odd ones 0.2 earlier
         if (at >= full.size()) break;
         ++compared;
-        bool ok = half[k].crc == full[at].crc;
+        // The times of both runs differ in the last bit, which can round a few samples to the next code value.
+        bool ok = half[k].crc == full[at].crc || diff(half[k], full[at]) < 0.001;
         if (!ok && k % 2 && at + 1 < full.size()) {
             const double here = diff(half[k], full[at]), around = std::min(diff(half[k], full[at - 1]), diff(half[k], full[at + 1]));
             ok = here < 0.5 * around;
@@ -1540,12 +1541,12 @@ int wmain(int argc, wchar_t** argv) {
                  L"       filmfi_graphtest play|madvr <file> [--start s] [--seconds n] [--without] [--fullscreen] [--fps display|rate]\n");
         return 2;
     }
-    // prebuild <setting> [<fast motion 0|1>, default 1] [<double FHD 0|1>, default 1]: builds the engines
+    // prebuild <setting> [<dual network 0|1>, default 1] [<double FHD 0|1>, default 1]: builds the engines
     // ahead of playback (FILMFI_ENGINES applies).
     if (std::wstring(argv[1]) == L"prebuild") {
         const double res = _wtof(argv[2]);
-        const bool adaptive = argc <= 3 || _wtoi(argv[3]) != 0;
-        if (!filmfi::Interpolator::StartPrebuild(res, argc <= 4 || _wtoi(argv[4]) != 0, adaptive, 0, 0)) {
+        const bool dual = argc <= 3 || _wtoi(argv[3]) != 0;
+        if (!filmfi::Interpolator::StartPrebuild(res, argc <= 4 || _wtoi(argv[4]) != 0, dual, 0, 0)) {
             wprintf(L"RESULT: not started\n");
             return 1;
         }

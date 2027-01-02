@@ -20,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,28 @@ constexpr int kSteadyPairs = 3;
 // row is found as one, and their large differences are no measure. In 27 excerpts (228 detected cuts) all six pairs like this were within a shot. At the real cuts in similar
 // light out of a shot that moved as much, the warped difference grew to at least twice as much.
 constexpr double kGoesOnMotion = 0.02;
+// Neither a cut nor a jump if the whole picture matches at one large shift (PanMatch()): the camera has only swung on. In 42 excerpts
+// with about 560 cuts none reached 0.66; 18 of the 25 pairs found as cuts or jumps in a shaky hand-held scene had 0.7 or more.
+constexpr double kPan = 0.7;
+// Nor if the camera follows something that both frames show in nearly the same place (FilmCore::Followed), in the same light, while the rest
+// moves too fast for the network. Measured in the false cuts: 0.0005 to 0.0084 of the picture.
+constexpr double kFollowed = 0.00045, kFollowedHist = 0.95, kFollowedMotion = 0.03;
+// The pair of a whip pan is aligned (FilmCore::Align) only if that leaves at most this share of the warped difference: up to 0.60
+// in 17 pans, 0.98 and 1.02 where the camera follows something in front of a moving background, which would be torn.
+// Something small that the camera follows hardly shows in that, as the background fills the picture: two jets in front of racing terrain
+// came to 0.1 to 0.4. But the structure of the aligned pair is lower where they are torn: 0.29 to 0.53 in 27 such pairs, 0.58 to 0.94 in 83 of 84 pairs of whip
+// pans. The other one (0.50) moves by 45 % of the width, where the plain flow is no use either: from kAlignFar on, less is enough.
+// After a refusal the next kAlignWait pairs of the shot are not aligned at all below kAlignFar: it does not go back and forth, and the
+// network runs twice more only once in a while.
+constexpr double kAlignGain = 0.75, kAlignStructure = 0.57, kAlignStructureFar = 0.45, kAlignFar = 0.2;
+// Something tiny does not show there either, but vanishes from the interpolated frames: two missiles that the camera follows, 0.3 % of the picture.
+// PairStats::held finds them: 0.0007 and 0.0019 in the first pair of such shots, at most 0.0004 in 84 pairs of whip pans.
+constexpr double kAlignHeld = 0.0005;
+constexpr int kAlignWait = 48;
+// While a whip pan goes on, 30 % of the picture in both frames are enough, and a lead of 0.07 over other shifts, if the shift is within
+// 25 % of the width of the last one: a fast pan at an angle leaves only a third. Two of the 560 cuts would get to 0.7 that way without
+// a pan before.
+constexpr double kPanOverlap = 0.3, kPanLead = 10.0, kPanNear = 0.25;
 // No jump if the pair before, itself neither a cut nor a jump, already differed almost as much, in the same light and with the
 // structure kept (kSteadyHist, kJumpStructure): something large and fast passes close to the camera over several pairs. Measured
 // 1.5 times the pair before; real jumps in the same light with as much structure at least 6.7 times (warped).
@@ -220,10 +243,13 @@ void PressStrengthKey(StrengthKey key, Mode* mode, double* custom);
 // explosion or muzzle fire changes the brightness as much as a cut, but not the picture. Nor if part
 // of it is kept, the light changes and the picture hardly moves (kFlash...). A jump (kJumpAnchor) is no cut either,
 // and in a steady fast scene (kSteady...) the pair is not even a jump.
-// Nor is it a cut if a very fast shot simply goes on (kGoesOnMotion).
+// Nor is it a cut if a very fast shot simply goes on (kGoesOnMotion), if the picture has only moved far (kPan), or if the
+// camera follows something that both frames show (kFollowed).
 class CutDetector {
 public:
-    bool Push(const PairStats& s);
+    // followed: measures FilmCore::Followed, only asked for if the pair would be a cut or a jump otherwise.
+    bool Push(const PairStats& s, const std::function<double()>& followed = {});
+    bool followed() const { return followed_; }  // the last pair is neither because of that
     bool jump() const { return jump_; }  // the last pair would have been a cut, but is a jump within the shot
     void Reset() { prev_.clear(); prev_warp_.clear(); shot_.clear(); shot_warp_.clear(); shot_motion_.clear(); shot_structure_.clear(); since_jump_ = history; jump_ = false; }
 
@@ -249,27 +275,22 @@ private:
     std::deque<double> shot_motion_;       // the same for motion_p50
     std::deque<double> shot_structure_;    // and for structure
     size_t since_jump_ = 6;                // pairs since the last jump of the shot, at most `history`
-    bool jump_ = false;
+    bool jump_ = false, followed_ = false;
 };
 
-// Motion-adaptive network resolution (identical to filmvfi.realtime.AdaptiveVFI): which network
-// set analyses the next pair. Very fast motion is matched better at a low network resolution (the
-// network's search range in network pixels is limited; Top Gun 1:36:01 and Adar 16:19 show smears
-// and contours at 0.5 that are gone at 0.125). Calm scenes keep the set resolution for sharp edges.
-// From the motion_p95 of the pair just analysed (fraction of the image width, the same unit at
-// both resolutions): at the base resolution switch to the fast one above `up` (low, because the
-// base network underestimates very fast motion); back below `down` for `hold` pairs in a row; a cut
-// returns to the base resolution. The pair that exceeds `up` is itself analysed again at the fast
-// resolution (Retry), so the first pair of a fast motion, often right after a cut, does not smear.
+// Does the picture move very fast? Decides on the soft edges and on the second network. The rule is that of
+// filmvfi.realtime.AdaptiveVFI, which also chooses the network resolution by it.
+// From the motion_p95 of the pair just analysed (fraction of the image width): on above `up` (low, because the network
+// underestimates very fast motion); off below `down` for `hold` pairs in a row, and at a cut. The pair that exceeds `up` counts
+// itself (Starts), as it is often the first one after a cut.
 // Measured at 0.5 (IFRNet-L): gratings, slow pans and the Hobbit
 // tower stay below 0.016, fast scenes have a median of 0.026-0.042.
-class ResolutionSwitch {
+class FastMotionSwitch {
 public:
-    explicit ResolutionSwitch(double share = 0.2) : share(share) {}
-    // Statistics of a pair analysed at the base resolution: true = switch now and analyse this pair
-    // again with the fast set (then Push() its new statistics).
-    bool Retry(const PairStats& st, bool cut);
-    // Statistics of the pair just analysed; returns whether the next pair uses the fast set.
+    explicit FastMotionSwitch(double share = 0.2) : share(share) {}
+    // Statistics of the pair just analysed, before Push: true = fast motion begins with it.
+    bool Starts(const PairStats& st, bool cut);
+    // Returns whether the next pair counts as fast.
     bool Push(const PairStats& st, bool cut);
     bool fast() const { return fast_; }
     void Reset() { fast_ = false; calm_ = 0; }
@@ -279,7 +300,7 @@ public:
     int hold = 3;
     // Motion only counts as very fast when most of the picture moves: motion_p50 >= share *
     // motion_p95. With a large still foreground in front of racing terrain (Top Gun 1:36:05, wing
-    // and missile, ratio about 0.07) the fast network loses the thin still parts; where it helps
+    // and missile, ratio about 0.07) that part is no very fast motion; in such a scene
     // the whole picture races (trees, Adar 16:19, about 0.75-0.85).
     // 0: also fast objects in front of a calm picture (their soft edges).
     double share;
@@ -302,7 +323,6 @@ struct Decision {
     bool veto = false;        // the flow explains almost nothing: no usable motion
     bool very_fast = false;   // very fast motion, whatever the mode (also at the cut that ends it)
     bool blend = false;       // fast, off: film frames by BlendWeight (else strength 0 shows the earlier one)
-    bool fast_cut = false;    // cut out of very fast motion, whatever the mode: the last film frame stands still until then
 };
 
 class ShotPolicy {

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 338" width="860" height="338" role="img">
+<title>Dual network: a fast object from a second, smaller network</title>
+<style>text{font-family:"Segoe UI",-apple-system,Helvetica,Arial,sans-serif}
+.t{font-size:15px;font-weight:600;fill:#16282d}.s{font-size:12.5px;fill:#46595e}.l{font-size:13.5px;font-weight:600;fill:#2b666f}
+.c{fill:#fff;stroke:#d3dcdd}.g{fill:#eef5f5;stroke:#c3d8da}.gr{fill:#d5e0e1}.w{fill:none;stroke:#5f7a80;stroke-width:2}
+.o{fill:#dd8a35}.r{fill:none;stroke:#dd8a35;stroke-width:5}.q{fill:none;stroke:#3a9a4c;stroke-width:2;stroke-dasharray:5 4}.k{fill:#25743a}
+.a{fill:none;stroke:#5f7a80;stroke-width:2}.h{fill:#5f7a80}
+@media (prefers-color-scheme:dark){.t{fill:#eef5f5}.s{fill:#b3c5c8}.l{fill:#7cc3cb}
+.c{fill:#0d1317;stroke:#26343a}.g{fill:#12222a;stroke:#24424b}.gr{fill:#1b323b}.w{stroke:#8aa5ab}
+.o{fill:#e0913c}.r{stroke:#e0913c}.q{stroke:#62c274}.k{fill:#7fd08e}.a{stroke:#8aa5ab}.h{fill:#8aa5ab}}</style>
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path class="h" d="M0 0L8 4L0 8z"/></marker>
+<g id="m"><circle class="r" cx="22" cy="58" r="15"/><circle class="r" cx="98" cy="58" r="15"/>
+<path class="o" d="M20 52L40 30H64L76 22H88L101 54L95 57L84 38L74 58H44L36 44L26 57z"/><path class="o" d="M42 29L56 6Q60 1 66 5L72 11L88 20L86 25L66 20L60 31z"/><circle class="o" cx="74" cy="3" r="8"/></g>
+<clipPath id="k0"><rect x="-12" y="-8" width="36" height="90"/></clipPath>
+<clipPath id="k1"><rect x="24" y="-8" width="22" height="90"/></clipPath>
+<clipPath id="k2"><rect x="46" y="-8" width="24" height="90"/></clipPath>
+<clipPath id="k3"><rect x="70" y="-8" width="22" height="90"/></clipPath>
+<clipPath id="k4"><rect x="92" y="-8" width="38" height="90"/></clipPath>
+</defs>
+<rect class="c" x=".5" y=".5" width="859" height="337" rx="14"/>
+<text class="l" x="36" y="32">“Dual network”: something races past a fence</text>
+<text class="t" x="145.0" y="60" text-anchor="middle">Set network</text>
+<rect class="g" x="20" y="72" width="250" height="150" rx="10"/><rect class="gr" x="21" y="190" width="248" height="22"/>
+<path class="w" d="M34 94V190M52.5 94V190M71 94V190M89.5 94V190M108 94V190M126.5 94V190M145 94V190M163.5 94V190M182 94V190M200.5 94V190M219 94V190M237.5 94V190M256 94V190M21 108H269"/>
+<text class="s" x="145.0" y="244" text-anchor="middle">many pixels: fine detail stays whole,</text>
+<text class="s" x="145.0" y="261" text-anchor="middle">but what moves too far is torn</text>
+<g transform="translate(59 120)" opacity="0.55"><g clip-path="url(#k0)"><use href="#m"/></g></g>
+<g transform="translate(76 113)" opacity="0.9"><g clip-path="url(#k1)"><use href="#m"/></g></g>
+<g transform="translate(88 122)" opacity="0.5"><g clip-path="url(#k2)"><use href="#m"/></g></g>
+<g transform="translate(101 115)" opacity="0.85"><g clip-path="url(#k3)"><use href="#m"/></g></g>
+<g transform="translate(117 121)" opacity="0.55"><g clip-path="url(#k4)"><use href="#m"/></g></g>
+<text class="t" x="430.0" y="60" text-anchor="middle">Small network</text>
+<rect class="g" x="305" y="72" width="250" height="150" rx="10"/><rect class="gr" x="306" y="190" width="248" height="22"/>
+<path class="w" d="M319 94V116M316 128V152M337.5 99V126M340.5 138V157M337.5 169V190M356 97V122M353 134V155M356 167V190M374.5 95V118M377.5 130V153M393 100V128M390 140V158M393 170V190M411.5 98V124M414.5 136V156M411.5 168V190M430 96V120M427 132V154M448.5 94V116M451.5 128V152M448.5 164V190M467 99V126M464 138V157M467 169V190M485.5 97V122M488.5 134V155M504 95V118M501 130V153M504 165V190M522.5 100V128M525.5 140V158M522.5 170V190M541 98V124M538 136V156M311 108H345M359 111H393M409 106H443M461 110H495M511 108H545"/>
+<text class="s" x="430.0" y="244" text-anchor="middle">few pixels: large movements are found,</text>
+<text class="s" x="430.0" y="261" text-anchor="middle">but fine detail breaks up</text>
+<use href="#m" x="370" y="118"/>
+<text class="t" x="715.0" y="60" text-anchor="middle">Interpolated frame</text>
+<rect class="g" x="590" y="72" width="250" height="150" rx="10"/><rect class="gr" x="591" y="190" width="248" height="22"/>
+<path class="w" d="M604 94V190M622.5 94V190M641 94V190M659.5 94V190M678 94V190M696.5 94V190M715 94V190M733.5 94V190M752 94V190M770.5 94V190M789 94V190M807.5 94V190M826 94V190M591 108H839"/>
+<text class="s" x="715.0" y="244" text-anchor="middle">the set network’s picture, with the</text>
+<text class="s" x="715.0" y="261" text-anchor="middle">whole object from the small one</text>
+<use href="#m" x="655" y="118"/><rect class="q" x="647" y="104" width="136" height="98" rx="14"/>
+<path class="a" d="M281.5 147.0h12m-6 -6v12"/><path class="a" d="M561 147.0h22" marker-end="url(#h)"/>
+<rect class="g" x="20" y="278" width="820" height="40" rx="10"/><rect class="q" x="36" y="289" width="26" height="18" rx="5"/>
+<text class="s" x="74" y="303">taken from the small network, always a whole area: where the two results differ and the small one matches both film frames better</text>
+</svg>

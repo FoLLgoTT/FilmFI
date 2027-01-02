@@ -208,7 +208,7 @@ struct DeriveParams {
     float nt;   // -t
     float omt;  // 1 - t
     float t;
-    float f1;   // factor of the second frame's flow, 2 * (1 - t) unless t is past another frame
+    float f1;   // 2 * (1 - t)
     int iters;
 };
 
@@ -232,12 +232,205 @@ __global__ void DeriveKernel(const float* fm, const float* v, int pw, int ph, Sa
     float m = Bilinear(fm + 4 * plane, pw, tp);
     const float w0 = m * p.omt;
     const float w1 = (1.0f - m) * p.t;
-    // t > 1 continues the motion past the second frame: only that one is used.
-    m = p.t > 1.0f ? 0.0f : w0 / fmaxf(w0 + w1, 1e-6f);
+    m = w0 / fmaxf(w0 + w1, 1e-6f);
     out[i] = 2.0f * p.t * Bilinear(fm, pw, tp);
     out[i + plane] = 2.0f * p.t * Bilinear(fm + plane, pw, tp);
     out[i + 2 * plane] = p.f1 * Bilinear(fm + 2 * plane, pw, tp);
     out[i + 3 * plane] = p.f1 * Bilinear(fm + 3 * plane, pw, tp);
+    out[i + 4 * plane] = m;
+}
+
+// ---- Moving on past the pair (LaunchMoveOn) ----
+constexpr int kOnBins = 2048, kOnLevels = 12;  // levels down to a single value, so that every hole gets a motion
+constexpr float kOnFixed = 1048576.0f;  // sums in whole numbers, so that their order does not matter
+constexpr float kOnCovered = 0.35f;     // share of a pixel that has to arrive
+
+// Motion of the second frame's points: as DeriveKernel at t = 1, but from the flow to that frame, which shows them for sure.
+__global__ void LastMotionKernel(const float* fm, const float* v, int pw, int ph, Sampler sx, Sampler sy, int iters, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= pw || y >= ph) return;
+    const size_t plane = static_cast<size_t>(pw) * ph, i = static_cast<size_t>(y) * pw + x;
+    float vx = v[i], vy = v[i + plane];
+    for (int it = 0; it < iters; ++it) {
+        const Taps tp = MakeTaps(SampleCoord(x, -0.5f * vx, sx), SampleCoord(y, -0.5f * vy, sy), pw, ph);
+        vx = Bilinear(v, pw, tp);
+        vy = Bilinear(v + plane, pw, tp);
+    }
+    const Taps tp = MakeTaps(SampleCoord(x, -0.5f * vx, sx), SampleCoord(y, -0.5f * vy, sy), pw, ph);
+    out[i] = 2.0f * Bilinear(fm + 2 * plane, pw, tp);
+    out[i + plane] = 2.0f * Bilinear(fm + 3 * plane, pw, tp);
+}
+
+__global__ void OnHistKernel(const float* last, int pw, int ph, PictureArea area, MoveOnStats* st) {
+    const int x = area.left + blockIdx.x * blockDim.x + threadIdx.x, y = area.top + blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= area.right || y >= area.bottom) return;
+    for (int c = 0; c < 2; ++c) {
+        const float m = last[(static_cast<size_t>(c) * ph + y) * pw + x];
+        atomicAdd(&st->hist[c][static_cast<int>(fminf(fmaxf(2.0f * m + kOnBins / 2 + 0.5f, 0.0f), kOnBins - 1.0f))], 1u);
+    }
+}
+
+__global__ void OnMedianKernel(MoveOnStats* st) {
+    const int c = threadIdx.x;
+    unsigned int all = 0, sum = 0;
+    for (int i = 0; i < kOnBins; ++i) all += st->hist[c][i];
+    int b = 0;
+    for (; b < kOnBins - 1; ++b)
+        if ((sum += st->hist[c][b]) * 2 >= all) break;
+    st->median[c] = 0.5f * (b - kOnBins / 2);
+}
+
+// How much a motion differs from the median: e^0 to e^8.
+__device__ __forceinline__ float OnFront(float vx, float vy, const MoveOnStats* st, float unit) {
+    const float dx = vx - st->median[0], dy = vy - st->median[1];
+    return expf(fminf(sqrtf(dx * dx + dy * dy) / unit, 8.0f));
+}
+
+__global__ void OnPushKernel(const float* last, NetGeometry g, PictureArea area, float d, float unit, const MoveOnStats* st, unsigned long long* sum, unsigned int* cover) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.nw || y >= g.nh || x < area.left || x >= area.right || y < area.top || y >= area.bottom) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+    const float vx = last[i], vy = last[i + plane], px = x + d * vx, py = y + d * vy;
+    if (!(px > -1.0f && py > -1.0f && px < g.pw && py < g.ph)) return;
+    const float front = OnFront(vx, vy, st, unit), fx = floorf(px), fy = floorf(py);
+    for (int k = 0; k < 4; ++k) {
+        const int tx = static_cast<int>(fx) + (k & 1), ty = static_cast<int>(fy) + (k >> 1);
+        if (tx < 0 || ty < 0 || tx >= g.pw || ty >= g.ph) continue;
+        const float w = (1.0f - fabsf(px - tx)) * (1.0f - fabsf(py - ty)), q = w * front * kOnFixed;
+        const size_t o = static_cast<size_t>(ty) * g.pw + tx;
+        const long long part[3] = {static_cast<long long>(q * vx), static_cast<long long>(q * vy), static_cast<long long>(q)};
+        for (int c = 0; c < 3; ++c) atomicAdd(&sum[o + c * plane], static_cast<unsigned long long>(part[c]));  // negative ones wrap around
+        atomicAdd(&cover[o], static_cast<unsigned int>(w * 65536.0f));
+    }
+}
+
+// Motion times weight and the weight, 0 where nothing arrived; the background's motion weighs most.
+__global__ void OnSeenKernel(const long long* sum, const unsigned int* cover, int pw, int ph, float unit, const MoveOnStats* st, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= pw || y >= ph) return;
+    const size_t plane = static_cast<size_t>(pw) * ph, i = static_cast<size_t>(y) * pw + x;
+    float vx = 0.0f, vy = 0.0f, w = 0.0f;
+    if (cover[i] > kOnCovered * 65536.0f && sum[i + 2 * plane] > 0) {
+        const double q = static_cast<double>(sum[i + 2 * plane]);
+        vx = static_cast<float>(sum[i] / q);
+        vy = static_cast<float>(sum[i + plane] / q);
+        w = 1.0f / OnFront(vx, vy, st, unit);
+    }
+    out[i] = vx * w;
+    out[i + plane] = vy * w;
+    out[i + 2 * plane] = w;
+}
+
+// Means of 2 x 2; the fourth plane is the share that is known (in the first level: where there is a weight).
+__global__ void OnDownKernel(const float* in, int w, int h, bool first, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y, ow = (w + 1) / 2, oh = (h + 1) / 2;
+    if (x >= ow || y >= oh) return;
+    const size_t plane = static_cast<size_t>(w) * h;
+    float s[4] = {};
+    int n = 0;
+    for (int yy = 2 * y; yy < min(2 * y + 2, h); ++yy)
+        for (int xx = 2 * x; xx < min(2 * x + 2, w); ++xx, ++n) {
+            const size_t i = static_cast<size_t>(yy) * w + xx;
+            for (int c = 0; c < 3; ++c) s[c] += in[i + c * plane];
+            s[3] += first ? (in[i + 2 * plane] > 0.0f ? 1.0f : 0.0f) : in[i + 3 * plane];
+        }
+    for (int c = 0; c < 4; ++c) out[(static_cast<size_t>(c) * oh + y) * ow + x] = s[c] / n;
+}
+
+// The level's own motion where enough of it is known, else that of the next coarser one (planes 0 and 1; null: none).
+__global__ void OnUpKernel(const float* in, int w, int h, bool first, const float* coarse, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const size_t plane = static_cast<size_t>(w) * h, i = static_cast<size_t>(y) * w + x;
+    const float m = in[i + 2 * plane];
+    const float own = m <= 1e-6f ? 0.0f : first || !coarse ? 1.0f : fminf(in[i + 3 * plane] / kOnCovered, 1.0f);
+    float v[2] = {};
+    if (own > 0.0f) v[0] = own * in[i] / m, v[1] = own * in[i + plane] / m;
+    if (own < 1.0f && coarse) {
+        const int cw = (w + 1) / 2, ch = (h + 1) / 2;
+        const Taps tp = MakeTaps(fminf(fmaxf(0.5f * x - 0.25f, 0.0f), cw - 1.0f), fminf(fmaxf(0.5f * y - 0.25f, 0.0f), ch - 1.0f), cw, ch);
+        for (int c = 0; c < 2; ++c) v[c] += (1.0f - own) * Bilinear(coarse + static_cast<size_t>(c) * cw * ch, cw, tp);
+    }
+    out[i] = v[0];
+    out[i + plane] = v[1];
+}
+
+// The black bars stand still, and the picture's edge is repeated instead of them.
+__global__ void OnFlowMaskKernel(const float* v, int pw, int ph, PictureArea area, float t, float d, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= pw || y >= ph) return;
+    const size_t plane = static_cast<size_t>(pw) * ph, i = static_cast<size_t>(y) * pw + x;
+    const bool in_x = x >= area.left && x < area.right, in_y = y >= area.top && y < area.bottom;
+    const auto within = [](float flow, int at, int lo, int hi) { return fminf(fmaxf(at + flow, static_cast<float>(lo)), hi - 1.0f) - at; };
+    out[i] = out[i + plane] = out[i + 2 * plane] = out[i + 3 * plane] = 0.0f;
+    if (in_x && in_y) {
+        out[i] = within(-t * v[i], x, area.left, area.right);
+        out[i + plane] = within(-t * v[i + plane], y, area.top, area.bottom);
+        out[i + 2 * plane] = within(-d * v[i], x, area.left, area.right);
+        out[i + 3 * plane] = within(-d * v[i + plane], y, area.top, area.bottom);
+    }
+    out[i + 4 * plane] = 0.0f;
+}
+
+__device__ __forceinline__ bool Inside(const PictureArea& a, int x, int y) {
+    return x >= a.left && x < a.right && y >= a.top && y < a.bottom;
+}
+
+__global__ void ShiftNetKernel(const float* in, NetGeometry g, PictureArea area, int dx, int dy, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.pw || y >= g.ph) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+    const size_t from = Inside(area, x, y) ? static_cast<size_t>(min(max(y + dy, area.top), area.bottom - 1)) * g.pw +
+                                                 min(max(x + dx, area.left), area.right - 1)
+                                           : i;
+    for (int c = 0; c < 3; ++c) out[i + c * plane] = in[from + c * plane];
+}
+
+__global__ void ShiftFlowKernel(const float* in, NetGeometry g, PictureArea area, float dx, float dy, int2 lo, int2 hi, float* fm) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.pw || y >= g.ph) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+    // The bars move along themselves, never across their edge, so that no flow between the two takes the picture into them.
+    const bool inside = Inside(area, x, y);
+    if (x < area.left || x >= area.right) dx = 0.0f;
+    if (y < area.top || y >= area.bottom) dy = 0.0f;
+    const size_t from = static_cast<size_t>(min(max(y, lo.y), hi.y)) * g.pw + min(max(x, lo.x), hi.x);
+    fm[i] = dx + (inside ? in[from] : 0.0f);
+    fm[i + plane] = dy + (inside ? in[from + plane] : 0.0f);
+    fm[i + 2 * plane] = (inside ? in[from + 2 * plane] : 0.0f) - dx;
+    fm[i + 3 * plane] = (inside ? in[from + 3 * plane] : 0.0f) - dy;
+    fm[i + 4 * plane] = in[from + 4 * plane];
+}
+
+__global__ void PanMaskKernel(const float* fm, NetGeometry g, PictureArea area, float per_px, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.pw || y >= g.ph) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+    float f[4], w[2];
+    for (int c = 0; c < 4; ++c) f[c] = fm[i + c * plane];
+    float m = fm[i + 4 * plane];
+    if (Inside(area, x, y)) {
+        const float right = static_cast<float>(area.right - 1), bottom = static_cast<float>(area.bottom - 1);
+        const float left = static_cast<float>(area.left), top = static_cast<float>(area.top);
+        for (int k = 0; k < 2; ++k) {
+            const float px = x + f[2 * k], py = y + f[2 * k + 1];
+            const float depth = fminf(fminf(px - left, right - px), fminf(py - top, bottom - py));
+            w[k] = fminf(fmaxf((depth + 1.0f) * per_px, 0.0f), 1.0f);
+            // Corners that neither frame shows: mirrored at the edge.
+            const float mx = px < left ? 2.0f * left - px : px > right ? 2.0f * right - px : px;
+            const float my = py < top ? 2.0f * top - py : py > bottom ? 2.0f * bottom - py : py;
+            f[2 * k] = fminf(fmaxf(mx, left), right) - x;
+            f[2 * k + 1] = fminf(fmaxf(my, top), bottom) - y;
+        }
+        if (w[0] < 1.0f || w[1] < 1.0f) {
+            const float k = fminf(fmaxf(m, 0.02f), 0.98f), wa = k * w[0], wb = (1.0f - k) * w[1];
+            if (wa + wb > 1e-4f) m = wa / (wa + wb);
+        }
+    }
+    for (int c = 0; c < 4; ++c) out[i + c * plane] = f[c];
     out[i + 4 * plane] = m;
 }
 
@@ -459,10 +652,22 @@ __device__ __forceinline__ float SoftDifference(const YuvFrame& a, const YuvFram
     return fmaxf(fabsf(all[0] - one[0]), fabsf(all[1] - one[1])) * (g.nv12 ? 4.0f : 1.0f) * weight;
 }
 
+// Is the part shown anywhere in the output pixels that read what SoftTestKernel finds at a network pixel (widened by one)?
+__device__ __forceinline__ bool PartNear(const WarpPart& part, const NetGeometry& g, int x, int y) {
+    if (!part.weight) return true;
+    const float kx = static_cast<float>(part.w) / g.nw, ky = static_cast<float>(part.h) / g.nh;
+    const int x0 = max(static_cast<int>(floorf((x - 0.5f) * kx - 0.5f)), 0), x1 = min(static_cast<int>(floorf((x + 2.5f) * kx - 0.5f)) + 1, part.w - 1);
+    const int y0 = max(static_cast<int>(floorf((y - 0.5f) * ky - 0.5f)), 0), y1 = min(static_cast<int>(floorf((y + 2.5f) * ky - 0.5f)) + 1, part.h - 1);
+    for (int j = y0; j <= y1; ++j)
+        for (int i = x0; i <= x1; ++i)
+            if (const float v = part.weight[static_cast<size_t>(j) * part.w + i]; part.over ? v > 0.0f : v < 1.0f) return true;
+    return false;
+}
+
 // Per network pixel: does averaging over all places change the picture there? Tried at one luma and one chroma
 // sample in the middle between this network pixel and the next ones.
 __global__ void SoftTestKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeometry g, Upsampler uy, Upsampler uc, Sampler yx,
-                               Sampler yy, Sampler cx, Sampler cy, SoftReach reach, bool borders, float limit, float* mean) {
+                               Sampler yy, Sampler cx, Sampler cy, SoftReach reach, bool borders, float limit, WarpPart part, float* mean) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= g.nw || y >= g.nh) return;
@@ -470,8 +675,9 @@ __global__ void SoftTestKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeome
     const size_t at = static_cast<size_t>(y) * g.pw + x;
     const int cw = g.width / 2, chh = g.height / 2;
     const int lx = min(static_cast<int>((x + 1) / uy.sx), g.width - 1), ly = min(static_cast<int>((y + 1) / uy.sy), g.height - 1);
-    const bool hit = SoftDifference(a, b, fm, mean, g, uy, yx, yy, reach, borders, false, lx, ly) > limit ||
-                     SoftDifference(a, b, fm, mean, g, uc, cx, cy, reach, borders, true, min(lx / 2, cw - 1), min(ly / 2, chh - 1)) > limit;
+    const bool hit = PartNear(part, g, x, y) &&
+                     (SoftDifference(a, b, fm, mean, g, uy, yx, yy, reach, borders, false, lx, ly) > limit ||
+                      SoftDifference(a, b, fm, mean, g, uc, cx, cy, reach, borders, true, min(lx / 2, cw - 1), min(ly / 2, chh - 1)) > limit);
     mean[at + kSoftScratch * plane] = hit ? 1.0f : 0.0f;
 }
 
@@ -495,12 +701,25 @@ __device__ __forceinline__ bool NeedsAll(const float* mean, const NetGeometry& g
     return mean[kSoftAll * (static_cast<size_t>(g.pw) * g.ph) + static_cast<size_t>(h) * g.pw + w] > 0.0f;
 }
 
+// Weight of a WarpPart at a pixel of a plane of pw x ph pixels; 1 without a part.
+__device__ __forceinline__ float PartWeight(const WarpPart& part, int x, int y, int pw, int ph) {
+    if (!part.weight) return 1.0f;
+    const float fx = fminf(fmaxf((x + 0.5f) * part.w / pw - 0.5f, 0.0f), static_cast<float>(part.w - 1));
+    const float fy = fminf(fmaxf((y + 0.5f) * part.h / ph - 0.5f, 0.0f), static_cast<float>(part.h - 1));
+    return Bilinear(part.weight, part.w, MakeTaps(fx, fy, part.w, part.h));
+}
+__device__ __forceinline__ bool PartLeftOut(const WarpPart& part, float weight) {
+    return part.weight && (part.over ? weight <= 0.0f : weight >= 1.0f);
+}
+
 template <SoftEdges soft>
 __global__ void WarpLumaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeometry g, Upsampler u, Sampler sx,
-                               Sampler sy, const float* mean, SoftReach reach, GrainMix grain, YuvFrame out) {
+                               Sampler sy, const float* mean, SoftReach reach, GrainMix grain, WarpPart part, YuvFrame out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= g.width || y >= g.height) return;
+    const float share = PartWeight(part, x, y, g.width, g.height);
+    if (PartLeftOut(part, share)) return;
     constexpr bool borders = soft == SoftEdges::Borders;
     const bool all = soft != SoftEdges::Off && NeedsAll(mean, g, u, x, y);
     const SoftPlaces pl = all ? PlacesAt(mean, g, u, reach, x, y) : SoftPlaces{};
@@ -519,16 +738,22 @@ __global__ void WarpLumaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeome
     if (grain.a.y)
         r += grain.wa * (Load(Row(grain.a.y, grain.a.y_pitch, y), x, g.nv12) - Load(Row(a.y, a.y_pitch, y), x, g.nv12)) +
              grain.wb * (Load(Row(grain.b.y, grain.b.y_pitch, y), x, g.nv12) - Load(Row(b.y, b.y_pitch, y), x, g.nv12));
+    if (part.over) {
+        const float under = Load(Row(out.y, out.y_pitch, y), x, g.nv12);
+        r = under + share * (r - under);
+    }
     Store(Row(out.y, out.y_pitch, y), x, r, g.nv12);
 }
 
 template <SoftEdges soft>
 __global__ void WarpChromaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeometry g, Upsampler u,
-                                 Sampler sx, Sampler sy, const float* mean, SoftReach reach, GrainMix grain, YuvFrame out) {
+                                 Sampler sx, Sampler sy, const float* mean, SoftReach reach, GrainMix grain, WarpPart part, YuvFrame out) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     const int cw = g.width / 2, chh = g.height / 2;
     if (x >= cw || y >= chh) return;
+    const float share = PartWeight(part, x, y, cw, chh);
+    if (PartLeftOut(part, share)) return;
     constexpr bool borders = soft == SoftEdges::Borders;
     const bool all = soft != SoftEdges::Off && NeedsAll(mean, g, u, x, y);
     const SoftPlaces pl = all ? PlacesAt(mean, g, u, reach, x, y).nine() : SoftPlaces{};  // fine edges do not show in colour
@@ -556,7 +781,13 @@ __global__ void WarpChromaKernel(YuvFrame a, YuvFrame b, const float* fm, NetGeo
                     grain.wb * (Load(Row(grain.b.uv, grain.b.uv_pitch, y), i, g.nv12) - Load(Row(b.uv, b.uv_pitch, y), i, g.nv12));
         }
     char* o = Row(out.uv, out.uv_pitch, y);
-    for (int c = 0; c < 2; ++c) Store(o, 2 * x + c, r[c], g.nv12);
+    for (int c = 0; c < 2; ++c) {
+        if (part.over) {
+            const float under = Load(o, 2 * x + c, g.nv12);
+            r[c] = under + share * (r[c] - under);
+        }
+        Store(o, 2 * x + c, r[c], g.nv12);
+    }
 }
 
 __device__ __forceinline__ float NetLuma(const float* p, size_t i, size_t plane) {
@@ -623,7 +854,7 @@ __device__ __forceinline__ BlackEdges Bars(const PairStatsRaw* st, BlackEdges e,
 // One thread per pixel of the nw x nh crop; block histograms in shared memory. warped: luma of both frames moved to
 // t = 0.5, two values per pixel, for PairStructureKernel, whose windows overlap.
 __global__ void PairStatsKernel(const float* a, const float* b, const float* fm, NetGeometry g, int bw, int bh,
-                                BlackEdges bars, Sampler sx, Sampler sy, float2* warped, PairStatsRaw* out) {
+                                BlackEdges bars, PictureArea common, Sampler sx, Sampler sy, float2* warped, PairStatsRaw* out) {
     __shared__ unsigned int ha[kHistBins], hb[kHistBins], hm[kMotionBins];
     const int tid = threadIdx.y * blockDim.x + threadIdx.x;
     const int nthreads = blockDim.x * blockDim.y;
@@ -652,15 +883,22 @@ __global__ void PairStatsKernel(const float* a, const float* b, const float* fm,
         }
         warped[i] = make_float2(0.2126f * wa[0] + 0.7152f * wa[1] + 0.0722f * wa[2],
                                 0.2126f * wb[0] + 0.7152f * wb[1] + 0.0722f * wb[2]);
+        const auto shown = [&](float fx, float fy) {
+            return x + fx >= common.left && x + fx < common.right && y + fy >= common.top && y + fy < common.bottom;
+        };
+        const bool both = common.right <= 0 || (shown(f0x, f0y) && shown(f1x, f1y));
+        if (!both) warped[i] = make_float2(0.0f, 0.0f);  // plain: no structure there
         if (x >= bw && x < g.nw - bw && y >= bh && y < g.nh - bh) {
             float r = 0.0f, w = 0.0f;
             for (int c = 0; c < 3; ++c) {
                 r += fabsf(a[i + c * plane] - b[i + c * plane]);
                 w += fabsf(wa[c] - wb[c]);
             }
-            raw = r;
-            warp = w;
-            inner = 1;
+            if (both) {
+                raw = r;
+                warp = w;
+                inner = 1;
+            }
             const float dx = f1x - f0x, dy = f1y - f0y;
             const float mag = sqrtf(dx * dx + dy * dy) / static_cast<float>(g.nw);
             if (x >= bar.left + bw && x < g.nw - bar.right - bw && y >= bar.top + bh && y < g.nh - bar.bottom - bh)
@@ -749,20 +987,194 @@ void LaunchYuvToNet(const YuvFrame& src, const NetGeometry& g, YuvCoeffs c, floa
     FILMFI_CUDA(cudaGetLastError());
 }
 
+void LaunchSmallLuma(const float* net_a, const float* net_b, const NetGeometry& g, PairStatsRaw* out, cudaStream_t s) {
+    const int rows = std::min(kAnchorRows, std::max(1, (g.nh * kAnchorWidth + g.nw / 2) / g.nw));
+    SmallLumaKernel<<<Grid(kAnchorWidth, rows), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, rows, out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+// Luma of both frames, two planes.
+__global__ void NetLumaKernel(const float* a, const float* b, NetGeometry g, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= g.nw || y >= g.nh) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph, i = static_cast<size_t>(y) * g.pw + x;
+    out[i] = NetLuma(a, i, plane);
+    out[i + plane] = NetLuma(b, i, plane);
+}
+
+// A sum of squared differences from the mean over a part of the samples never falls when more are added. Above this it cannot end below
+// `sum` any more, with some room for rounding.
+__device__ __forceinline__ float Hopeless(float sum) { return 1.001f * sum + 1e-4f; }
+
+// Counts what the camera follows in a whip pan (kHeldStep), one thread per sample. warped: from PairStatsKernel, 0 where only one frame shows it.
+__global__ void PairHeldKernel(const float* luma, const float2* warped, NetGeometry g, PictureArea area, int step, PairStatsRaw* out) {
+    constexpr float n = (2 * kHeldHalf + 1) * (2 * kHeldHalf + 1);
+    const int half = kHeldHalf * step, left = max(area.left, 0), right = min(area.right, g.nw), top = max(area.top, 0), bottom = min(area.bottom, g.nh);
+    const int cx = left + half + (blockIdx.x * blockDim.x + threadIdx.x) * kHeldStep * step;
+    const int cy = top + half + (blockIdx.y * blockDim.y + threadIdx.y) * kHeldStep * step;
+    if (cx + half >= right || cy + half >= bottom) return;
+    atomicAdd(&out->held_n, 1u);
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    const auto spread = [](float sum, float squares) { return sqrtf(fmaxf(squares / n - sum / n * (sum / n), 0.0f)); };
+    // Difference of the aligned frames around a place, -1 if one of them does not show all of it.
+    const auto beside = [&](int px, int py) {
+        if (px - half < left || px + half >= right || py - half < top || py + half >= bottom) return -1.0f;
+        float s = 0.0f, s2 = 0.0f;
+        for (int y = py - half; y <= py + half; y += step) {
+            for (int x = px - half; x <= px + half; x += step) {
+                const float2 l = warped[static_cast<size_t>(y) * g.pw + x];
+                if (l.x == 0.0f && l.y == 0.0f) return -1.0f;
+                s += l.x - l.y;
+                s2 += (l.x - l.y) * (l.x - l.y);
+            }
+        }
+        return spread(s, s2);
+    };
+    const float e0 = beside(cx + area.dx, cy + area.dy), e1 = beside(cx - area.dx, cy - area.dy);
+    const float ghost = e0 >= 0.0f && e1 >= 0.0f ? fminf(e0, e1) : fmaxf(e0, e1);
+    if (ghost <= kHeldLeast) return;
+    const auto luma_a = [&](int x, int y) { return luma[static_cast<size_t>(min(max(y, top), bottom - 1)) * g.pw + min(max(x, left), right - 1)]; };
+    const auto luma_b = [&](int x, int y) { return luma[plane + static_cast<size_t>(min(max(y, top), bottom - 1)) * g.pw + min(max(x, left), right - 1)]; };
+    float best = kHeldMatch * ghost;  // worse ones do not count
+    bool found = false;
+    int ax = 0, ay = 0, bx = 0, by = 0;  // both frames' offsets, half of the shift each
+    for (int dy = -kHeldReach; dy <= kHeldReach; ++dy) {
+        for (int dx = -kHeldReach; dx <= kHeldReach; ++dx) {
+            const int ux = (dx >> 1) * step, uy = (dy >> 1) * step, vx = ux - dx * step, vy = uy - dy * step;
+            const float far = 0.0004f * max(abs(dx), abs(dy));
+            if (far >= best) continue;
+            const float limit = Hopeless(n * (best - far) * (best - far));
+            float s = 0.0f, s2 = 0.0f, count = 0.0f;
+            bool lost = false;
+            for (int y = cy - half; y <= cy + half && !lost; y += step) {
+                for (int x = cx - half; x <= cx + half; x += step) {
+                    const float d = luma_a(x + ux, y + uy) - luma_b(x + vx, y + vy);
+                    s += d;
+                    s2 += d * d;
+                }
+                count += 2 * kHeldHalf + 1;
+                lost = s2 - s * s / count > limit;
+            }
+            if (lost) continue;
+            const float e = spread(s, s2) + far;
+            if (e < best) found = true, best = e, ax = ux, ay = uy, bx = vx, by = vy;
+        }
+    }
+    if (!found) return;
+    // The object has texture, and the aligned frames show something else in its place.
+    float s = 0.0f, s2 = 0.0f, o = 0.0f, o2 = 0.0f;
+    for (int y = cy - half; y <= cy + half; y += step) {
+        for (int x = cx - half; x <= cx + half; x += step) {
+            const float2 l = warped[static_cast<size_t>(y) * g.pw + x];
+            const float h = 0.5f * (luma_a(x + ax, y + ay) + luma_b(x + bx, y + by)), d = h - 0.5f * (l.x + l.y);
+            s += h;
+            s2 += h * h;
+            o += d;
+            o2 += d * d;
+        }
+    }
+    const float texture = spread(s, s2);
+    if (texture > kHeldLeast && best < kHeldMatch * texture && spread(o, o2) > kHeldLeast) atomicAdd(&out->held, 1u);
+}
+
+__global__ void FollowKernel(const float* luma, NetGeometry g, PictureArea area, int step, FollowRaw* out) {
+    constexpr float n = (2 * kHeldHalf + 1) * (2 * kHeldHalf + 1);
+    const int half = kHeldHalf * step;
+    const int cx = area.left + half + (blockIdx.x * blockDim.x + threadIdx.x) * 4 * step, cy = area.top + half + (blockIdx.y * blockDim.y + threadIdx.y) * 4 * step;
+    if (cx + half >= area.right || cy + half >= area.bottom) return;
+    atomicAdd(&out->samples, 1u);
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    float own[(2 * kHeldHalf + 1) * (2 * kHeldHalf + 1)], s = 0.0f, s2 = 0.0f;
+    int k = 0;
+    for (int y = cy - half; y <= cy + half; y += step) {
+        for (int x = cx - half; x <= cx + half; x += step) {
+            const float v = own[k++] = luma[static_cast<size_t>(y) * g.pw + x];
+            s += v;
+            s2 += v * v;
+        }
+    }
+    const float texture = s2 / n - s / n * (s / n);  // squared, as all below
+    if (texture < kFollowTexture * kFollowTexture) return;
+    // Directions of the texture (kFollowCorner).
+    constexpr int w = 2 * kHeldHalf + 1;
+    float xx = 0.0f, yy = 0.0f, xy = 0.0f;
+    for (int y = 1; y < w - 1; ++y) {
+        for (int x = 1; x < w - 1; ++x) {
+            const float gx = own[y * w + x + 1] - own[y * w + x - 1], gy = own[(y + 1) * w + x] - own[(y - 1) * w + x];
+            xx += gx * gx;
+            yy += gy * gy;
+            xy += gx * gy;
+        }
+    }
+    atomicAdd(&out->texture, 1u);
+    float best = 9.0f;
+    const auto difference = [&](int dx, int dy) {
+        const int px = cx + dx * step, py = cy + dy * step;
+        if (px - half < area.left || px + half >= area.right || py - half < area.top || py + half >= area.bottom) return 9.0f;
+        const float limit = Hopeless(n * best);
+        float e = 0.0f, e2 = 0.0f;
+        int i = 0;
+        for (int y = py - half; y <= py + half; y += step) {
+            for (int x = px - half; x <= px + half; x += step) {
+                const float d = own[i++] - luma[plane + static_cast<size_t>(y) * g.pw + x];
+                e += d;
+                e2 += d * d;
+            }
+            if (e2 - e * e / i > limit) return 9.0f;
+        }
+        return e2 / n - e / n * (e / n);
+    };
+    int bx = 0, by = 0;
+    for (int dy = -kFollowReach; dy <= kFollowReach; dy += 2) {
+        for (int dx = -kFollowReach; dx <= kFollowReach; dx += 2) {
+            const float e = difference(dx, dy);
+            if (e < best) best = e, bx = dx, by = dy;
+        }
+    }
+    const int mx = bx, my = by;
+    for (int dy = max(my - 1, -kFollowReach); dy <= min(my + 1, kFollowReach); ++dy) {
+        for (int dx = max(mx - 1, -kFollowReach); dx <= min(mx + 1, kFollowReach); ++dx) {
+            const float e = difference(dx, dy);
+            if (e < best) best = e, bx = dx, by = dy;
+        }
+    }
+    if (best > kFollowMatch * kFollowMatch * texture || (abs(bx) < 2 && abs(by) < 2)) return;
+    if (max(abs(bx), abs(by)) >= kFollowReach - 1) return;  // a straight edge, which slides along itself as far as it can
+    const int at = (by + kFollowReach) * kFollowSide + bx + kFollowReach;
+    atomicAdd(&out->shift[at], 1u);
+    atomicAdd(&out->xx[at], xx);
+    atomicAdd(&out->yy[at], yy);
+    atomicAdd(&out->xy[at], xy);
+}
+
+void LaunchFollow(const float* net_a, const float* net_b, const NetGeometry& g, const PictureArea& area, float* scratch, FollowRaw* out, cudaStream_t s) {
+    FILMFI_CUDA(cudaMemsetAsync(out, 0, sizeof(FollowRaw), s));
+    const int step = std::max(1, (g.nw + 480) / 960);
+    NetLumaKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, scratch);
+    FollowKernel<<<Grid(g.nw / (4 * step) + 1, g.nh / (4 * step) + 1), dim3(kBlockX, kBlockY), 0, s>>>(scratch, g, area, step, out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
 void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,
-                     const BlackEdges& bars, float* scratch, PairStatsRaw* out, cudaStream_t s) {
+                     const BlackEdges& bars, float* scratch, PairStatsRaw* out, cudaStream_t s, const PictureArea& common) {
     float2* const warped = reinterpret_cast<float2*>(scratch);
     FILMFI_CUDA(cudaMemsetAsync(out, 0, sizeof(PairStatsRaw), s));
     const int bh = std::max(2, static_cast<int>(0.02 * g.nh)), bw = std::max(2, static_cast<int>(0.02 * g.nw));
     PictureExtentKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, out);
-    PairStatsKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, fm05, g, bw, bh, bars,
+    PairStatsKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, fm05, g, bw, bh, bars, common,
                                                                         MakeSampler(g.nw), MakeSampler(g.nh), warped, out);
     const int spacing = std::max(1, (g.nw + 160) / 320);  // window about 4 % of the width
     PairStructureKernel<<<Grid(g.nw / kStructStep + 1, g.nh / kStructStep + 1), dim3(kBlockX, kBlockY), 0, s>>>(
         warped, g, spacing, out);
     FILMFI_CUDA(cudaGetLastError());
-    const int rows = std::min(kAnchorRows, std::max(1, (g.nh * kAnchorWidth + g.nw / 2) / g.nw));
-    SmallLumaKernel<<<Grid(kAnchorWidth, rows), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, rows, out);
+    if (common.dx || common.dy) {
+        const int step = std::max(1, (g.nw + 480) / 960);
+        float* const luma = scratch + 2 * static_cast<size_t>(g.pw) * g.ph;
+        NetLumaKernel<<<Grid(g.nw, g.nh), dim3(kBlockX, kBlockY), 0, s>>>(net_a, net_b, g, luma);
+        PairHeldKernel<<<Grid(g.nw / (kHeldStep * step) + 1, g.nh / (kHeldStep * step) + 1), dim3(kBlockX, kBlockY), 0, s>>>(luma, warped, g, common, step, out);
+        FILMFI_CUDA(cudaGetLastError());
+    }
+    LaunchSmallLuma(net_a, net_b, g, out, s);
     FILMFI_CUDA(cudaGetLastError());
 }
 
@@ -772,16 +1184,67 @@ void LaunchMotion(const float* fm05, const NetGeometry& g, float* v, cudaStream_
 }
 
 void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& g, double t, int iters,
-                          float* out, cudaStream_t s, double from) {
+                          float* out, cudaStream_t s) {
     DeriveParams p;
     p.nd = static_cast<float>(-(t - 0.5));
     p.nt = static_cast<float>(-t);
     p.omt = static_cast<float>(1.0 - t);
     p.t = static_cast<float>(t);
-    p.f1 = static_cast<float>(2.0 * (from - t));
+    p.f1 = static_cast<float>(2.0 * (1.0 - t));
     p.iters = iters;
     DeriveKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(fm05, v, g.pw, g.ph, MakeSampler(g.pw),
                                                                     MakeSampler(g.ph), p, out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchMoveOn(const float* fm05, float* v, const NetGeometry& g, const PictureArea& area, double t, int iters, float* scratch,
+                  float* last, MoveOnStats* stats, cudaStream_t s) {
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    const dim3 block(kBlockX, kBlockY), grid = Grid(g.pw, g.ph);
+    const float unit = g.nw / 210.0f;
+    FILMFI_CUDA(cudaMemsetAsync(stats, 0, sizeof(*stats), s));
+    FILMFI_CUDA(cudaMemsetAsync(scratch, 0, 7 * plane * sizeof(float), s));
+    LastMotionKernel<<<grid, block, 0, s>>>(fm05, v, g.pw, g.ph, MakeSampler(g.pw), MakeSampler(g.ph), iters, last);
+    OnHistKernel<<<Grid(area.right - area.left, area.bottom - area.top), block, 0, s>>>(last, g.pw, g.ph, area, stats);
+    OnMedianKernel<<<1, 2, 0, s>>>(stats);
+    // Planes 0-5 sums (64 bits), 6 what arrived, 7-9 the finest level, then 4 planes for each coarser one: a third of 4 in all.
+    long long* const sum = reinterpret_cast<long long*>(scratch);
+    unsigned int* const cover = reinterpret_cast<unsigned int*>(scratch + 6 * plane);
+    OnPushKernel<<<Grid(g.nw, g.nh), block, 0, s>>>(last, g, area, static_cast<float>(t - 1.0), unit, stats, reinterpret_cast<unsigned long long*>(sum), cover);
+    float* level[kOnLevels + 1] = {scratch + 7 * plane};
+    int w[kOnLevels + 1] = {g.pw}, h[kOnLevels + 1] = {g.ph};
+    OnSeenKernel<<<grid, block, 0, s>>>(sum, cover, g.pw, g.ph, unit, stats, level[0]);
+    for (int k = 1; k <= kOnLevels; ++k) {
+        w[k] = (w[k - 1] + 1) / 2, h[k] = (h[k - 1] + 1) / 2;
+        level[k] = level[k - 1] + (k == 1 ? 3 : 4) * static_cast<size_t>(w[k - 1]) * h[k - 1];
+        OnDownKernel<<<Grid(w[k], h[k]), block, 0, s>>>(level[k - 1], w[k - 1], h[k - 1], k == 1, level[k]);
+    }
+    for (int k = kOnLevels; k >= 0; --k)
+        OnUpKernel<<<Grid(w[k], h[k]), block, 0, s>>>(level[k], w[k], h[k], k == 0, k < kOnLevels ? level[k + 1] : nullptr, k ? level[k] : v);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchMoveOnFlowMask(const float* v, const NetGeometry& g, const PictureArea& area, double t, double from, float* out, cudaStream_t s) {
+    OnFlowMaskKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(v, g.pw, g.ph, area, static_cast<float>(t), static_cast<float>(t - from), out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchShiftNet(const float* in, const NetGeometry& g, const PictureArea& area, int dx, int dy, float* out, cudaStream_t s) {
+    ShiftNetKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(in, g, area, dx, dy, out);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchShiftFlow(const float* in, const NetGeometry& g, const PictureArea& area, int dx, int dy, float* fm05, cudaStream_t s) {
+    // Where both moved pictures show something, without the last pixels before their repeated edges.
+    const int kEdge = std::max(2, g.nw / 240), mx = std::abs(dx) + kEdge, my = std::abs(dy) + kEdge;
+    const int2 lo = make_int2(std::min(area.left + mx, (area.left + area.right) / 2), std::min(area.top + my, (area.top + area.bottom) / 2));
+    const int2 hi = make_int2(std::max(area.right - 1 - mx, lo.x), std::max(area.bottom - 1 - my, lo.y));
+    ShiftFlowKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(in, g, area, static_cast<float>(dx), static_cast<float>(dy), lo, hi, fm05);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchPanMask(const float* fm, const NetGeometry& g, const PictureArea& area, float* out, cudaStream_t s) {
+    PanMaskKernel<<<Grid(g.pw, g.ph), dim3(kBlockX, kBlockY), 0, s>>>(fm, g, area, 50.0f / static_cast<float>(g.nw), out);
     FILMFI_CUDA(cudaGetLastError());
 }
 
@@ -810,7 +1273,7 @@ WarpGrids MakeWarpGrids(const NetGeometry& g) {
 }  // namespace
 
 void LaunchSoftFlowMask(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g, SoftEdges soft, float* mean,
-                        cudaStream_t s) {
+                        cudaStream_t s, const WarpPart& part) {
     const bool borders = soft == SoftEdges::Borders;
     constexpr float kLimit = 4.0f;  // 10-bit code values; less is grain, which the averaging would only blur
     const WarpGrids w = MakeWarpGrids(g);
@@ -824,21 +1287,22 @@ void LaunchSoftFlowMask(const YuvFrame& a, const YuvFrame& b, const float* fm, c
         SoftReachKernel<<<grid, block, 0, s>>>(g, reach, borders, mean);
         FILMFI_CUDA(cudaGetLastError());
     }
-    SoftTestKernel<<<grid, block, 0, s>>>(a, b, fm, g, w.uy, w.uc, w.yx, w.yy, w.cx, w.cy, reach, borders, kLimit, mean);
+    SoftTestKernel<<<grid, block, 0, s>>>(a, b, fm, g, w.uy, w.uc, w.yx, w.yy, w.cx, w.cy, reach, borders, kLimit, part, mean);
     FILMFI_CUDA(cudaGetLastError());
     SoftWidenKernel<<<grid, block, 0, s>>>(g, mean);
     FILMFI_CUDA(cudaGetLastError());
 }
 
 void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g,
-                   const YuvFrame& out, cudaStream_t s, const float* mean, SoftEdges soft, const GrainMix& grain) {
+                   const YuvFrame& out, cudaStream_t s, const float* mean, SoftEdges soft, const GrainMix& grain,
+                   const WarpPart& part) {
     const WarpGrids w = MakeWarpGrids(g);
     const SoftReach reach = MakeSoftReach(g);
     const dim3 block(kBlockX, kBlockY), luma = Grid(g.width, g.height), chroma = Grid(g.width / 2, g.height / 2);
     auto launch = [&](auto luma_kernel, auto chroma_kernel) {
-        luma_kernel<<<luma, block, 0, s>>>(a, b, fm, g, w.uy, w.yx, w.yy, mean, reach, grain, out);
+        luma_kernel<<<luma, block, 0, s>>>(a, b, fm, g, w.uy, w.yx, w.yy, mean, reach, grain, part, out);
         FILMFI_CUDA(cudaGetLastError());
-        chroma_kernel<<<chroma, block, 0, s>>>(a, b, fm, g, w.uc, w.cx, w.cy, mean, reach, grain, out);
+        chroma_kernel<<<chroma, block, 0, s>>>(a, b, fm, g, w.uc, w.cx, w.cy, mean, reach, grain, part, out);
         FILMFI_CUDA(cudaGetLastError());
     };
     switch (soft) {
@@ -1928,6 +2392,414 @@ void LaunchCameraFit(const float* net_a, const float* net_b, float* fm05, const 
                                           static_cast<float>(p.alias_tex), st);
     box(use, use);
     CamApplyKernel<<<grid2, block2, 0, s>>>(fm05, use, g, st);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------- repair of torn objects
+namespace kdetail {
+
+// The value of a plane of the network crop at a sample of the map (rw x rh), or beside it (dx, dy in samples).
+__device__ __forceinline__ float AtSample(const float* p, const NetGeometry& g, const RepairGeometry& rg, float x, float y) {
+    const float fx = fminf(fmaxf((x + 0.5f) * g.nw / rg.w - 0.5f, 0.0f), static_cast<float>(g.nw - 1));
+    const float fy = fminf(fmaxf((y + 0.5f) * g.nh / rg.h - 0.5f, 0.0f), static_cast<float>(g.nh - 1));
+    return Bilinear(p, g.pw, MakeTaps(fx, fy, g.nw, g.nh));
+}
+
+// Planes of the scratch memory, rg.samples() each.
+enum RepairPlane { kDiff, kErr, kErr2, kSpeed, kSpeed2, kArea, kHeld, kSlow, kLost, kFrameA, kFrameB, kTmp, kTmp2, kLabel, kCount, kSum, kSum2, kRepairPlanes };
+
+// Per sample: difference of the two pictures at t = 0.5, for both flows the difference of the two frames there, and their
+// speed (share of the width). For the first flows also both frames.
+__global__ void RepairPictureKernel(const float* a, const float* b, const float* fm, NetGeometry g, const float* fm2, NetGeometry g2,
+                                    Upsampler u, Sampler sx, Sampler sy, RepairGeometry rg, float* out) {
+    const int cx = blockIdx.x * blockDim.x + threadIdx.x, cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= rg.w || cy >= rg.h) return;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    const auto luma = [&](const float* p, const Taps& t) {
+        return 0.2126f * Bilinear(p, g.pw, t) + 0.7152f * Bilinear(p + plane, g.pw, t) + 0.0722f * Bilinear(p + 2 * plane, g.pw, t);
+    };
+    float diff = 0.0f, frame[2] = {0.0f, 0.0f}, err[2] = {0.0f, 0.0f}, speed[2] = {0.0f, 0.0f};
+    int n = 0;
+    for (int y = cy * rg.step; y < min((cy + 1) * rg.step, g.nh); ++y) {
+        for (int x = cx * rg.step; x < min((cx + 1) * rg.step, g.nw); ++x, ++n) {
+            float f[2][5], pic[2];
+            const size_t i = static_cast<size_t>(y) * g.pw + x;
+            for (int c = 0; c < 5; ++c) f[0][c] = fm[i + c * plane];
+            UpsampleFm(fm2, g2, u, x, y, f[1]);
+            for (int k = 0; k < 2; ++k) {
+                const float la = luma(a, MakeTaps(SampleCoord(x, f[k][0], sx), SampleCoord(y, f[k][1], sy), g.nw, g.nh));
+                const float lb = luma(b, MakeTaps(SampleCoord(x, f[k][2], sx), SampleCoord(y, f[k][3], sy), g.nw, g.nh));
+                pic[k] = la * f[k][4] + lb * (1.0f - f[k][4]);
+                if (k == 0) {
+                    frame[0] += la;
+                    frame[1] += lb;
+                }
+                err[k] += fabsf(la - lb);
+                speed[k] += hypotf(f[k][2] - f[k][0], f[k][3] - f[k][1]);
+            }
+            diff += pic[0] - pic[1];
+        }
+    }
+    const size_t o = static_cast<size_t>(cy) * rg.w + cx, m = static_cast<size_t>(rg.w) * rg.h;
+    out[kDiff * m + o] = fabsf(diff) / n;
+    for (int k = 0; k < 2; ++k) {
+        out[(kFrameA + k) * m + o] = frame[k] / n;
+        out[(kErr + k) * m + o] = err[k] / n;
+        out[(kSpeed + k) * m + o] = speed[k] / (n * static_cast<float>(g.nw));
+    }
+}
+
+enum class Line { Mean, Max, Min };
+// Mean, largest or smallest value of the 2 * r + 1 samples in a row or column; the border goes on outside.
+template <Line op>
+__global__ void RepairLineKernel(const float* in, float* out, RepairGeometry rg, int r, bool column) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= rg.w || y >= rg.h) return;
+    float v = op == Line::Mean ? 0.0f : in[static_cast<size_t>(y) * rg.w + x];
+    for (int i = -r; i <= r; ++i) {
+        const int xx = column ? x : min(max(x + i, 0), rg.w - 1), yy = column ? min(max(y + i, 0), rg.h - 1) : y;
+        const float s = in[static_cast<size_t>(yy) * rg.w + xx];
+        v = op == Line::Mean ? v + s : op == Line::Max ? fmaxf(v, s) : fminf(v, s);
+    }
+    out[static_cast<size_t>(y) * rg.w + x] = op == Line::Mean ? v / static_cast<float>(2 * r + 1) : v;  // 1 stays exactly 1
+}
+
+// out = 1 where in is above the limit.
+__global__ void RepairAboveKernel(const float* in, float* out, size_t n, float limit) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = in[i] > limit ? 1.0f : 0.0f;
+}
+
+// Connected samples (also diagonally) with the same root: a forest in which every sample points to one with a smaller index,
+// joined without locks. -1: not in an area.
+__device__ __forceinline__ int FindRoot(const volatile int* parent, int i) {
+    for (int p = parent[i]; p != i; p = parent[i]) i = p;
+    return i;
+}
+__device__ __forceinline__ void Join(int* parent, int a, int b) {
+    for (;;) {
+        a = FindRoot(parent, a);
+        b = FindRoot(parent, b);
+        if (a == b) return;
+        if (a < b) {
+            const int t = a;
+            a = b;
+            b = t;
+        }
+        const int old = atomicMin(&parent[a], b);
+        if (old == a) return;
+        a = old;  // another thread was faster: its root has to be joined as well
+    }
+}
+// inside: value of the samples that belong to areas, 1 or 0.
+__global__ void AreaStartKernel(const float* in, RepairGeometry rg, float inside, int* parent) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= rg.w || y >= rg.h) return;
+    const int i = y * rg.w + x;
+    // Each run within the block row starts as one piece.
+    int start = x;
+    while (start % kBlockX && in[y * rg.w + start - 1] == inside) --start;
+    parent[i] = in[i] == inside ? y * rg.w + start : -1;
+}
+__global__ void AreaJoinKernel(RepairGeometry rg, int* parent) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= rg.w || y >= rg.h) return;
+    const int i = y * rg.w + x;
+    if (parent[i] < 0) return;
+    if (x > 0 && x % kBlockX == 0 && parent[i - 1] >= 0) Join(parent, i, i - 1);
+    if (y == 0) return;
+    if (parent[i - rg.w] >= 0) {
+        Join(parent, i, i - rg.w);
+        return;  // the diagonal neighbours hang on that one
+    }
+    if (x > 0 && parent[i - rg.w - 1] >= 0) Join(parent, i, i - rg.w - 1);
+    if (x < rg.w - 1 && parent[i - rg.w + 1] >= 0) Join(parent, i, i - rg.w + 1);
+}
+// Every sample points to its root; size and error sums of the areas at the root. Whole numbers: the same result whatever the
+// order of the threads.
+constexpr float kErrorUnits = 2048.0f;
+__global__ void AreaSumKernel(const float* e, const float* e2, size_t n, int* parent, unsigned int* count, unsigned int* sum, unsigned int* sum2) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n || parent[i] < 0) return;
+    const int root = FindRoot(parent, static_cast<int>(i));
+    parent[i] = root;
+    atomicAdd(&count[root], 1u);
+    if (!e) return;
+    atomicAdd(&sum[root], static_cast<unsigned int>(e[i] * kErrorUnits + 0.5f));
+    atomicAdd(&sum2[root], static_cast<unsigned int>(e2[i] * kErrorUnits + 0.5f));
+}
+
+// The areas in which the second flows match better. before: per root the samples repaired in the pair before, null: none.
+__global__ void RepairTakeKernel(size_t n, const int* parent, const unsigned int* count, const unsigned int* sum, const unsigned int* sum2,
+                                 const unsigned int* before, float least_count, float large_count, float ratio, float large_ratio, float kept_ratio,
+                                 float least_error, float* out) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    bool take = false;
+    if (const int root = parent[i]; root >= 0) {
+        const float c = static_cast<float>(count[root]), e = sum[root] / (c * kErrorUnits), e2 = sum2[root] / (c * kErrorUnits);
+        const float limit = c < large_count ? ratio : before && 2.0f * before[root] > c ? kept_ratio : large_ratio;
+        take = c >= least_count && e2 < limit * e && e > least_error;
+    }
+    out[i] = take ? 1.0f : 0.0f;
+}
+// Areas smaller than `least` get the value.
+__global__ void SmallAreaKernel(size_t n, const int* parent, const unsigned int* count, float least, float value, float* map) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n && parent[i] >= 0 && count[parent[i]] < least) map[i] = value;
+}
+
+constexpr float kSpeedMax = 0.25f;
+__global__ void RepairSpeedKernel(const float* speed, const float* area, size_t n, RepairInfo* info) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n && area[i] > 0.0f) atomicAdd(&info->speeds[min(static_cast<int>(speed[i] * (256 / kSpeedMax)), 255)], 1u);
+}
+// Held: slower than `share` of the median speed of the areas taken.
+__global__ void RepairStillKernel(float share, RepairInfo* info) {
+    unsigned int total = 0, sum = 0;
+    for (const unsigned int c : info->speeds) total += c;
+    int i = 0;
+    while (i < 255 && (sum += info->speeds[i]) * 2 < total) ++i;
+    info->moving = total;
+    info->still = total ? share * (i + 0.5f) * (kSpeedMax / 256) : 0.0f;
+}
+__global__ void RepairBetterKernel(const float* e, const float* e2, size_t n, float* out) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = e[i] < 0.5f * e2[i] - 0.002f ? 1.0f : 0.0f;
+}
+__global__ void RepairHeldKernel(const float* better, const float* speed, size_t n, const RepairInfo* info, float* out) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = better[i] > 0.5f && speed[i] < info->still ? 1.0f : 0.0f;
+}
+// What may belong to a held object: as slow, and the first flows do not match worse at this very place.
+__global__ void RepairSlowKernel(const float* speed, const float* e, const float* e2, size_t n, const RepairInfo* info, float* out) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = speed[i] < info->still && e[i] <= e2[i] + 0.002f ? 1.0f : 0.0f;
+}
+// Something small that the second flows lose: the first ones find it in both frames at almost the same place, and the second picture
+// shows something else there. Its error does not tell, as the background drawn over it matches well. In both frames it has to be
+// darker, or brighter, than what is on two opposite sides of it: otherwise it is the background beside something that passes.
+__global__ void RepairLostKernel(const float* a, const float* b, const float* diff, const float* speed, const float* e,
+                                 RepairGeometry rg, const RepairInfo* info, float* out) {
+    constexpr int kReach = 6;           // samples
+    constexpr float kContrast = 0.04f;  // luma
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= rg.w || y >= rg.h) return;
+    const size_t i = static_cast<size_t>(y) * rg.w + x;
+    out[i] = 0.0f;
+    if (!(diff[i] > 0.03f && e[i] < 0.25f * diff[i] && speed[i] < info->still)) return;
+    constexpr int kSide[4][2] = {{kReach, 0}, {0, kReach}, {kReach * 2 / 3, kReach * 2 / 3}, {kReach * 2 / 3, -kReach * 2 / 3}};
+    for (const auto& d : kSide) {
+        float least = 1.0f, most = -1.0f;
+        for (const int side : {-1, 1}) {
+            const int sx = min(max(x + side * d[0], 0), rg.w - 1), sy = min(max(y + side * d[1], 0), rg.h - 1);
+            const size_t j = static_cast<size_t>(sy) * rg.w + sx;
+            for (const float* p : {a, b}) {
+                least = fminf(least, p[i] - p[j]);
+                most = fmaxf(most, p[i] - p[j]);
+            }
+        }
+        if (least > kContrast || most < -kContrast) out[i] = 1.0f;
+    }
+}
+// The held samples always belong to it.
+__global__ void RepairJoinKernel(const float* held, size_t n, float* slow) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n && held[i] > 0.0f) slow[i] = 1.0f;
+}
+// Per area the number of samples of a map above the limit.
+__global__ void RepairSeedKernel(const float* map, float limit, size_t n, const int* parent, unsigned int* seeds) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n && map[i] > limit && parent[i] >= 0) atomicAdd(&seeds[parent[i]], 1u);
+}
+// An area with held samples that is small against all that is taken is an object in front of it: held as a whole. Otherwise it is
+// a calm background, in front of which something passes: only its held samples stay, in rest.
+__global__ void RepairWholeKernel(size_t n, const int* parent, const unsigned int* count, const unsigned int* seeds, const RepairInfo* info,
+                                  float share, float* held, float* rest) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int root = parent[i];
+    const bool whole = root >= 0 && seeds[root] && count[root] < share * info->moving;
+    rest[i] = !whole && held[i] > 0.0f ? 1.0f : 0.0f;
+    held[i] = whole ? 1.0f : 0.0f;
+}
+__global__ void RepairClearKernel(const float* rest, size_t n, float* area) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n && rest[i] > 0.0f) area[i] = 0.0f;
+}
+// Motion of the held samples (samples per film frame), 0 elsewhere; after averaging it is divided by the share of held samples.
+__global__ void HeldMotionKernel(const float* fm, NetGeometry g, RepairGeometry rg, const float* held, float* vx, float* vy) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= rg.w || y >= rg.h) return;
+    const size_t i = static_cast<size_t>(y) * rg.w + x, plane = static_cast<size_t>(g.pw) * g.ph;
+    const auto f = [&](int c) { return AtSample(fm + c * plane, g, rg, static_cast<float>(x), static_cast<float>(y)); };
+    vx[i] = held[i] > 0.0f ? (f(2) - f(0)) * rg.w / g.nw : 0.0f;
+    vy[i] = held[i] > 0.0f ? (f(3) - f(1)) * rg.h / g.nh : 0.0f;
+}
+__global__ void HeldDivideKernel(const float* share, size_t n, float* vx, float* vy) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float k = share[i] > 1e-5f ? 1.0f / share[i] : 0.0f;
+    vx[i] *= k;
+    vy[i] *= k;
+}
+__global__ void RepairLeaveKernel(const float* all, const float* held, size_t n, float* weight) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) weight[i] = held[i] > 0.9999f ? 0.0f : all[i] * (1.0f - held[i]);
+}
+__global__ void RepairCountKernel(const float* weight, size_t n, RepairInfo* info) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int c = i < n && weight[i] > 0.0f;
+    for (int o = 16; o > 0; o >>= 1) c += __shfl_down_sync(0xffffffffu, c, o);
+    if (threadIdx.x % 32 == 0 && c) atomicAdd(&info->taken, static_cast<unsigned int>(c));
+}
+
+__global__ void MoveRepairKernel(const float* weight, RepairGeometry rg, const float* v, NetGeometry g, const float* v2, NetGeometry g2,
+                                 float d, int iters, float* out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= rg.w || y >= rg.h) return;
+    const size_t n = static_cast<size_t>(rg.w) * rg.h;
+    float best = 0.0f;
+    for (int k = 0; k < 2; ++k) {
+        const NetGeometry& gk = k ? g2 : g;
+        const float* const p = k ? v2 : v;
+        const float sx = d * rg.w / gk.nw, sy = d * rg.h / gk.nh;
+        const size_t plane = static_cast<size_t>(gk.pw) * gk.ph;
+        float px = static_cast<float>(x), py = static_cast<float>(y);
+        for (int it = 0; it < iters; ++it) {
+            const float vx = AtSample(p, gk, rg, px, py), vy = AtSample(p + plane, gk, rg, px, py);
+            px = x - sx * vx;
+            py = y - sy * vy;
+        }
+        px = fminf(fmaxf(px, 0.0f), static_cast<float>(rg.w - 1));
+        py = fminf(fmaxf(py, 0.0f), static_cast<float>(rg.h - 1));
+        best = fmaxf(best, Bilinear(weight + n, rg.w, MakeTaps(px, py, rg.w, rg.h)));
+    }
+    const size_t i = static_cast<size_t>(y) * rg.w + x;
+    const float hx = fminf(fmaxf(x - d * weight[3 * n + i], 0.0f), static_cast<float>(rg.w - 1));
+    const float hy = fminf(fmaxf(y - d * weight[4 * n + i], 0.0f), static_cast<float>(rg.h - 1));
+    const float held = Bilinear(weight + 2 * n, rg.w, MakeTaps(hx, hy, rg.w, rg.h));
+    out[i] = held > 0.9999f ? 0.0f : best * (1.0f - held);
+}
+
+}  // namespace kdetail
+
+RepairGeometry MakeRepairGeometry(const NetGeometry& g) {
+    RepairGeometry rg;
+    rg.step = std::max(1, (g.nw + 240) / 480);
+    rg.w = (g.nw + rg.step - 1) / rg.step;
+    rg.h = (g.nh + rg.step - 1) / rg.step;
+    return rg;
+}
+
+size_t RepairScratchFloats(const RepairGeometry& rg) { return kdetail::kRepairPlanes * rg.samples(); }
+size_t RepairWeightFloats(const RepairGeometry& rg) { return 5 * rg.samples(); }
+
+void LaunchRepairMask(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g, const float* second05,
+                      const NetGeometry& gs, const RepairGeometry& rg, const float* before, float* scratch, float* weight, RepairInfo* info, cudaStream_t s) {
+    using namespace kdetail;
+    constexpr float kDifferent = 0.012f;                       // luma difference of the two pictures
+    constexpr float kLeastArea = 3e-4f, kLeastHole = 3e-3f, kLeastHeld = 9e-4f, kLeastLost = 1e-4f;  // shares of the picture
+    constexpr float kRatio = 0.87f, kLeastError = 0.03f;       // the second flows have to be better by that, and the first ones bad
+    // Torn large areas catch the eye most, and their mean error says more: there, better at all is enough.
+    constexpr float kLargeArea = 0.03f, kLargeRatio = 1.0f;
+    // One repaired for the most part in the pair before may even match a little worse, so that the repair does not drop out for a
+    // single pair: the error hardly shows wavy lines, which the first flows have there.
+    constexpr float kKeptRatio = 1.2f;
+    constexpr float kHeldSpeed = 0.35f, kHeldSize = 0.25f;
+    const size_t n = rg.samples();
+    const float samples = static_cast<float>(n);
+    const dim3 grid = Grid(rg.w, rg.h), block(kBlockX, kBlockY), line(static_cast<unsigned int>((n + 255) / 256)), threads(256);
+    const auto at = [&](int plane) { return scratch + plane * n; };
+    int* const parent = reinterpret_cast<int*>(at(kLabel));
+    unsigned int* const count = reinterpret_cast<unsigned int*>(at(kCount));
+    unsigned int* const sum = reinterpret_cast<unsigned int*>(at(kSum));
+    unsigned int* const sum2 = reinterpret_cast<unsigned int*>(at(kSum2));
+    const auto mean = [&](const float* in, float* out, int r) {
+        RepairLineKernel<Line::Mean><<<grid, block, 0, s>>>(in, at(kTmp2), rg, r, false);
+        RepairLineKernel<Line::Mean><<<grid, block, 0, s>>>(at(kTmp2), out, rg, r, true);
+    };
+    const auto widen = [&](const float* in, float* out, int r) {
+        RepairLineKernel<Line::Max><<<grid, block, 0, s>>>(in, at(kTmp2), rg, r, false);
+        RepairLineKernel<Line::Max><<<grid, block, 0, s>>>(at(kTmp2), out, rg, r, true);
+    };
+    const auto areas = [&](const float* in, float inside, bool errors) {
+        AreaStartKernel<<<grid, block, 0, s>>>(in, rg, inside, parent);
+        AreaJoinKernel<<<grid, block, 0, s>>>(rg, parent);
+        FILMFI_CUDA(cudaMemsetAsync(count, 0, (errors ? 3 : 1) * n * sizeof(float), s));  // count, sum, sum2
+        AreaSumKernel<<<line, threads, 0, s>>>(errors ? at(kErr) : nullptr, at(kErr2), n, parent, count, sum, sum2);
+    };
+
+    FILMFI_CUDA(cudaMemsetAsync(info, 0, sizeof(RepairInfo), s));
+    const Upsampler u{static_cast<float>(gs.nw) / g.nw, static_cast<float>(gs.nh) / g.nh, static_cast<float>(g.nw) / gs.nw};
+    RepairPictureKernel<<<grid, block, 0, s>>>(net_a, net_b, fm05, g, second05, gs, u, MakeSampler(g.nw), MakeSampler(g.nh), rg, scratch);
+    // Areas in which the pictures differ, small gaps closed.
+    mean(at(kDiff), at(kTmp), 1);
+    RepairAboveKernel<<<line, threads, 0, s>>>(at(kTmp), at(kArea), n, kDifferent);
+    widen(at(kArea), at(kTmp), 2);
+    RepairLineKernel<Line::Min><<<grid, block, 0, s>>>(at(kTmp), at(kTmp2), rg, 2, false);
+    RepairLineKernel<Line::Min><<<grid, block, 0, s>>>(at(kTmp2), at(kArea), rg, 2, true);
+    areas(at(kArea), 1.0f, true);
+    unsigned int* const kept = reinterpret_cast<unsigned int*>(at(kHeld));  // not in use yet
+    if (before) {
+        FILMFI_CUDA(cudaMemsetAsync(kept, 0, n * sizeof(float), s));
+        RepairSeedKernel<<<line, threads, 0, s>>>(before, 0.5f, n, parent, kept);
+    }
+    RepairTakeKernel<<<line, threads, 0, s>>>(n, parent, count, sum, sum2, before ? kept : nullptr, kLeastArea * samples, kLargeArea * samples, kRatio, kLargeRatio, kKeptRatio,
+                                              kLeastError, at(kArea));
+    areas(at(kArea), 0.0f, false);
+    SmallAreaKernel<<<line, threads, 0, s>>>(n, parent, count, kLeastHole * samples, 1.0f, at(kArea));
+    // Held objects keep the first flows.
+    RepairSpeedKernel<<<line, threads, 0, s>>>(at(kSpeed2), at(kArea), n, info);
+    RepairStillKernel<<<1, 1, 0, s>>>(kHeldSpeed, info);
+    RepairSlowKernel<<<line, threads, 0, s>>>(at(kSpeed), at(kErr), at(kErr2), n, info, at(kSlow));
+    RepairLostKernel<<<grid, block, 0, s>>>(at(kFrameA), at(kFrameB), at(kDiff), at(kSpeed), at(kErr), rg, info, at(kLost));
+    for (const int e : {kErr, kErr2}) {
+        mean(at(e), at(e), 3);
+        mean(at(e), at(e), 3);
+    }
+    RepairBetterKernel<<<line, threads, 0, s>>>(at(kErr), at(kErr2), n, at(kTmp));
+    mean(at(kTmp), at(kTmp), 3);
+    RepairHeldKernel<<<line, threads, 0, s>>>(at(kTmp), at(kSpeed), n, info, at(kHeld));
+    areas(at(kHeld), 1.0f, false);
+    SmallAreaKernel<<<line, threads, 0, s>>>(n, parent, count, kLeastHeld * samples, 0.0f, at(kHeld));
+    areas(at(kLost), 1.0f, false);
+    SmallAreaKernel<<<line, threads, 0, s>>>(n, parent, count, kLeastLost * samples, 0.0f, at(kLost));
+    RepairJoinKernel<<<line, threads, 0, s>>>(at(kLost), n, at(kHeld));
+    // From there to the whole object: tips and edges in front of something of the same brightness are not clearly better by themselves.
+    RepairJoinKernel<<<line, threads, 0, s>>>(at(kHeld), n, at(kSlow));
+    areas(at(kSlow), 1.0f, false);
+    FILMFI_CUDA(cudaMemsetAsync(sum, 0, n * sizeof(float), s));
+    RepairSeedKernel<<<line, threads, 0, s>>>(at(kHeld), 0.0f, n, parent, sum);
+    RepairWholeKernel<<<line, threads, 0, s>>>(n, parent, count, sum, info, kHeldSize, at(kHeld), at(kTmp));
+    widen(at(kTmp), at(kTmp), 4);
+    RepairClearKernel<<<line, threads, 0, s>>>(at(kTmp), n, at(kArea));
+    // Its motion, carried on around it.
+    float *const all = weight + n, *const held = weight + 2 * n, *const vx = weight + 3 * n, *const vy = weight + 4 * n;
+    HeldMotionKernel<<<grid, block, 0, s>>>(fm05, g, rg, at(kHeld), vx, vy);
+    mean(at(kHeld), at(kTmp), 7);
+    mean(at(kTmp), at(kTmp), 7);
+    for (float* p : {vx, vy}) {
+        mean(p, p, 7);
+        mean(p, p, 7);
+    }
+    HeldDivideKernel<<<line, threads, 0, s>>>(at(kTmp), n, vx, vy);
+    // Both a little larger and with soft edges, the held objects by so much that they stay whole.
+    widen(at(kHeld), held, 3);
+    widen(at(kArea), all, 2);
+    for (float* p : {held, all}) {
+        mean(p, p, 1);
+        mean(p, p, 2);
+    }
+    RepairLeaveKernel<<<line, threads, 0, s>>>(all, held, n, weight);
+    RepairCountKernel<<<line, threads, 0, s>>>(weight, n, info);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void LaunchMoveRepair(const float* weight, const RepairGeometry& rg, const float* v, const NetGeometry& g, const float* second_v,
+                      const NetGeometry& gs, double t, float* out, cudaStream_t s) {
+    kdetail::MoveRepairKernel<<<kdetail::Grid(rg.w, rg.h), dim3(kdetail::kBlockX, kdetail::kBlockY), 0, s>>>(
+        weight, rg, v, g, second_v, gs, static_cast<float>(t - 0.5), t > 1.0 ? 1 : 3, out);  // past the pair they are those at that place
     FILMFI_CUDA(cudaGetLastError());
 }
 

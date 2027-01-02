@@ -47,10 +47,40 @@ void LaunchYuvToNet(const YuvFrame& src, const NetGeometry& g, YuvCoeffs c, floa
 // v = F_t->1 - F_t->0 of the t = 0.5 result (2 planes pw x ph), once per pair.
 void LaunchMotion(const float* fm05, const NetGeometry& g, float* v, cudaStream_t s);
 
-// Flows + mask for time t from the t = 0.5 result (5 planes pw x ph), see derive_flow_mask. from: time of the
-// second frame, 1; larger if a later frame takes its place (then t > from, and the motion goes on evenly).
+// Flows + mask for time t, 0 to 1, from the t = 0.5 result (5 planes pw x ph), see derive_flow_mask.
 void LaunchDeriveFlowMask(const float* fm05, const float* v, const NetGeometry& g, double t, int iters,
-                          float* out, cudaStream_t s, double from = 1.0);
+                          float* out, cudaStream_t s);
+
+// The picture inside the black bars, [left, right) x [top, bottom) in network pixels.
+struct PictureArea {
+    int left = 0, right = 0, top = 0, bottom = 0;
+    int dx = 0, dy = 0;  // half of the shift of the whip pan
+};
+
+// Time t > 1, past the pair: every point of the second frame moves on with its own motion. To look the motion up from t = 0.5
+// as above would miss objects that are smaller than their way since then, and tear them. Where several points arrive, those
+// whose motion differs most from the median count (objects in front of the background); where none arrives, the motion comes
+// from around, mostly the background's.
+struct MoveOnStats {
+    unsigned int hist[2][2048];  // motion in x and y, 0.5 network pixels each
+    float median[2];
+};
+// v: in LaunchMotion's result, out the motion 0 -> 1 of what is at each place at time t. scratch: 12 planes pw x ph; last: 2 planes.
+void LaunchMoveOn(const float* fm05, float* v, const NetGeometry& g, const PictureArea& area, double t, int iters, float* scratch,
+                  float* last, MoveOnStats* stats, cudaStream_t s);
+// Flows + mask from it, only the second frame is used. from: time of the second frame, 1; larger if a later frame takes its place.
+// The black bars stand still; what would come out of them repeats the edge of the picture.
+void LaunchMoveOnFlowMask(const float* v, const NetGeometry& g, const PictureArea& area, double t, double from, float* out, cudaStream_t s);
+
+// Whip pans (FilmCore::Align): the network sees both pictures already moved towards each other by half of the shift.
+// out(p) = in(p + d) inside the picture, its edge repeated (3 planes pw x ph).
+void LaunchShiftNet(const float* in, const NetGeometry& g, const PictureArea& area, int dx, int dy, float* out, cudaStream_t s);
+// Flows + mask of pictures moved by +d and -d -> those of the pictures themselves. Where only one of them shows something, the
+// network can only guess: the flow goes on there as at the edge of the part that both show. The bars stay black.
+void LaunchShiftFlow(const float* in, const NetGeometry& g, const PictureArea& area, int dx, int dy, float* fm05, cudaStream_t s);
+// Much of the picture is only in one of the frames then: the mask goes over to the frame that shows it, softly within 2 % of
+// the width from the edge of the other one. At any time t < 1; out may be fm.
+void LaunchPanMask(const float* fm, const NetGeometry& g, const PictureArea& area, float* out, cudaStream_t s);
 
 // Soft edges of an intermediate frame. All: in the whole picture, for very fast motion. Borders: only where two motions
 // meet, the rest as without them, so that a calm background keeps its sharpness.
@@ -70,16 +100,51 @@ struct GrainMix {
 // reach 0.21 % of the picture's width far, and at least 2 network pixels; where the motion jumps they are 25 (chroma: nine)
 // and reach up to 0.42 %. Where that makes no difference, one place with the mean flow and mask is enough.
 // soft as for LaunchSoftFlowMask. grain: a and b are without grain, and it is added here.
+// part: only where it has a weight, see WarpPart.
+struct WarpPart {
+    const float* weight = nullptr;  // w x h over the whole picture, 0..1; null: the whole frame
+    int w = 0, h = 0;
+    bool over = false;              // false: the frame except where the weight is 1; true: mixed over `out` with the weight
+};
 void LaunchWarpYuv(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g,
                    const YuvFrame& out, cudaStream_t s, const float* mean = nullptr, SoftEdges soft = SoftEdges::Off,
-                   const GrainMix& grain = {});
+                   const GrainMix& grain = {}, const WarpPart& part = {});
+
+// Repair of torn objects: where the network fails on motion too large for it, the picture comes from a second pair of flows
+// + mask, found by a smaller network. Connected areas are taken as a whole, so that no object is put together from both.
+// The map has about 480 samples across, so that it does not depend much on the network size.
+struct RepairGeometry {
+    int w = 0, h = 0, step = 1;  // step: network pixels per sample
+    size_t samples() const { return static_cast<size_t>(w) * h; }
+};
+RepairGeometry MakeRepairGeometry(const NetGeometry& g);
+struct RepairInfo {
+    unsigned int speeds[256];  // of the areas taken
+    float still;               // speed below which something is held
+    unsigned int moving;       // samples of the areas taken, with what is held in them
+    unsigned int taken;        // samples with a weight above 0
+};
+size_t RepairScratchFloats(const RepairGeometry& rg);
+size_t RepairWeightFloats(const RepairGeometry& rg);
+// weight, planes of rg.w x rg.h: 0 the weight of the second flows at t = 0.5; for other times 1 the weight without held objects,
+// 2 the held objects (1), 3-4 their motion (samples per film frame), also some way around them. An area is taken if both pictures differ in it and the second flows
+// match the two frames better there (net_a, net_b: network inputs of g). Left out: objects held almost still, as a whole, if the
+// first flows match much better in a part of them. before: the weight of the pair before, whose large areas are taken more easily
+// again; null: none.
+void LaunchRepairMask(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g, const float* second05,
+                      const NetGeometry& gs, const RepairGeometry& rg, const float* before, float* scratch, float* weight, RepairInfo* info, cudaStream_t s);
+// The weight at time t: plane 1 moved with both motions (LaunchMotion), the larger one of the two, without the held objects, which
+// move with their own motion. Past the pair (t > 1) the motions are those of LaunchMoveOn.
+void LaunchMoveRepair(const float* weight, const RepairGeometry& rg, const float* v, const NetGeometry& g, const float* second_v,
+                      const NetGeometry& gs, double t, float* out, cudaStream_t s);
 
 // For soft edges, 12 planes pw x ph: 0-4 flows + masks averaged over the nine places; 5 where the picture needs all places
 // (> 0), tried at one pixel per network pixel; 6 scratch; 7 how far the places reach (network pixels); 8-11 the
 // flows of fm as one float4 per pixel. SoftEdges::Borders: 0 weight of the soft edges, 1 scratch, 2-4 unused; the picture
-// without them comes from fm itself. a, b: as for LaunchWarpYuv.
+// without them comes from fm itself. a, b: as for LaunchWarpYuv. part: the one the result
+// is used for; elsewhere nothing is tried.
 void LaunchSoftFlowMask(const YuvFrame& a, const YuvFrame& b, const float* fm, const NetGeometry& g, SoftEdges soft, float* mean,
-                        cudaStream_t s);
+                        cudaStream_t s, const WarpPart& part = {});
 
 // Film grain (split_grain in filmvfi/core_ref.py). Interpolation moves the grain along with the picture and averages two
 // patterns, which makes it weaker. So the picture is moved without it, and the grain of both frames stays in place.
@@ -183,14 +248,37 @@ struct PairStatsRaw {
     double diff_sum;         // sum of the window differences
     unsigned int struct_n;   // windows with texture
     unsigned int windows;    // all windows
+    unsigned int held, held_n;  // whip pan: samples of something the camera follows, and all samples
     float thumb[2][kAnchorRows * kAnchorWidth];  // first and second frame, 0..1
     int thumb_rows;                              // rows in use
 };
 // Zeroes `out` (device memory) and accumulates the statistics of the pair into it.
 // bars: narrowest black edges of the pairs before (BarHistory), all kNoBars without any.
-// scratch: 2 x pw x ph floats, only used during the call.
+// scratch: 2 x pw x ph floats, 4 with `common`, only used during the call.
+// Something the camera follows in a whip pan, sampled every kHeldStep pixels: windows of 2 * kHeldHalf + 1 samples that match at a shift of
+// at most kHeldReach, while the aligned frames differ by half the pan's shift to either side, where one of them shows the object and
+// the other the background. All in steps of 1/960 of the width. Compared is the spread of the differences, so that a change of the
+// light does not count: it is at most kHeldMatch of that beside it and of the object's own, both at least kHeldLeast.
+constexpr int kHeldStep = 2, kHeldHalf = 4, kHeldReach = 8;
+constexpr float kHeldLeast = 0.03f, kHeldMatch = 0.5f;
+// common (right > 0): the picture of a whip pan. Differences and structure then only count where both frames show it.
 void LaunchPairStats(const float* net_a, const float* net_b, const float* fm05, const NetGeometry& g,
-                     const BlackEdges& bars, float* scratch, PairStatsRaw* out, cudaStream_t s);
+                     const BlackEdges& bars, float* scratch, PairStatsRaw* out, cudaStream_t s, const PictureArea& common = {});
+// Something the camera follows while the rest of the picture is new: samples with texture (spread of at least kFollowTexture in a window of
+// 9 x 9) that the other frame shows shifted by 2 to kFollowReach steps, with at most kFollowMatch of the spread left as difference. Counted per
+// shift, as the samples of one object move alike. What stands still does not count: subtitles and logos stay over a cut. Nor do samples with
+// texture in one direction only, all together (weaker over stronger direction below kFollowCorner): a straight edge fits everywhere along another one, also
+// across a cut (measured 0.008, a missile 0.05). In steps of 1/960 of the width. scratch: 2 x pw x ph floats.
+constexpr int kFollowReach = 24, kFollowSide = 2 * kFollowReach + 1;
+constexpr float kFollowTexture = 0.04f, kFollowMatch = 0.3f, kFollowCorner = 0.03f;
+struct FollowRaw {
+    unsigned int samples, texture;  // all, and those with texture
+    unsigned int shift[kFollowSide * kFollowSide];
+    float xx[kFollowSide * kFollowSide], yy[kFollowSide * kFollowSide], xy[kFollowSide * kFollowSide];  // sums of their gradients, squared
+};
+void LaunchFollow(const float* net_a, const float* net_b, const NetGeometry& g, const PictureArea& area, float* scratch, FollowRaw* out, cudaStream_t s);
+// Only thumb and thumb_rows of it.
+void LaunchSmallLuma(const float* net_a, const float* net_b, const NetGeometry& g, PairStatsRaw* out, cudaStream_t s);
 
 // Camera-motion fit (filmvfi/realtime.py, camera_fit): fits a quadratic motion field to the pair's
 // motion v = F_0.5->1 - F_0.5->0 with robust weights (IRLS on a grid of every `step`-th pixel of the

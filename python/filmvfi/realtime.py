@@ -26,6 +26,7 @@ class PairStats:
     hist_corr: float = 1.0    # luma histogram correlation of the two frames
     structure: float = 0.0    # local structure kept where the warped frames differ (1 = only the light changed), -1: nearly all flat
     anchor: float = -1.0      # one shift of the whole picture stands out as the match (see anchor()), -1: not measured
+    pan: float = -1.0         # the whole picture matches at one large shift (see pan_match()), -1: not measured
     black_b: float = 0.0      # share of the second frame in the darkest histogram bin (1 = black)
     motion_p50: float = 0.0   # median motion per source frame, fraction of the image width
     motion_p95: float = 0.0   # 95th percentile of the motion, fraction of the image width
@@ -271,6 +272,45 @@ def anchor(a, b) -> float:
     return whole if upper < 0 else min(whole, 1.6 * upper)
 
 
+def pan_match(a, b) -> float:
+    """As PanMatch() in filter/core/film_core.cpp."""
+    import numpy as np
+    on = np.maximum(a, b) > 20 / 255
+    r, c = np.where(on.sum(1) >= 2)[0], np.where(on.sum(0) >= 2)[0]
+    if not len(r) or not len(c) or r[-1] - r[0] - 1 <= 18 or c[-1] - c[0] - 1 < 50:
+        return -1.0
+    a, b = (v[r[0] + 1:r[-1], c[0] + 1:c[-1]].astype(np.float64) for v in (a, b))
+    h, w = a.shape
+
+    def blur(v, sigma, n):
+        g = np.exp(-0.5 * (np.arange(-n, n + 1) / sigma) ** 2)
+        g /= g.sum()
+        v = np.pad(v, n, mode="reflect")
+        v = sum(g[i] * v[:, i:i + w] for i in range(2 * n + 1))
+        return sum(g[i] * v[i:i + h] for i in range(2 * n + 1))
+
+    a, b = (blur(v - blur(v, 6, 18), 1, 3) for v in (a, b))
+    size = (2 * h, 2 * w)
+    one = np.ones_like(a)
+    f = lambda v: np.fft.rfft2(v, size)
+    corr = lambda p, q: np.fft.irfft2(f(p) * np.conj(f(q)), size)
+    n = np.round(corr(one, one))
+    few = n < 0.45 * h * w
+    n = np.maximum(n, 1)
+    sa, sb = corr(a, one), corr(one, b)
+    flat = (2 / 255) ** 2 * n
+    aa = np.maximum(corr(a * a, one) - sa * sa / n, 0) + flat
+    bb = np.maximum(corr(one, b * b) - sb * sb / n, 0) + flat
+    score = (corr(a, b) - sa * sb / n) / np.sqrt(aa * bb)
+    score[few] = -1
+    score = np.fft.fftshift(score)
+    iy, ix = np.unravel_index(score.argmax(), score.shape)
+    if np.hypot(iy - h, ix - w) < 0.05 * w:
+        return 0.0
+    yy, xx = np.mgrid[:2 * h, :2 * w]
+    return float(min(score.max(), 3.5 * (score.max() - score[np.maximum(abs(yy - iy), abs(xx - ix)) >= 8].max())))
+
+
 def same_light(a, b) -> bool:
     """As SameButLight() in filter/core/film_core.cpp: b = gain * a + offset for lumas (0..1, numpy) averaged to 80 samples
     across. A fade in strong noise (TV static): the noise hides the structure, but not at this size."""
@@ -381,6 +421,8 @@ def pair_stats(x0: torch.Tensor, x1: torch.Tensor, fmc: torch.Tensor, hist_a: to
         mag = mag.sort().values[:: (mag.numel() + 15_999_999) // 16_000_000]
     q = torch.quantile(mag.double(), torch.tensor([0.5, 0.95], device=mag.device, dtype=torch.float64))
     st.motion_p50, st.motion_p95 = float(q[0]), float(q[1])
+    if st.anchor >= 0 and st.warp_ratio > 0.6 and st.motion_p50 >= 0.03:    # kPanRatio, kPanMotion
+        st.pan = pan_match(ta, tb)
     if st.structure < 0.43 and st.motion_p95 < 0.02 and same_light(ta, tb):
         st.structure = 1.0
     return st

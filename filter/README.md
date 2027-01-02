@@ -9,16 +9,16 @@ the filter in detail: settings, output rate, runtime files, tests and design.
 |---|---|---|---|
 | Strength (slider: Off, Minimum 0%, Low 40%, Medium 65%, High 80%, Maximum 100%) | `Mode`: `off` or `custom` with `CustomStrength` 0–1.00 | `FILMFI_MODE` (`off`, `1`–`5`, `custom`), `FILMFI_CUSTOM` | fixed strength for the whole film, default Maximum; off: film frames, evenly blended (see "Decisions per pair"). The modes 1–5 are short names for 0.20 / 0.40 / 0.60 / 0.80 / 1.00 and also valid in the registry |
 | Base rate | `FrameSpacing` (1, 2) | `FILMFI_SPACING` | place of the intermediate frames at ratios that are not whole, below full strength: 1 film rate (default), 2 half output rate, see below |
-| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25 (default), 0.21875 or 0.1875: network size relative to the format: network width = setting × 3840 pixels for UHD, setting × 1920 for FHD and smaller, doubled by the next option (on by default); at most the source width. Up to 1920x1080 counts as FHD, everything above (e.g. 2560x1440) as UHD. Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
-| Double the network size for FHD and smaller | `DoubleFhdNetwork` | `FILMFI_DOUBLE_FHD` (`0`/`1`) | on by default: FHD and smaller get the network of UHD at the same setting (0.25: 960 pixels wide for both), so both share the engines. Off: half of that, for less GPU load |
+| Network resolution | `NetworkResolution` | `FILMFI_NETWORK_RES` | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25, 0.21875 (default) or 0.1875: network size relative to the format: network width = setting × 3840 pixels for UHD, setting × 1920 for FHD and smaller, doubled by the next option (on by default); at most the source width. Up to 1920x1080 counts as FHD, everything above (e.g. 2560x1440) as UHD. Pictures taller than 16:9 (4:3, portrait) get the same network area as 16:9 |
+| Double the network size for FHD and smaller | `DoubleFhdNetwork` | `FILMFI_DOUBLE_FHD` (`0`/`1`) | on by default: FHD and smaller get the network of UHD at the same setting (0.21875: 840 pixels wide for both), so both share the engines. Off: half of that, for less GPU load |
 | Maximum output rate | `MaxFps` | `FILMFI_MAX_FPS` | 60, 120 or 144 (see "Output rate") |
 | Stable pans | `CameraFit` | `FILMFI_CAMERA` (`0`/`1`) | see "Camera-motion fit" |
 | Detect film grain | `KeepGrain` | `FILMFI_KEEP_GRAIN` (`0`/`1`) | on by default; see "Film grain" |
-| Soften motion borders | `SoftEdges` | `FILMFI_SOFT_EDGES` (`0`/`1`) | on by default, also without "Reduced network resolution"; see "Motion-adaptive network resolution" |
-| Reduced interpolation | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | on by default; see "Decisions per pair" |
+| Soften motion borders | `SoftEdges` | `FILMFI_SOFT_EDGES` (`0`/`1`) | on by default; see "Fast motion" |
+| Dual network | `RepairObjects` | `FILMFI_REPAIR` (`0`/`1`) | on by default; see "Dual network" |
+| Reduced interpolation | `FastBlend` | `FILMFI_FAST_BLEND` (`0`/`1`) | off by default; see "Decisions per pair" |
 | … Interpolated frames | `BlendShares`, one share per ratio of output to source rate: `2.5=0.4;5=0.6` | `FILMFI_BLEND_SHARE` (for every ratio) | default about the middle (0.45: 2 of 5, 1 of 3, 2 of 4, 3 of 6); only with "Reduced interpolation", see "Decisions per pair" |
 | … Relative strength | `BlendMotion` (0–1) | `FILMFI_BLEND_MOTION` | share of the strength, default 1; only with "Reduced interpolation", see "Decisions per pair" |
-| Reduced network resolution | `AdaptiveResolution` | `FILMFI_ADAPTIVE_RES` (`0`/`1`) | off by default, not recommended: parts of objects flicker visibly more; see "Motion-adaptive network resolution" |
 | D3D11 native: input | `NativeInput` | `FILMFI_NATIVE_INPUT` (`0`/`1`) | on by default, read when the decoder is connected to the filter; see "Input as textures" |
 | D3D11 native: output | `NativeOutput` | `FILMFI_NATIVE_OUTPUT` (`0`/`1`) | on by default, read when the filter is connected to the renderer; see "Output as textures" |
 | (registry only) | `ClockSync` | `FILMFI_CLOCK_SYNC` (`0`/`1`) | on by default; see "Display clock" |
@@ -102,7 +102,7 @@ The lines below these two show the strength, the cadence, the rates, the film gr
 | Cadence: O I I I I | what the output frames of the last whole round showed: O film frame, I new picture, B blend. After a round (at most 12 frames; twice as many output frames with "Half output rate" if their number is odd) the output frames stand at the same places between the film frames again. In very fast scenes and while the film time runs slower or faster the letters change with what is shown |
 | Cadence: 1 % O, 99 % I | the shares in the last 120 output frames, where a round would be longer |
 | FPS: 23.976 → 59.940 (× 2.5) | rate of the film and of the output, and their ratio |
-| Network: 0.25 | the network resolution that is set; "2 × 0.25" where it is doubled for FHD |
+| Network: 0.21875 | the network resolution that is set; "2 × 0.21875" where it is doubled for FHD |
 | Grain: detected | the grain is separated and stays in place in the intermediate frames; a film frame shows the text of the last intermediate frame |
 | Grain: detected, coarse | the same with the second round for coarse noise |
 | Grain: too little | the grain is too weak, the picture is interpolated as without the option |
@@ -110,6 +110,8 @@ The lines below these two show the strength, the cadence, the rates, the film gr
 | Grain: measuring | no intermediate frame yet |
 | Camera: active, 62 % of the picture | the motion of the camera was found and replaces the network's in this share of the picture (only with `CameraFit`, see "Camera-motion fit"); a film frame shows the text of the last intermediate frame |
 | Camera: not active | no camera motion fits the pair, or the frame is a plain blend or moved on past its pair |
+| Dual net: active, 12 % of the picture | this share comes from the smaller network (only with `RepairObjects`, see "Dual network") |
+| Dual net: not active | the motion is not fast, or the smaller network was nowhere better |
 | Clock: +0.0159 %, phase 0.50 | measured correction of the output rate, and where between two refreshes the output frames are due: 0.50 is the middle, near 0 or 1 a frame may miss its refresh |
 | Clock: +0.0159 %, measuring | the correction is known and used, the position between two refreshes is not yet: some seconds after a start or a seek |
 | A/V sync: 2 min | the graph below it: how far the picture was ahead of the sound because of the correction (below 0: behind) in the last minutes; the dot is the current frame. Green: the film keeps to its grid. Orange: the film time runs slightly slower (line going down) or faster (going up) until it meets the grid again; during these about 5 s hardly any output frame is an original. The time (1 to 5 min) is chosen so that a whole round fits in, if possible; the height is the largest distance while it keeps to the grid, half a step. Where the film follows evenly, the line stays near 0. It starts anew after a seek |
@@ -124,7 +126,7 @@ The first line ("Picture") is one of these:
 | Original | film frame |
 | Original, first after cut | film frame that begins a shot |
 | Interpolated | intermediate frame |
-| Held before cut | last film frame of a shot, stands until the cut because no motion of the shot is known, or because it moved very fast |
+| Held before cut | last film frame of a shot, stands until the cut because no motion of the shot is known, or in a very fast scene at a relative strength of 0 |
 | Continued before cut | the same, moved on: the usual case at a cut |
 | Held, abrupt change | film frame before an abrupt change within a shot: lightning, a new pose in drawn animation, something large passing close to the camera |
 | Black, early at cut | the black picture after a cut, before its time |
@@ -229,21 +231,21 @@ works and the engines have fixed sizes (same speed and quality as with one model
 23 Dec 2026).
 
 The engine size is the network size (source size × resolution) rounded up to a multiple of 16, with
-the height filled up to 16:9 (black). At the default, UHD and FHD use 960x544, for every video from
+the height filled up to 16:9 (black). At the default, UHD and FHD use 848x480, for every video from
 16:9 to the widest, so videos with cropped black bars need no engines of their own; they take the
 GPU time of 16:9. Against engines of the exact size, the bottom twelfth of the picture lost 0.06 dB
 on average at 2.40:1 and 0.18 dB at 2.76:1 (71 frame pairs, middle frame only, 23 Dec 2026). Known
 limit: on vertical camera moves the still black area disturbs the motion in the bottom rows
 (synthetic pans: 10 to 15 dB lower in the last 8 rows). The width is not filled up: with 4:3 the
 right edge got worse. 4:3 and DVD get their own engines, and so do DCI 4K (4096 pixels wide:
-1024x576) and, from the setting 0.375 on, 1280x720 (the network is at most as wide as the video).
+896x512) and, from the setting 0.375 on, 1280x720 (the network is at most as wide as the video).
 
 Engines are built by TensorRT for RTX on the user's machine on the first use of a size (a few
 seconds). The types are fixed in the ONNX files: fp16, the flows and the warping in fp32. The GPU
 code is compiled when an engine is loaded for the first time and kept next to it (`.engine.cache`).
 Meanwhile the filter shows the source frames with
 a progress panel, and the property page shows the progress in its status.
-`filmfi_graphtest prebuild <setting> [<fast 0|1>] [<double FHD 0|1>]` builds them ahead for UHD and
+`filmfi_graphtest prebuild <setting> [<dual network 0|1>] [<double FHD 0|1>]` builds them ahead for UHD and
 FHD, 16:9 and wider. Engine file names carry the network size, the TensorRT version, the GPU and a
 stamp of the ONNX file, so a new TensorRT, GPU or model gets new engines. After a build, engines of
 earlier models are deleted from the cache (about 40 MB per size each). To compare two model folders
@@ -301,6 +303,7 @@ Diagnostic variables:
 | `FILMFI_TEST_FAIL_AFTER` | simulates a GPU error after n source frames |
 | `FILMFI_TEST_FAIL_LOAD` | makes the first n attempts to load the engines fail like too little video memory |
 | `FILMFI_TEST_FAIL_GRAIN` | set: the memory for the film grain cannot be had |
+| `FILMFI_TEST_FAIL_REPAIR` | set: the memory for the repair of torn objects cannot be had |
 | `FILMFI_TEST_FAIL_BLEND` | makes the first n even blends fail |
 | `FILMFI_TEST_FAIL_TEXTURE` | makes writing the n-th output texture from CUDA fail |
 | `FILMFI_TEST_FAIL_INPUT` | makes reading the n-th texture of the decoder into CUDA fail |
@@ -446,15 +449,31 @@ brightness: correlation in small windows after warping, weighted by their differ
   of the shot had a median motion of at least 2 % of the width, none of the last six was a jump and the pair fulfils the same limits (the differences compared with the pair before it, if
   that one is above the median), the shot simply goes on and the pair is interpolated. At real cuts between shots in similar light the warped
   difference grows to at least twice as much, or the motion begins only there.
+  In a shaky hand-held scene such pans begin and end within a few frames, so that the pairs before are no measure. There the two pictures themselves
+  decide (`PanMatch`): 80 samples wide and without broad differences in brightness, they are compared at every shift that leaves at least
+  45 % of the picture in both. A correlation of at least 0.7, and 0.2 more than at shifts 8 or more samples away, at a shift of at least 5 % of the width
+  means that only the camera has moved: neither a cut nor a jump. Below 5 % it does not count, as a subtitle stays in its place across a cut. Of about 560 cuts
+  in 42 excerpts none reached 0.66. It is only measured where the flow explains little (warp ratio above 0.6) and the median motion is at least 3 % of the width.
+  If the camera follows something, such as a plane in front of racing ground, the ground can change like at a cut, but the plane stays nearly where it
+  was. So before a cut or jump counts, such an object is looked for (`FilmCore::Followed`): windows of 9 x 9 samples with texture that the other frame shows
+  again, shifted by 2 to 22 steps of 1/960 of the width, and the number of them that share the same shift. At least 0.045 % of the picture is enough if the
+  light is the same (histogram correlation at least 0.95) and the median motion is at least 3 % of the width; then the pair is interpolated, even with a warp ratio above 0.9. What does not
+  move at all does not count, as subtitles and logos stay over a cut, nor does a shift at the limit or texture in one direction
+  only: a straight edge fits everywhere along another one (`kFollowCorner`). In 48 excerpts from 24 films, in which 60 pairs met the other limits, real cuts came to at most 0.03 %,
+  false ones that were found to 0.05 to 0.84 %. The search only runs before a cut. An object that is too blurred or too small is still missed.
   Something large and fast that passes close to the camera differs as much as a jump, but over several pairs. If the pair before was neither a cut
   nor a jump, both differences are below 1.75× those of that pair, the histogram correlation is at least 0.85 and the structure at least 0.3,
   it is a pair like any other. Real jumps in the same light grow to at least 6.7× (after warping).
   At a cut the last film frame of the shot moves on until the next one begins, with the motion of the
   pair before and the same strength; at the picture edges and behind moving objects that has to invent
   content. The same goes for every other pair without usable motion (veto, jump), also for up to three in a
-  row (`Interpolator::kMaxCarry`): each film frame moves on with the motion of the last interpolated pair. It
-  stands still if there is none in the shot, and at a cut out of very fast motion (as defined for the even blend below, also without
-  `FastBlend`; `Decision::fast_cut`): the flow is often wrong there, and moving on would distort the picture.
+  row (`Interpolator::kMaxCarry`): each film frame moves on with the motion of the last interpolated pair.
+  For this every point of the film frame takes its own motion along (`LaunchMoveOn`). To look the motion up from the middle of the pair,
+  as for the frames between two film frames, missed objects smaller than their way since then and tore them. Where several points arrive,
+  those whose motion differs most from the median win (objects in front of the background); where none arrives, the motion comes from
+  around, mostly the background's. The black bars stand still. An object much smaller than half of its motion can still be missed. The film
+  frame stands still if there is no motion in the shot yet. After very fast motion the flow is often wrong and parts of the picture can be
+  distorted, but for one or two output frames that disturbs less than the stop before the cut.
   A flash can pass for a cut into the flash and be followed by another pair without usable motion. Then the
   frame before the flash is compared with the one after it (`AnchorAcross`, by 0.065 as above; 368 detected cuts
   in 29 excerpts: of the six followed by such a pair two reached it, a flash and smoke within one shot; the
@@ -489,7 +508,7 @@ brightness: correlation in small windows after warping, weighted by their differ
   counts for the first 24 frames.
 - **With a little motion** (slider "Relative strength", `BlendMotion` times the strength, 0 = off): the film frames do not stand still, but
   the pairs are shown like those of every other scene, only with this strength s. Where the next pair has no usable motion (flash
-  or jump, veto), the last film frame moves on at this speed, as after interpolated pairs; before a cut it stands still. The frames get the soft
+  or jump, veto), the last film frame moves on at this speed, as after interpolated pairs, also before a cut. The frames get the soft
   edges. Not with the strength off. Only at ratios that are not whole and below twice the film's rate (30 → 50) `Spacing` cannot give an
   even rhythm. There both film frames move and the blend covers the rest: at the phase p the earlier frame is shown at s · p and the
   later one at 1 − s · (1 − p), with the weights of the even blend.
@@ -515,20 +534,12 @@ brightness: correlation in small windows after warping, weighted by their differ
 - `src/policy.cpp` is a line-by-line port of `python/filmvfi/policy.py`; `filmfi_policy_test`
   checks that both decide every generated pair the same way.
 
-### Motion-adaptive network resolution
+### Fast motion
 
-IFRNet searches motion over a limited range in network pixels. At a high network resolution very
-fast motion spans many network pixels and is partly missed, which leaves smears and wavy contours.
-With "Reduced network resolution" on, the core therefore holds two network sets: the set resolution
-and a small one, 480 pixels wide
-(0.125 of UHD, 0.25 of FHD), if the set one is larger. Every frame is encoded at both; the flow
-network runs per pair at the size `ResolutionSwitch` chooses (`src/policy.h`, port of `AdaptiveVFI`
-in `python/filmvfi/realtime.py`): to 0.125 when the motion's 95th percentile exceeds 2.5 % of the
-width and the median motion is at least 0.2 × that percentile (most of the picture moves); back
-after 3 pairs in a row below 1.8 %, and after a cut. The pair that triggers the switch is analysed a
-second time at 0.125 (one more run of the small flow network), so the first pair of a fast motion,
-often the first after a cut, is already clean. Thin objects standing still in front of racing
-terrain keep the set resolution, because the small network breaks them up.
+IFRNet searches motion over a limited range in network pixels. Very fast motion is partly missed, which leaves smears and wavy contours.
+`FastMotionSwitch` (`src/policy.h`) finds such pairs: on when the motion's 95th percentile exceeds 2.5 % of the
+width and the median motion is at least 0.2 × that percentile (most of the picture moves); off
+after 3 pairs in a row below 1.8 %, and after a cut. The pair that exceeds the limit counts itself, as it is often the first after a cut.
 
 Pairs of very fast motion get soft edges (`LaunchWarpYuv`, `SoftEdges::All`): where two motions meet, for
 example around an object the camera follows, the picture would jump from one motion to the other
@@ -538,7 +549,7 @@ masks at several places around it. Wrong shapes stay, but without hard contours.
 The places reach a share of the picture's width, so that the edges look the same at every network
 resolution and video size: 0.21 % (8 pixels in 4K) where the motion is even, up to 0.42 % (16 pixels)
 where it jumps (range of the flows within 0.42 % around the pixel, from 0.5 to 3 % of the width). They
-reach at least 2 network pixels, which with the small network (480 wide) is 0.42 % everywhere. Nine places do up to
+reach at least 2 network pixels, which with the small network of "Dual network" (240 wide) is 0.83 % everywhere. Nine places do up to
 1.25 times the smallest reach; beyond that, luma takes 25, because nine would show as fine multiple edges.
 
 So many places cost much, and in most of the picture they change nothing. `LaunchSoftFlowMask` therefore
@@ -547,19 +558,74 @@ single place with their mean flow and mask. Only where the two differ by more th
 and one network pixel around that, all places are used; the rest takes the single place. Compared with all places
 everywhere, the picture stays the same but for a few code values, and keeps a little more grain.
 
-The soft edges do not need the small network: with `AdaptiveResolution` off the same rule
-(`ResolutionSwitch`) still picks the pairs, but they keep the set network.
-
 A fast object in front of a calm picture (95th percentile above 2.5 % of the width, but the median below 0.2 × that) is no very
-fast motion by that rule, yet two motions meet around it. A second `ResolutionSwitch` without the condition on the median picks
+fast motion by that rule, yet two motions meet around it. A second `FastMotionSwitch` without the condition on the median picks
 these pairs, with the same thresholds, and they get the soft edges only at the borders (`SoftEdges::Borders`): the result is mixed
 with the picture without soft edges, weighted by the range of the flows within 0.42 % of the width (0 at 0.3 % of the width, 1 from
 1.2 % on, averaged over 5 × 5 network pixels). The calm rest is exactly the picture without soft edges. The pair log says
 `soft` or `soft borders`.
 
+### Dual network: repair of torn objects
+
+With `RepairObjects` the core also holds a second, smaller network set, if the set one is larger, and uses both for the same pair (`FilmCore::Repair`), for pairs that get soft edges, all or at the borders (see
+above), but not for cuts, jumps and pairs without usable motion. The pair keeps the flows of the set network and gets those of the
+small one as well, with a weight map (`LaunchRepairMask`), all on the GPU and about 480 samples wide. The small network is 240 pixels
+wide (`kSecondNetworkRes`, 0.0625 of UHD), as it only has to find single objects, and encodes only the frames of pairs that need it. The steps:
+
+1. Per sample at t = 0.5: the picture of each network, the difference of the two warped frames (its error) and the speed.
+2. Areas where the two pictures differ by more than 0.012 (picture 0 to 1), small gaps closed, are split into connected ones. Below 0.03 % of
+   the picture they are left out.
+3. An area is taken as a whole if the mean error of the small network is below 0.87 × that of the set one, and that is above 0.03. For
+   areas from 3 % of the picture it only has to be lower: torn large objects catch the eye most, and a mean over many samples is more
+   reliable. Where more than half of such an area was repaired in the pair before, up to 1.2 × is enough: the error hardly shows wavy
+   lines, and the repair would drop out for single pairs. To judge them in parts instead breaks the objects where the parts meet. Holes up to 0.3 % of the picture are filled.
+4. Objects that the camera follows stay with the set network. Sure are places where its error, averaged over a few samples, is below half
+   that of the small one and its motion slower than 0.35 × the median speed of the areas taken. From there the object is extended to
+   everything connected that is as slow and matches no worse, so that tips and edges stay whole too. This holds for objects smaller than
+   a quarter of the areas taken; larger ones are a calm background in front of which something passes, and of them only the sure places
+   (widened by four samples) are left out. Something small may be missing in the picture of the small network altogether, and the
+   background there in its place matches well. So these places are sure as well: the set network matches them well (error below a quarter
+   of the difference of the pictures), they are as slow, and in both frames they are darker or brighter by 0.04 than what is on two
+   opposite sides of them, six samples away. Areas of them from 0.01 % of the picture count.
+5. The map is widened by two samples and the held objects by three, and both are blurred.
+
+For other times than 0.5 the map moves along with both motions, the larger value counts. The held objects move with their own motion and
+take precedence (`LaunchMoveRepair`). The warp kernels then render
+the frame twice: with the set flows except where the weight is 1, and with the small ones only where it is above 0, mixed over the first.
+
+The small network runs on a CUDA stream of its own, at the same time as the large one if the pair before was fast already (`StartRepair`).
+If the engines or buffers of the small network do not fit into the video memory, nothing is repaired and the log says so. The pair log
+shows `repaired` with the share of the picture. There is no counterpart in the Python reference; `filmfi_core_test` checks it with made-up
+pictures.
+
+### Whip pans
+
+In a whip pan the picture moves by 10 to 45 % of its width between two film frames, several times what the network can follow. If the shift of the
+whole picture is known (`PanMatch`, at least 0.7, see [Decisions per pair](#decisions-per-pair)), both network inputs are moved towards each other by half
+of it first (`FilmCore::Align`), and the network only has to find the rest. Then the shift is added to the flows.
+
+- **Strips at the edges** are only in one of the two frames. There the flow goes on as at the edge of the shared part, and the mask goes over to the frame that
+  shows the strip, softly within 2 % of the width (`LaunchPanMask`). Corners that neither frame shows are mirrored.
+- **Statistics** of such a pair only count the shared part.
+- **Black bars** stay out of it: the shift applies inside the picture only.
+- **Something the camera follows** in front of a moving background would be torn, as only the background matches the shift. So the alignment is kept only if it leaves at most 75 %
+  of the warped difference (`kAlignGain`): 17 pans came to at most 60 %, two scenes with a followed object to 98 and 102 %.
+  A small object hardly shows in that, but it lowers the structure of the aligned pair: 0.29 to 0.53 in 27 pairs with two small followed objects, 0.58 to 0.94 in 83 of 84 pairs
+  of whip pans. So at least 0.57 is needed (`kAlignStructure`), or 0.45 from a shift of 20 % of the width on, where the plain flow is no use either. Something tiny shows in
+  neither, but vanishes from the interpolated frames, because both aligned frames show the background in its place. So it is looked for (`PairHeldKernel`): samples that match
+  almost without a shift, while the aligned frames differ by half the pan's shift to either side, where one of them shows the object. Two missiles that fill 0.3 % of the
+  picture came to 0.0007 and 0.0019 of all samples, 84 pairs of whip pans to at most 0.0004 (`kAlignHeld` 0.0005). After
+  a refusal the next 48 pairs of the shot are not aligned at all below that shift (`kAlignWait`), or the object would flicker between both results, and each refusal costs two more runs of the network.
+- **Cost:** the first pair of a pan runs through the network twice. After that the shift is looked for first, and each pair runs once, plus the features of
+  both moved inputs. That search reaches further: 30 % of the picture in both frames are enough (`kPanOverlap`), and a smaller lead over other shifts, as long as
+  the shift stays within 25 % of the width of the last one. A fast pan at an angle leaves only a third. Without a pan before, two of the 560 cuts would pass that way.
+  Such a pair gets neither the camera-motion fit nor the repair of torn objects.
+
+The pair log shows `aligned from <warped difference before>` or `aligned at once`. `core_test` checks it with a made-up picture that moves by a quarter of its width.
+
 ### Camera-motion fit
 
-At reduced network resolution the flow is noisy by a few tenths of a pixel, so fine rigid detail
+The network works on a reduced picture, so its flow is noisy by a few tenths of a pixel, so fine rigid detail
 can wobble on slow pans. Per pair (not at cuts) a quadratic motion field (pan, zoom, rotation,
 perspective) is fitted to the network's motion with robust weights and refined on the luma
 difference at t = 0.5. It replaces the network's flow where its luma error is not larger and it

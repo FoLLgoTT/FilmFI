@@ -31,8 +31,8 @@ interpolation whose strength could be set freely. FilmFI closes that gap.
   known motion goes on instead of a smeared frame.
 - **Stable pans:** FilmFI finds the motion of the camera and lets the background follow it exactly, so that slow pans stay steady
   (see [Stable pans](#stable-pans)).
-- **Fast scenes** are treated on their own: the borders of moving objects are softened, and interpolation can be reduced
-  down to showing only film frames (see [Fast scenes](#optimisation-for-fast-scenes)).
+- **Fast scenes** are treated on their own: the borders of moving objects are softened, torn objects can be replaced with the help of a second
+  network, and interpolation can be reduced down to showing only film frames (see [Fast scenes](#optimisation-for-fast-scenes)).
 - **Film grain stays in place:** grain is detected and separated from the picture, so that it neither moves along with
   the objects nor gets weaker in the intermediate frames (see [Film grain](#film-grain)).
 - **Cuts and flashes:** cuts are detected and never blended, and lightning is not taken for a cut
@@ -51,7 +51,7 @@ interpolation whose strength could be set freely. FilmFI closes that gap.
   cards such as the GTX 10 series do not work; FilmFI then shows the reason in the picture for the
   first 15 seconds and repeats the film frames. 4K needs a strong GPU, and
   the renderer needs GPU time as well. 1080p uses the same network as 4K by default. If playback is
-  not smooth, set a smaller network resolution or switch off "Detect film grain".
+  not smooth, set a smaller network resolution, or switch off "Dual network" or "Detect film grain".
 - Interpolated formats: P010 and P016 (10-bit, HDR), NV12 (8-bit). Other formats pass through
   with repeated frames.
 
@@ -192,12 +192,15 @@ recognises such scenes by the measured motion and has three settings against it:
 | Setting | What it does | Price |
 |---|---|---|
 | [Soften motion borders](#soften-motion-borders) | softens the borders between two motions | a little less sharpness there, a little GPU time |
-| [Reduced interpolation](#reduced-interpolation) | shows film frames instead of interpolated ones, or interpolates only partly | more judder in these scenes |
-| [Reduced network resolution](#reduced-network-resolution) (not recommended, off by default) | searches the motion at a lower network resolution, which finds large movements more reliably | parts of objects flicker visibly more |
+| [Dual network](#dual-network) | takes objects that move too far for the network from a second, smaller one | clearly more GPU time in fast scenes |
+| [Reduced interpolation](#reduced-interpolation) (off by default) | shows film frames instead of interpolated ones, or interpolates only partly | more judder in these scenes |
+
+Whip pans need no setting: when the whole picture shifts by more than the network can follow, FilmFI moves both film frames towards each other first,
+so that only a small rest is left to find.
 
 All other scenes stay as they are. "Reduced interpolation" steps in only where most of the picture moves very fast, from about 3% of
-the picture's width per film frame at the start of a shot, or 5% within one. The other two begin a little earlier, and "Soften
-motion borders" also works when only a part of the picture moves fast, such as a person running past in front of a calm background.
+the picture's width per film frame at the start of a shot, or 5% within one. The others begin a little earlier, and "Soften
+motion borders" and "Dual network" also work when only a part of the picture moves fast, such as a person running past in front of a calm background.
 
 To see where FilmFI takes a scene as very fast, switch on "Show OSD" on the property page: most
 frames are then named "fast scene". The exact rules are in the [technical notes](filter/README.md#decisions-per-pair).
@@ -212,10 +215,29 @@ as the mean of several places around it. The mistake stays, but with soft edges 
 one motion keep their sharpness. When a fast object passes in front of a calm background, only its border is softened, and the
 background stays exactly as it is.
 
+### Dual network
+
+<p align="center"><img src="docs/dual-network.svg" alt="Dual network: the set network keeps a thin fence whole but tears a motorbike that races past; the small network shows the whole motorbike but breaks up the fence; the interpolated frame takes the fence from the set network and the motorbike from the small one" width="860"></p>
+
+The network finds motion only over a limited distance, counted in its own pixels. An object that moves further between two film
+frames, such as a motorbike racing past, is torn into pieces or half transparent in the interpolated frames. A smaller network sees the same
+picture with fewer pixels and so finds larger movements, but it breaks up thin and small details.
+
+With this setting both look at fast scenes. The set network stays the basis. Only where the two results differ and the smaller one
+matches both film frames clearly better (for large areas, better at all is enough, or about as good if the area came from it just before), FilmFI takes its result, always for a whole connected area, so that no object is put
+together from both. Objects that the camera follows, such as an aircraft in front of racing ground, stay with the set network.
+
+It does not help everywhere: where both networks fail, for example with something that fills half of the picture, turns
+quickly or leaves the picture, the mistakes stay.
+
+The second network costs clearly more GPU time in fast scenes, and some video memory, but is **on by default**. If playback is not
+smooth there, switch it off or choose the next smaller [network resolution](#settings). "Show OSD" shows how much of the picture comes from the second network, for
+example "Dual net: active, 12 % of the picture".
+
 ### Reduced interpolation
 
-What is not interpolated cannot have interpolation errors. Two sliders set how much is interpolated in very fast scenes. By
-default about half of the output frames are interpolated there, and the others are untouched film frames. The interpolated ones
+What is not interpolated cannot have interpolation errors. This setting is **off by default**. With it, two sliders set how much is interpolated in
+very fast scenes. At their defaults about half of the output frames are interpolated there, and the others are untouched film frames. The interpolated ones
 move as strongly as in all other scenes, at ratios such as 24 to 60 Hz up to a limit (see below).
 
 With the relative strength at Off, FilmFI shows only film frames, each for the same time:
@@ -251,15 +273,6 @@ all scenes:
 
 With a strength of 60%, a relative strength of 50% gives 30%; the property page shows the result in brackets, during playback also with
 the limit.
-
-### Reduced network resolution
-
-**Not recommended, and off by default:** parts of objects flicker visibly more, because the small network often
-breaks up thin and small details.
-
-The network finds motion only over a limited distance, counted in its own pixels. At a high network resolution very fast
-motion can be longer than that, which leaves smears. With this setting FilmFI uses a smaller network for fast pairs, 480 pixels
-wide, and returns to the set one when the motion gets slower. If the set network is already that small, the setting changes nothing.
 
 ## Stable pans
 
@@ -319,8 +332,8 @@ shot begins exactly on time with its first film frame.
 
 - The same goes for flashes: over up to three film frames in a row, each one moves on with the last known motion.
 - If no motion of the shot is known yet, for example right after another cut, the last film frame is repeated.
-- In [very fast scenes](#optimisation-for-fast-scenes) the last film frame before a cut is repeated as well. The motion found there
-  is often inaccurate, and moving the frame on would distort it.
+- In [very fast scenes](#optimisation-for-fast-scenes) the last film frame moves on at the relative strength. The motion found there is
+  often inaccurate, so parts of the picture can be distorted for a moment.
 - Before a cut to black, the black picture begins up to one film frame early. That is not visible; a
   picture standing still is.
 
@@ -399,12 +412,12 @@ details are in [filter/README.md](filter/README.md#display-clock).
 
 ## How it works
 
-<p align="center"><img src="docs/processing.svg" alt="Processing: every film frame goes into the GPU core and is converted and encoded; every pair gets a motion field, statistics and a camera-motion fit; every output frame is a warped and blended frame, a film frame moved on with the last motion, or a film frame; in fast scenes only some of the frames are interpolated" width="860"></p>
+<p align="center"><img src="docs/processing.svg" alt="Processing: every film frame goes into the GPU core and is converted and encoded; every pair gets a motion field, statistics and a camera-motion fit; every output frame is a warped and blended frame, a film frame moved on with the last motion, or a film frame; in fast scenes, if switched on, only some of the frames are interpolated" width="860"></p>
 
 For every pair of film frames FilmFI:
 
 1. takes both frames into the GPU core, as textures from the decoder (D3D11 native) or through memory, and
-   converts them to the network's input size (by default 960 pixels wide);
+   converts them to the network's input size (by default 840 pixels wide);
 2. runs IFRNet-L through TensorRT for RTX once, at the middle of the pair, giving a motion field and a
    blend mask; the frames at other times reuse it;
 3. computes pair statistics (motion, match error, picture change) that detect cuts
@@ -413,7 +426,7 @@ For every pair of film frames FilmFI:
    the base rate give, and blends them, at full resolution, in the source's colour format. At a cut, a flash or where
    the motion is unclear, it moves the earlier film frame on with the last known motion instead
    (see [Cuts and flashes](#cuts-and-flashes)). In fast scenes the borders of moving objects are softened, and
-   by default only about half of the frames are interpolated; the others are film frames
+   torn objects come from a second, smaller network. On request only some of the frames are interpolated there; the others are film frames
    (see [Fast scenes](#optimisation-for-fast-scenes)).
 
 The output rate is the display's refresh rate, divided down to the set maximum (60 fps by
@@ -450,16 +463,16 @@ Open the filter's property page in the player (MPC-HC: Play → Filters → Film
 |---|---|
 | Strength | Off (film frames, evenly blended), Minimum (0%), Low (40%), Medium (65%), High (80%), Maximum (100%, default). See [why these levels](#the-levels-of-the-strength). [Keys](#keys-in-the-player) change it during playback |
 | Base rate | Film rate (default), Half output rate: how the frames are placed where the output rate is no whole multiple of the film rate, such as 24 to 60 (see [24 fps to 60 Hz](#24-fps-to-60-hz)) |
-| Network resolution | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25 (default), 0.21875, 0.1875: network size relative to the format, UHD or FHD (videos up to 1920x1080 count as FHD, larger ones as UHD). Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
-| Double the network size for FHD and smaller | on (default): the same network as for UHD, at 0.25 960 pixels wide / off: half of that, less GPU load |
+| Network resolution | 0.5, 0.4375, 0.375, 0.3125, 0.28125, 0.25, 0.21875 (default), 0.1875: network size relative to the format, UHD or FHD (videos up to 1920x1080 count as FHD, larger ones as UHD). Higher keeps thin objects in front of fast motion intact but costs far more GPU time |
+| Double the network size for FHD and smaller | on (default): the same network as for UHD, at 0.21875 840 pixels wide / off: half of that, less GPU load |
 | Maximum output rate | 60 (default), 120 or 144 fps |
 | Stable pans | on (default) / off. Lets the background follow the motion of the camera exactly (see [there](#stable-pans)) |
 | Detect film grain | on (default) / off. Keeps film grain in place (see [Film grain](#film-grain)); costs a little GPU time |
-| Fast scenes: Soften motion borders | on (default) / off. Works with and without "Reduced network resolution" (see [there](#soften-motion-borders)) |
-| Fast scenes: Reduced interpolation | on (default) / off (see [there](#reduced-interpolation)) |
+| Fast scenes: Soften motion borders | on (default) / off (see [there](#soften-motion-borders)) |
+| Fast scenes: Dual network | on (default) / off. Needs a second network in fast scenes, so clearly more GPU time there (see [there](#dual-network)) |
+| Fast scenes: Reduced interpolation | off (default) / on (see [there](#reduced-interpolation)) |
 | … Interpolated frames | how many of the output frames are interpolated in very fast scenes, for example 2 or 4 of 5 from 24 fps to 60 Hz. The default is about the middle, here 2 of 5. Disabled without a video, where there is only one level, and with the relative strength at Off |
 | … Relative strength | Off, 10% to 100% (default) of the strength at the top: how far these frames move |
-| Fast scenes: Reduced network resolution | off (default) / on: not recommended, parts of objects flicker visibly more (see [there](#reduced-network-resolution)) |
 | D3D11 native: input, output | on (default) / off, each: decoded frames come from LAV Video, and finished frames go to madVR, as textures on the GPU instead of through memory, which costs less time per frame. The input needs LAV's hardware decoder "D3D11" with the device "Automatic (Native)". Where the other side does not support it, the frames go through memory. Counts from the next video on |
 | Debugging | show OSD: what every output frame is, drawn into the picture (also Ctrl+J in the player), colour events: cuts, flashes and jumps, unclear motion and very fast scenes; both off by default (see [Cuts and flashes](#cuts-and-flashes)) |
 | Log file | `%LOCALAPPDATA%\FilmFI\filmfi.log`, optionally with every frame pair |

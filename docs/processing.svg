@@ -41,7 +41,7 @@
 <path class="a" d="M276 317H309" marker-end="url(#h)"/>
 <path class="a" d="M548 317H581" marker-end="url(#h)"/>
 <path class="a" d="M430.0 346V378H158.0V349" marker-end="url(#h)"/>
-<text class="s" x="294.0" y="396" text-anchor="middle">option, off by default: very fast motion once more at low network resolution</text>
+<text class="s" x="294.0" y="396" text-anchor="middle">fast scenes also through a second, smaller network (can be switched off)</text>
 <rect class="g" x="20" y="440" width="820" height="327" rx="12"/>
 <text class="l" x="40" y="465" text-anchor="start">For every output frame</text>
 <rect class="b" x="252" y="480" width="356" height="58" rx="8"/>

@@ -4,7 +4,7 @@ Generates sequences of pair statistics that exercise every branch (all cut rules
 and large motion) and writes them with the expected decisions per mode as plain text:
 
   <mode> <lookahead> <pairs>                 (mode: off, 1-5, custom:<strength>; "+fast": blend on fast motion)
-  <raw_err> <warp_err> <warp_ratio> <hist_corr> <structure> <anchor> <black_b> <motion_p50> <motion_p95> <cut> <level> <strength> <reason> <black>
+  <raw_err> <warp_err> <warp_ratio> <hist_corr> <structure> <anchor> <pan> <black_b> <motion_p50> <motion_p95> <cut> <level> <strength> <reason> <black>
   ...
 
 Usage: python python/export_policy_ref.py [--out build/policy_ref.txt] [--pairs 3000] [--seed 1]
@@ -94,6 +94,9 @@ def scenes(n: int, rng: random.Random):
                 st.motion_p95, st.motion_p50 = 0.1, 0.02 + rng.random() * 0.05
             out.append(st)
     out = out[:n]
+    pans = random.Random(7)   # of its own, so that the other statistics stay the same
+    for st in out:
+        st.pan = pans.random() if st.anchor >= 0 and pans.random() < 0.3 else -1.0
     det = CutDetector()
     for st in out:
         st.cut = det.push(st)
@@ -123,7 +126,7 @@ def main():
                 name = (f"custom:{custom}" if mode == "custom" else mode) + ("+fast" if fast else "")
                 f.write(f"{name} {lookahead} {len(stats)}\n")
                 for st, d in zip(stats, pol.decisions):
-                    f.write(f"{st.raw_err!r} {st.warp_err!r} {st.warp_ratio!r} {st.hist_corr!r} {st.structure!r} {st.anchor!r} {st.black_b!r} {st.motion_p50!r} "
+                    f.write(f"{st.raw_err!r} {st.warp_err!r} {st.warp_ratio!r} {st.hist_corr!r} {st.structure!r} {st.anchor!r} {st.pan!r} {st.black_b!r} {st.motion_p50!r} "
                             f"{st.motion_p95!r} {int(st.cut)} {d.level!r} {d.strength!r} {d.reason} {int(d.black)}\n")
     print(f"{a.out}: {len(runs) * 2} runs of {len(stats)} pairs")
 

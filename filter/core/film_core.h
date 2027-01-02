@@ -9,9 +9,8 @@
 // Frame slots hold the YUV frames (as many as the look-ahead needs); the network input and the
 // encoder features are only kept for the last kNetSlots prepared frames, enough to analyse the
 // newest pair. Pair slots hold flows + mask per analysed pair.
-// Optionally a second, smaller network set (fast_res, "level 1"): Prepare then encodes every frame
-// at both resolutions, and Analyze takes the level per pair (motion-adaptive network resolution:
-// very fast motion is matched better at a low resolution). All later steps of a pair use its level.
+// Optionally a second, smaller network set (second_res, "level 1"), which finds larger motion. Its encoder only runs for the
+// frames that need it. Repair adds its flows to a pair, for the objects that the set network (level 0) tears.
 // Upload, Prepare, Analyze and CameraFit run on the analysis stream; Synthesize and the
 // downloads on a second, higher-priority render stream, so the network for the next frame can run
 // while the frames of the current pair are rendered and copied out. Events order the two streams:
@@ -44,7 +43,7 @@ struct CoreConfig {
     Matrix matrix = Matrix::BT2020;
     std::string enc_onnx;         // IFRNet encoder (ONNX, any size)
     std::string flow_onnx;        // IFRNet decoder returning flows + mask (ONNX, any size)
-    double fast_res = 0;          // second network resolution (level 1), smaller than res; 0: none
+    double second_res = 0;        // second network resolution (level 1), smaller than res; 0: none. Goes on without it if it cannot be loaded
     std::string engine_dir;       // cache for the engines built on this machine
     BuildOptions build;
     int slots = 3;                // source frames held on the GPU
@@ -88,6 +87,11 @@ struct PairStats {
                             // brightness and contrast (1 = only the light changed); -1: unknown, nearly all is flat
     double anchor = -1;     // the same picture, changed abruptly but only moved as a whole? See Anchor(). Only
                             // measured where a cut is possible (kAnchor...), otherwise -1
+    double pan = -1;        // the same picture, only moved far by the camera? See PanMatch(). Only measured where the flow explains
+                            // little and there is an anchor, otherwise -1
+    bool followed = false;  // set by the cut decision (CutDetector::Push): no cut, as the camera follows something that both frames show
+    double held = 0;        // after Align: share of the picture that shows something the camera follows, which the alignment loses
+    double pan_x = 0, pan_y = 0;  // that shift, as a share of the width: b(p) = a(p + shift). 0 without pan
     double black_b = 0;     // share of b in the darkest histogram bin (1 = black picture)
     double motion_p50 = 0;  // median motion per source frame, fraction of the image width
     double motion_p95 = 0;  // 95th percentile of the motion
@@ -98,6 +102,14 @@ struct PairStats {
 // motion when lightning changes the light. Black bars are left out. The upper 60 % of the picture have to confirm the
 // match (at most 1.6 times their own value): subtitles in the picture stay across a cut. -1: too little picture.
 double Anchor(const float* a, const float* b, int width, int rows);
+// How well the two frames match at their best shift: a whip pan moves the picture further between two frames than the network can
+// follow. Correlation of the overlap, 80 samples wide and without differences in brightness broader than about 6 samples, for every shift
+// that leaves at least 45 % of the picture in both; at most 3.5 times its distance to the best one at least 8 samples away. 0 if
+// the best shift is below kPanLeast of the width (a subtitle that stays across a cut). -1: too little picture.
+// shift_x, shift_y: where b(p) = a(p + shift), as a share of the width.
+// overlap, lead: the 45 % and the 3.5 times.
+double PanMatch(const float* a, const float* b, int width, int rows, double* shift_x = nullptr, double* shift_y = nullptr, double overlap = 0.45, double lead = 3.5);
+constexpr double kPanLeast = 0.05, kPanRatio = 0.6, kPanMotion = 0.03;
 // The same picture in other light: second frame = gain * first + offset at this size (correlation at least 0.93, the rest at
 // most 3 / 255, gain 0.6 to 1.67; samples up to 20 / 255 do not count), also in the upper 60 % alone (subtitles). A fade in strong noise (TV static) hides the structure
 // from the small windows, but not from this. Fades in six such logos: at least 0.96 and at most 2.4 / 255; cuts at most 0.52,
@@ -144,7 +156,7 @@ public:
     void Init(const CoreConfig& cfg, const LogFn& log);
 
     const NetGeometry& geometry(int level = 0) const { return levels_[level].geo; }
-    bool has_fast() const { return levels_[1].active; }  // level 1 loaded
+    bool has_second() const { return levels_[1].active; }  // level 1 loaded
     // YCbCr matrix for the network input of the next Prepare calls.
     void SetMatrix(Matrix m) { coeffs_ = MatrixCoeffs(m); }
     cudaStream_t stream() const { return stream_; }  // analysis stream
@@ -158,12 +170,11 @@ public:
     void WaitUpload(int slot);
     // Waits until the analysis stream is done, also after an error.
     void Drain() noexcept;
-    // Network input + encoder features for the frame in the slot (at every loaded level).
+    // Network input + encoder features for the frame in the slot (level 0; level 1 follows when a pair needs it).
     void Prepare(int slot);
     // the flow network at t = 0.5 for frame slots (a, b) into a pair slot, plus the pair statistics. Both
-    // frames must be among the last kNetSlots prepared ones. level 1: the second network set.
-    void Analyze(int a, int b, int pair = 0, int level = 0);
-    int PairLevel(int pair) const { return pairs_.at(pair).level; }
+    // frames must be among the last kNetSlots prepared ones.
+    void Analyze(int a, int b, int pair = 0);
     // Like Analyze, but with given flows + mask (5 x ph x pw float32, host), for tests.
     void SetPairFlow(int a, int b, const float* host_fm05, int pair = 0);
     // Statistics of the pair (waits for its analysis).
@@ -180,6 +191,27 @@ public:
     void SetCameraParams(const CameraParams& p) { cfg_.camera = p; }
     // Result of the last CameraFit of the pair (waits for that fit).
     CameraInfo Camera(int pair = 0);
+    // pan, pan_x and pan_y of two prepared frames without their flows (waits for the analysis stream); overlap, lead: PanMatch.
+    PairStats FindPan(int a, int b, double overlap = 0.45, double lead = 3.5);
+    // Share of the picture (0..1) taken by something the camera follows: both prepared frames show it, shifted by at most 2.5 % of the
+    // width, and all of it moves alike. Waits for the GPU.
+    double Followed(int a, int b, double* shift_x = nullptr, double* shift_y = nullptr);
+    // Whip pan: finds the pair's flows with the network of level 0, both pictures moved towards each other first by half of
+    // the shift (PairStats::pan_x, pan_y), so that only the rest is left to the network. Then new statistics (Stats). Instead of Analyze or after it, while both
+    // frames are still among the last kNetSlots prepared ones; no CameraFit or Repair afterwards. false: too little video memory
+    // (AlignError), nothing has changed.
+    bool Align(int a, int b, int pair, double shift_x, double shift_y);
+    const std::string& AlignError() const { return align_error_; }  // empty: none
+    // Torn objects: where the smaller network matches the two frames clearly better, the pair's intermediate frames come from
+    // it (LaunchRepairMask). After Analyze and CameraFit, while both frames are still among the last
+    // kNetSlots prepared ones; needs has_second(). Without enough video memory nothing is repaired (RepairError).
+    void Repair(int pair);
+    // Starts the smaller network for a pair that Repair will probably be called for, before its Analyze: both networks then run
+    // at the same time, which is faster than one after the other. Harmless without a Repair.
+    void StartRepair(int a, int b, int pair);
+    double Repaired(int pair);  // share of the picture that comes from the smaller network (waits for it), 0 without Repair
+    const std::string& RepairError() const { return repair_error_; }  // empty: none
+    const float* repair_weight(int pair) const { return pairs_.at(pair).weight.get(); }  // tests
     // Intermediate frame at time t (0 < t < 1) of a pair into the output buffer. The pair's frame
     // slots must still hold its frames.
     // t > 1: the pair's motion continued past its second frame. With `later`, the frame slot `frame` is moved on
@@ -210,6 +242,7 @@ public:
     }
     const std::string& GrainError() const { return grain_error_; }  // empty: none
     bool test_fail_grain = false;  // tests: its memory cannot be had
+    bool test_fail_repair = false;  // likewise for Repair
     // Strength of the grain in the last pair rendered with SetGrain (standard deviation, picture 0..1), or -1.
     double GrainLevel();
     // Grain in the chroma where it was measured last in this shot (the stronger one of Cb and Cr; what it reaches in at least
@@ -255,7 +288,12 @@ private:
     struct Pair {
         DeviceBuffer<float> fm05;
         int a = -1, b = -1;
-        int level = 0;             // network set of fm05
+        bool aligned = false;      // by Align; area: its picture
+        PictureArea area;
+        bool repaired = false;     // the next two are in use
+        int second_a = -1, second_b = -1;  // frame slots of second05 if StartRepair has run
+        DeviceBuffer<float> second05;  // flows + mask of level 1
+        DeviceBuffer<float> weight;    // their weight at t = 0.5, RepairGeometry
     };
     struct Level {
         bool active = false;
@@ -265,10 +303,12 @@ private:
         int next_net = 0;
     };
     const NetSlot& Net(int slot, int level) const;
+    void PrepareLevel(int slot, int level);
+    bool HasNet(int slot, int level) const;
     void InitLevel(Level& lv, double res,
                    const BuildOptions& enc_build, const BuildOptions& flow_build, const LogFn& log);
     void BeginUpload(int slot);
-    void PairDone(int a, int b, int pair);
+    void PairDone(int a, int b, int pair, const PictureArea& common = {});  // common: LaunchPairStats
     void DownloadPlanes(const DevicePlane& py, const DevicePlane& puv, void* y, size_t y_pitch, void* uv, size_t uv_pitch);
 
     // Engine file of a model at network resolution res.
@@ -280,6 +320,9 @@ private:
     YuvCoeffs coeffs_{};
     cudaStream_t stream_ = nullptr;   // analysis
     cudaStream_t render_ = nullptr;   // synthesis and downloads
+    cudaStream_t second_ = nullptr;   // the networks of level 1
+    cudaEvent_t second_done_ = nullptr;  // the last work on it
+    bool RepairMemory();
     // Events (recorded on the analysis stream unless noted): frame slot uploaded; pair analysed or
     // camera-fitted (input of Synthesize); statistics and camera result copied to the host; render
     // stream done with its last download (recorded on the render stream).
@@ -289,9 +332,14 @@ private:
     std::vector<Pair> pairs_;
     DeviceBuffer<float> t_half_;   // the flow network's time input, 0.5
     DeviceBuffer<float> motion_, fm_t_;
-    DeviceBuffer<float> soft_fm_;  // LaunchSoftFlowMask
+    DeviceBuffer<float> soft_fm_;  // LaunchSoftFlowMask, before it LaunchMoveOn
+    DeviceBuffer<MoveOnStats> on_stats_;
+    int repair_last_ = -1;         // pair of the last Repair, -1 if its second frame is gone
     int motion_pair_ = -1;         // pair whose motion is in motion_
     DeviceBuffer<PairStatsRaw> stats_dev_;
+    DeviceBuffer<FollowRaw> follow_dev_;  // Followed
+    PinnedBuffer follow_host_;
+    PictureArea Area(const NetGeometry& g) const;  // the picture without black bars
     BarHistory bars_;
     DeviceBuffer<CamState> cam_dev_;
     DeviceBuffer<float> cam_scratch_;     // also of the pair statistics; both on stream_
@@ -321,6 +369,18 @@ private:
     cudaEvent_t grain_ready_ = nullptr;
     std::string grain_error_;      // its memory could not be had: left out until SetGrain changes something
     DevicePlane pic_y_[2], pic_uv_[2];  // the pair's frames without grain
+    // Align; the memory is taken at the first use. One network input, moved, later the flows; the features of both frames.
+    DeviceBuffer<float> align_net_;
+    DeviceBuffer<unsigned char> align_feat_[2];
+    std::string align_error_;
+    // Repair; the memory is taken at the first use.
+    RepairGeometry repair_geo_;
+    DeviceBuffer<float> repair_scratch_;
+    DeviceBuffer<RepairInfo> repair_dev_;
+    PinnedBuffer repair_host_;     // one RepairInfo per pair slot
+    std::vector<cudaEvent_t> repair_ready_;
+    DeviceBuffer<float> second_motion_, weight_t_;  // as motion_ (motion_pair_); weight at the time of the frame
+    std::string repair_error_;
     FrameDownload download_;
 };
 

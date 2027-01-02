@@ -90,7 +90,7 @@ Settings Settings::LoadStored() {
             if (std::fabs(r - 0.5) < 1e-6) r = 0.25;
             else if (std::fabs(r - 0.375) < 1e-6) r = 0.1875;
         }
-        if (std::fabs(r - kFastNetworkRes) < 1e-6) r = 0.1875;   // dialog choice until 21 Dec 2026
+        if (std::fabs(r - 0.125) < 1e-6) r = 0.1875;   // dialog choice until 21 Dec 2026
         s.network_res = ValidRes(r, s.network_res);
     }
     if (ReadString(key, L"MaxFps", &v)) {
@@ -102,8 +102,8 @@ Settings Settings::LoadStored() {
     }
     if (ReadDword(key, L"Log", &d)) s.log = d != 0;
     if (ReadDword(key, L"LogPairs", &d)) s.log_pairs = d != 0;
-    if (ReadDword(key, L"AdaptiveResolution", &d)) s.adaptive_res = d != 0;
     if (ReadDword(key, L"SoftEdges", &d)) s.soft_edges = d != 0;
+    if (ReadDword(key, L"RepairObjects", &d)) s.repair = d != 0;
     if (ReadDword(key, L"KeepGrain", &d)) s.keep_grain = d != 0;
     if (ReadString(key, L"BlendMotion", &v)) s.blend_motion = ValidRange(_wtof(v.c_str()), kBlendMotionMax, s.blend_motion);
     if (ReadString(key, L"BlendShares", &v)) s.blend_shares = RatioShares::Parse(v);
@@ -133,8 +133,8 @@ Settings Settings::Load() {
         if (f >= 24.0 && f <= 240.0) s.max_fps = f;
     }
     if (!Env(L"FILMFI_LOG_PAIRS").empty()) s.log_pairs = true;
-    if (std::wstring v = Env(L"FILMFI_ADAPTIVE_RES"); !v.empty()) s.adaptive_res = v != L"0";
     if (std::wstring v = Env(L"FILMFI_SOFT_EDGES"); !v.empty()) s.soft_edges = v != L"0";
+    if (std::wstring v = Env(L"FILMFI_REPAIR"); !v.empty()) s.repair = v != L"0";
     if (std::wstring v = Env(L"FILMFI_KEEP_GRAIN"); !v.empty()) s.keep_grain = v != L"0";
     if (std::wstring v = Env(L"FILMFI_BLEND_MOTION"); !v.empty()) s.blend_motion = ValidRange(_wtof(v.c_str()), kBlendMotionMax, s.blend_motion);
     if (std::wstring v = Env(L"FILMFI_BLEND_SHARE"); !v.empty()) s.blend_share_all = ValidRange(_wtof(v.c_str()), 1.0, 0.0);
@@ -166,11 +166,12 @@ bool Settings::Save() const {
     ok &= put_s(L"MaxFps", Format(max_fps));
     ok &= put_d(L"Log", log ? 1 : 0);
     ok &= put_d(L"LogPairs", log_pairs ? 1 : 0);
-    ok &= put_d(L"AdaptiveResolution", adaptive_res ? 1 : 0);
     ok &= put_d(L"SoftEdges", soft_edges ? 1 : 0);
+    ok &= put_d(L"RepairObjects", repair ? 1 : 0);
     ok &= put_d(L"KeepGrain", keep_grain ? 1 : 0);
     ok &= put_s(L"BlendMotion", Format(blend_motion));
     RegDeleteValueW(key, L"BlendMix");  // a test version had it
+    RegDeleteValueW(key, L"AdaptiveResolution");  // "Reduced network resolution" until 0.9.15
     ok &= put_s(L"BlendShares", blend_shares.Text());
     ok &= put_d(L"DoubleFhdNetwork", double_fhd ? 1 : 0);
     ok &= put_d(L"CameraFit", camera ? 1 : 0);

@@ -4,6 +4,7 @@
 #include "texture_writer.h"
 
 #include <cuda_runtime.h>
+#include <xmmintrin.h>
 
 #include <algorithm>
 #include <array>
@@ -58,11 +59,14 @@ YuvFrame FilmCore::Slot::frame() const {
 FilmCore::~FilmCore() {
     if (stream_) cudaStreamSynchronize(stream_);
     if (render_) cudaStreamSynchronize(render_);
-    for (auto* v : {&slot_ready_, &pair_ready_, &stats_ready_, &cam_ready_})
+    if (second_) cudaStreamSynchronize(second_);
+    for (auto* v : {&slot_ready_, &pair_ready_, &stats_ready_, &cam_ready_, &repair_ready_})
         for (cudaEvent_t e : *v)
             if (e) cudaEventDestroy(e);
     if (render_idle_) cudaEventDestroy(render_idle_);
     if (grain_ready_) cudaEventDestroy(grain_ready_);
+    if (second_done_) cudaEventDestroy(second_done_);
+    if (second_) cudaStreamDestroy(second_);
     if (render_) cudaStreamDestroy(render_);
     if (stream_) cudaStreamDestroy(stream_);
 }
@@ -123,6 +127,7 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
         cfg.slots < 2)
         throw CoreError("FilmCore: invalid configuration");
     FILMFI_CUDA(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    FILMFI_CUDA(cudaStreamCreateWithFlags(&second_, cudaStreamNonBlocking));
     int least = 0, greatest = 0;
     FILMFI_CUDA(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     FILMFI_CUDA(cudaStreamCreateWithPriority(&render_, cudaStreamNonBlocking, greatest));
@@ -136,16 +141,19 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
     events(pair_ready_, cfg.pairs, cudaEventDisableTiming);
     events(stats_ready_, cfg.pairs, host_wait);
     events(cam_ready_, cfg.pairs, host_wait);
+    events(repair_ready_, cfg.pairs, host_wait);
     FILMFI_CUDA(cudaEventCreateWithFlags(&render_idle_, cudaEventDisableTiming));
     FILMFI_CUDA(cudaEventRecord(render_idle_, render_));
+    FILMFI_CUDA(cudaEventCreateWithFlags(&second_done_, cudaEventDisableTiming));
+    FILMFI_CUDA(cudaEventRecord(second_done_, second_));
 
     // Build progress over the engines to build: the encoder takes about a third of the time of the
     // flow network; the second set scales with its network area.
-    const bool fast = cfg.fast_res > 0 && cfg.fast_res < cfg.res;
+    const bool fast = cfg.second_res > 0 && cfg.second_res < cfg.res;
     struct Job { const std::string* onnx; double res; double weight; bool build; };
-    const double fs = fast ? (cfg.fast_res / cfg.res) * (cfg.fast_res / cfg.res) : 0.0;
+    const double fs = fast ? (cfg.second_res / cfg.res) * (cfg.second_res / cfg.res) : 0.0;
     Job jobs[4] = {{&cfg.enc_onnx, cfg.res, 1.0, false}, {&cfg.flow_onnx, cfg.res, 3.0, false},
-                   {&cfg.enc_onnx, cfg.fast_res, fs, false}, {&cfg.flow_onnx, cfg.fast_res, 3.0 * fs, false}};
+                   {&cfg.enc_onnx, cfg.second_res, fs, false}, {&cfg.flow_onnx, cfg.second_res, 3.0 * fs, false}};
     double total = 0;
     for (int i = 0; i < (fast ? 4 : 2); ++i) {
         jobs[i].build = !std::filesystem::exists(PathFromUtf8(EnginePath(*jobs[i].onnx, jobs[i].res)));
@@ -165,14 +173,6 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
             builds[i].progress = [p = cfg.build.progress, lo, hi](double f) { p(lo + (hi - lo) * f); };
     }
     InitLevel(levels_[0], cfg.res, builds[0], builds[1], log);
-    if (fast) InitLevel(levels_[1], cfg.fast_res, builds[2], builds[3], log);
-    if (total > 0) {
-        try {
-            RemoveOldEngines(log);
-        } catch (const std::exception& e) {  // the engines are loaded: a failed clean-up must not stop them
-            if (log) log(std::string("old engines not removed: ") + e.what());
-        }
-    }
     const NetGeometry& geo = levels_[0].geo;
     const size_t plane = static_cast<size_t>(geo.pw) * geo.ph;   // level 0 is the larger one
 
@@ -194,8 +194,11 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
     motion_.Alloc(2 * plane);
     fm_t_.Alloc(5 * plane);
     soft_fm_.Alloc(12 * plane);
-    stats_dev_.Alloc(cfg.pairs);
-    stats_host_.Alloc(sizeof(PairStatsRaw) * cfg.pairs);
+    on_stats_.Alloc(1);
+    stats_dev_.Alloc(cfg.pairs + 1);  // and FindPan
+    stats_host_.Alloc(sizeof(PairStatsRaw) * (cfg.pairs + 1));
+    follow_dev_.Alloc(1);
+    follow_host_.Alloc(sizeof(FollowRaw));
     cam_dev_.Alloc(1);
     cam_scratch_.Alloc(CameraScratchFloats(geo));
     cam_mask_.Alloc(CameraMaskBytes(geo, cfg.camera));
@@ -207,6 +210,26 @@ void FilmCore::Init(const CoreConfig& cfg, const LogFn& log) {
         download_.Init(row * cfg.height + row * (cfg.height / 2));
     } catch (const std::exception& e) {  // only slower without it
         if (log) log(std::string("frames are copied without page-locked memory: ") + e.what());
+    }
+
+    // After everything that interpolation cannot do without: if the video memory runs out, it is this level that is missing.
+    if (fast) {
+        try {
+            InitLevel(levels_[1], cfg.second_res, builds[2], builds[3], log);
+        } catch (const CoreError& e) {
+            if (cfg.build.cancel && *cfg.build.cancel) throw;
+            std::destroy_at(&levels_[1]);  // frees what it already has
+            new (&levels_[1]) Level();
+            cudaGetLastError();
+            if (log) log(std::string("second network not loaded, dual network not used: ") + e.what());
+        }
+    }
+    if (total > 0) {
+        try {
+            RemoveOldEngines(log);
+        } catch (const std::exception& e) {  // the engines are loaded: a failed clean-up must not stop them
+            if (log) log(std::string("old engines not removed: ") + e.what());
+        }
     }
 
     // Engine I/O that never changes.
@@ -255,8 +278,13 @@ void FilmCore::BeginUpload(int slot) {
     for (Level& lv : levels_)
         for (NetSlot& n : lv.nets)
             if (n.frame == slot) n.frame = -1;
+    // So are flows of it that StartRepair found and no Repair took (a cut, for example).
+    for (Pair& p : pairs_)
+        if (p.second_a == slot || p.second_b == slot) p.second_a = p.second_b = -1;
+    if (repair_last_ >= 0 && pairs_[repair_last_].b == slot) repair_last_ = -1;  // no pair follows that one any more
     // The slot may still be read by an earlier render.
     FILMFI_CUDA(cudaStreamWaitEvent(stream_, render_idle_, 0));
+    FILMFI_CUDA(cudaStreamWaitEvent(stream_, second_done_, 0));
 }
 
 void FilmCore::UploadTexture(int slot, TextureReader& reader, ID3D11Texture2D* texture, unsigned slice) {
@@ -278,7 +306,10 @@ void FilmCore::Upload(int slot, const void* y, size_t y_pitch, const void* uv, s
 
 void FilmCore::WaitUpload(int slot) { FILMFI_CUDA(cudaEventSynchronize(slot_ready_.at(slot))); }
 
-void FilmCore::Drain() noexcept { cudaStreamSynchronize(stream_); }
+void FilmCore::Drain() noexcept {
+    cudaStreamSynchronize(stream_);
+    if (second_) cudaStreamSynchronize(second_);
+}
 
 bool PinHostMemory(void* p, size_t bytes) {
     if (cudaHostRegister(p, bytes, cudaHostRegisterDefault) == cudaSuccess) return true;
@@ -290,18 +321,26 @@ void UnpinHostMemory(void* p) {
     if (cudaHostUnregister(p) != cudaSuccess) cudaGetLastError();
 }
 
-void FilmCore::Prepare(int slot) {
-    Slot& s = slots_.at(slot);
-    for (Level& lv : levels_) {
-        if (!lv.active) continue;
-        NetSlot& n = lv.nets[lv.next_net];
-        lv.next_net = (lv.next_net + 1) % kNetSlots;
-        n.frame = slot;
-        LaunchYuvToNet(s.frame(), lv.geo, coeffs_, n.net.get(), stream_);
-        lv.enc.SetTensor("img", n.net.get());
-        lv.enc.SetTensor("out", n.feat.get());
-        lv.enc.Enqueue(stream_);
-    }
+void FilmCore::Prepare(int slot) { PrepareLevel(slot, 0); }
+
+void FilmCore::PrepareLevel(int slot, int level) {
+    Level& lv = levels_[level];
+    const cudaStream_t stream = level ? second_ : stream_;
+    if (level) FILMFI_CUDA(cudaStreamWaitEvent(second_, slot_ready_.at(slot), 0));
+    NetSlot& n = lv.nets[lv.next_net];
+    lv.next_net = (lv.next_net + 1) % kNetSlots;
+    n.frame = slot;
+    LaunchYuvToNet(slots_.at(slot).frame(), lv.geo, coeffs_, n.net.get(), stream);
+    lv.enc.SetTensor("img", n.net.get());
+    lv.enc.SetTensor("out", n.feat.get());
+    lv.enc.Enqueue(stream);
+    if (level) FILMFI_CUDA(cudaEventRecord(second_done_, second_));
+}
+
+bool FilmCore::HasNet(int slot, int level) const {
+    for (const NetSlot& n : levels_[level].nets)
+        if (n.frame == slot && slot >= 0) return true;
+    return false;
 }
 
 const FilmCore::NetSlot& FilmCore::Net(int slot, int level) const {
@@ -312,32 +351,28 @@ const FilmCore::NetSlot& FilmCore::Net(int slot, int level) const {
 
 const float* FilmCore::net_input(int slot, int level) const { return Net(slot, level).net.get(); }
 
-void FilmCore::PairDone(int a, int b, int pair) {
+void FilmCore::PairDone(int a, int b, int pair, const PictureArea& common) {
     Pair& p = pairs_[pair];
     p.a = a;
     p.b = b;
+    p.repaired = p.aligned = false;
     if (motion_pair_ == pair) motion_pair_ = -1;
     if (grain_pair_ == pair) grain_pair_ = -1;
     cam_done_[pair] = false;
-    LaunchPairStats(Net(a, p.level).net.get(), Net(b, p.level).net.get(), p.fm05.get(), levels_[p.level].geo,
-                    bars_.Get(levels_[p.level].geo), cam_scratch_.get(), stats_dev_.get() + pair, stream_);
+    LaunchPairStats(Net(a, 0).net.get(), Net(b, 0).net.get(), p.fm05.get(), levels_[0].geo,
+                    bars_.Get(levels_[0].geo), cam_scratch_.get(), stats_dev_.get() + pair, stream_, common);
     FILMFI_CUDA(cudaMemcpyAsync(static_cast<PairStatsRaw*>(stats_host_.get()) + pair, stats_dev_.get() + pair,
                                 sizeof(PairStatsRaw), cudaMemcpyDeviceToHost, stream_));
     FILMFI_CUDA(cudaEventRecord(stats_ready_[pair], stream_));
     FILMFI_CUDA(cudaEventRecord(pair_ready_[pair], stream_));
 }
 
-void FilmCore::Analyze(int a, int b, int pair, int level) {
-    if (level < 0 || level > 1 || !levels_[level].active) throw CoreError("FilmCore: network level not loaded");
-    Level& lv = levels_[level];
-    const NetSlot& na = Net(a, level);
-    const NetSlot& nb = Net(b, level);
-    Pair& p = pairs_.at(pair);
-    p.level = level;
-    lv.flow.SetTensor("f0", na.feat.get());
-    lv.flow.SetTensor("f1", nb.feat.get());
-    lv.flow.SetTensor("out", p.fm05.get());
-    lv.flow.Enqueue(stream_);
+void FilmCore::Analyze(int a, int b, int pair) {
+    TrtEngine& flow = levels_[0].flow;
+    flow.SetTensor("f0", Net(a, 0).feat.get());
+    flow.SetTensor("f1", Net(b, 0).feat.get());
+    flow.SetTensor("out", pairs_.at(pair).fm05.get());
+    flow.Enqueue(stream_);
     PairDone(a, b, pair);
 }
 
@@ -345,7 +380,6 @@ void FilmCore::SetPairFlow(int a, int b, const float* host_fm05, int pair) {
     if (a < 0 || b < 0 || a >= static_cast<int>(slots_.size()) || b >= static_cast<int>(slots_.size()))
         throw CoreError("FilmCore: invalid slot");
     Pair& p = pairs_.at(pair);
-    p.level = 0;
     FILMFI_CUDA(cudaMemcpyAsync(p.fm05.get(), host_fm05, p.fm05.bytes(), cudaMemcpyHostToDevice, stream_));
     PairDone(a, b, pair);
 }
@@ -355,7 +389,7 @@ PairStats FilmCore::Stats(int pair) {
         throw CoreError("FilmCore: no statistics for this pair");
     FILMFI_CUDA(cudaEventSynchronize(stats_ready_[pair]));
     const PairStatsRaw& raw = static_cast<const PairStatsRaw*>(stats_host_.get())[pair];
-    bars_.Push(raw, levels_[pairs_[pair].level].geo);
+    bars_.Push(raw, levels_[0].geo);
     return FinishPairStats(raw);
 }
 
@@ -366,10 +400,97 @@ double FilmCore::AnchorAcross(int first, int second) {
     return Anchor(raw[first].thumb[0], raw[second].thumb[1], kAnchorWidth, raw[second].thumb_rows);
 }
 
+PairStats FilmCore::FindPan(int a, int b, double overlap, double lead) {
+    const size_t own = pairs_.size();  // behind those of the pairs
+    PairStatsRaw* const host = static_cast<PairStatsRaw*>(stats_host_.get()) + own;
+    LaunchSmallLuma(Net(a, 0).net.get(), Net(b, 0).net.get(), levels_[0].geo, stats_dev_.get() + own, stream_);
+    FILMFI_CUDA(cudaMemcpyAsync(host, stats_dev_.get() + own, sizeof(PairStatsRaw), cudaMemcpyDeviceToHost, stream_));
+    FILMFI_CUDA(cudaStreamSynchronize(stream_));
+    PairStats st;
+    st.pan = PanMatch(host->thumb[0], host->thumb[1], kAnchorWidth, host->thumb_rows, &st.pan_x, &st.pan_y, overlap, lead);
+    return st;
+}
+
+PictureArea FilmCore::Area(const NetGeometry& g) const {
+    PictureArea area{0, g.nw, 0, g.nh};
+    // Black on all four sides is no bar, as in Bars (kernels.cu).
+    const BlackEdges e = bars_.Get(g);
+    if (e.left < kNoBars && (std::min(e.left, e.right) * 50 <= g.nw || std::min(e.top, e.bottom) * 50 <= g.nh))
+        area = {e.left, g.nw - e.right, e.top, g.nh - e.bottom};
+    return area;
+}
+
+double FilmCore::Followed(int a, int b, double* shift_x, double* shift_y) {
+    const NetGeometry& g = levels_[0].geo;
+    LaunchFollow(Net(a, 0).net.get(), Net(b, 0).net.get(), g, Area(g), cam_scratch_.get(), follow_dev_.get(), stream_);
+    FILMFI_CUDA(cudaMemcpyAsync(follow_host_.get(), follow_dev_.get(), sizeof(FollowRaw), cudaMemcpyDeviceToHost, stream_));
+    FILMFI_CUDA(cudaStreamSynchronize(stream_));
+    const FollowRaw& r = *static_cast<const FollowRaw*>(follow_host_.get());
+    unsigned int most = 0;  // of the same shift, give or take a step
+    for (int y = 1; y < kFollowSide - 1; ++y) {
+        for (int x = 1; x < kFollowSide - 1; ++x) {
+            unsigned int sum = 0;
+            double xx = 0, yy = 0, xy = 0;
+            for (int i = -1; i <= 1; ++i) {
+                for (int j = -1; j <= 1; ++j) {
+                    const int at = (y + i) * kFollowSide + x + j;
+                    sum += r.shift[at], xx += r.xx[at], yy += r.yy[at], xy += r.xy[at];
+                }
+            }
+            if (sum > most) {
+                const double mean = 0.5 * (xx + yy), spread = std::sqrt(0.25 * (xx - yy) * (xx - yy) + xy * xy);
+                if (mean - spread < kFollowCorner * (mean + spread)) continue;
+                most = sum;
+                if (shift_x) *shift_x = (x - kFollowReach) / 960.0;
+                if (shift_y) *shift_y = (y - kFollowReach) / 960.0;
+            }
+        }
+    }
+    return r.samples ? static_cast<double>(most) / r.samples : 0.0;
+}
+
+bool FilmCore::Align(int a, int b, int pair, double shift_x, double shift_y) {
+    Pair& p = pairs_.at(pair);
+    if (!align_error_.empty()) return false;
+    Level& lv = levels_[0];
+    const NetGeometry& g = lv.geo;
+    try {
+        if (!align_feat_[1].get()) {
+            align_net_.Alloc(5 * static_cast<size_t>(g.pw) * g.ph);
+            for (DeviceBuffer<unsigned char>& f : align_feat_) f.Alloc(lv.enc.Bytes("out"));
+        }
+    } catch (const CoreError& e) {  // too little video memory: interpolation goes on without this
+        align_net_.Free();
+        align_feat_[0].Free();
+        cudaGetLastError();  // or the next kernel launch reports it
+        align_error_ = e.what();
+        return false;
+    }
+    PictureArea area = Area(g);
+    const int dx = static_cast<int>(std::lround(shift_x * g.nw / 2)), dy = static_cast<int>(std::lround(shift_y * g.nw / 2));
+    area.dx = dx, area.dy = dy;
+    const int frames[2] = {a, b};
+    for (int i = 0; i < 2; ++i) {
+        LaunchShiftNet(Net(frames[i], 0).net.get(), g, area, i ? -dx : dx, i ? -dy : dy, align_net_.get(), stream_);
+        lv.enc.SetTensor("img", align_net_.get());
+        lv.enc.SetTensor("out", align_feat_[i].get());
+        lv.enc.Enqueue(stream_);
+    }
+    lv.flow.SetTensor("f0", align_feat_[0].get());
+    lv.flow.SetTensor("f1", align_feat_[1].get());
+    lv.flow.SetTensor("out", align_net_.get());
+    lv.flow.Enqueue(stream_);
+    LaunchShiftFlow(align_net_.get(), g, area, dx, dy, p.fm05.get(), stream_);
+    PairDone(a, b, pair, area);
+    p.aligned = true;
+    p.area = area;
+    return true;
+}
+
 void FilmCore::CameraFit(int pair, bool apply) {
     Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: CameraFit without Analyze");
-    LaunchCameraFit(Net(p.a, p.level).net.get(), Net(p.b, p.level).net.get(), p.fm05.get(), levels_[p.level].geo, cfg_.camera, cam_dev_.get(),
+    LaunchCameraFit(Net(p.a, 0).net.get(), Net(p.b, 0).net.get(), p.fm05.get(), levels_[0].geo, cfg_.camera, cam_dev_.get(),
                     cam_scratch_.get(), cam_mask_.get(), stream_, apply);
     FILMFI_CUDA(cudaMemcpyAsync(static_cast<CamState*>(cam_host_.get()) + pair, cam_dev_.get(), sizeof(CamState),
                                 cudaMemcpyDeviceToHost, stream_));
@@ -385,11 +506,86 @@ CameraInfo FilmCore::Camera(int pair) {
     if (pair < 0 || pair >= static_cast<int>(pairs_.size()) || !cam_done_[pair]) return info;
     FILMFI_CUDA(cudaEventSynchronize(cam_ready_[pair]));
     const CamState& s = static_cast<const CamState*>(cam_host_.get())[pair];
-    const NetGeometry& geo = levels_[pairs_[pair].level].geo;
+    const NetGeometry& geo = levels_[0].geo;
     info.valid = s.valid != 0;
     info.inliers = s.inliers;
     info.used = info.valid ? s.used / (static_cast<double>(geo.nw) * geo.nh) : 0.0;
     return info;
+}
+
+bool FilmCore::RepairMemory() {
+    if (!repair_error_.empty()) return false;
+    const NetGeometry &geo = levels_[0].geo, &second = levels_[1].geo;
+    try {
+        if (!repair_scratch_.get()) {
+            repair_geo_ = MakeRepairGeometry(geo);
+            repair_dev_.Alloc(pairs_.size());
+            repair_host_.Alloc(sizeof(RepairInfo) * pairs_.size());
+            const size_t plane = static_cast<size_t>(second.pw) * second.ph;
+            for (Pair& q : pairs_) {
+                q.second05.Alloc(5 * plane);
+                q.weight.Alloc(RepairWeightFloats(repair_geo_));
+            }
+            second_motion_.Alloc(2 * plane);
+            weight_t_.Alloc(repair_geo_.samples());
+            repair_scratch_.Alloc(test_fail_repair ? size_t{1} << 45 : RepairScratchFloats(repair_geo_));  // the last one: all are there
+        }
+    } catch (const CoreError& e) {  // too little video memory: interpolation goes on without this
+        for (Pair& q : pairs_) {
+            q.second05.Free();
+            q.weight.Free();
+        }
+        second_motion_.Free();
+        weight_t_.Free();
+        cudaGetLastError();  // or the next kernel launch reports it
+        repair_error_ = e.what();
+        return false;
+    }
+    return true;
+}
+
+void FilmCore::StartRepair(int a, int b, int pair) {
+    Pair& p = pairs_.at(pair);
+    if (!has_second() || !RepairMemory()) return;
+    for (const int slot : {a, b})
+        if (!HasNet(slot, 1)) PrepareLevel(slot, 1);
+    // The last frame of this pair slot may still be rendered with the old flows.
+    FILMFI_CUDA(cudaStreamWaitEvent(second_, render_idle_, 0));
+    TrtEngine& flow = levels_[1].flow;
+    flow.SetTensor("f0", Net(a, 1).feat.get());
+    flow.SetTensor("f1", Net(b, 1).feat.get());
+    flow.SetTensor("out", p.second05.get());
+    flow.Enqueue(second_);
+    FILMFI_CUDA(cudaEventRecord(second_done_, second_));
+    p.second_a = a;
+    p.second_b = b;
+}
+
+void FilmCore::Repair(int pair) {
+    Pair& p = pairs_.at(pair);
+    if (p.a < 0 || !has_second()) throw CoreError("FilmCore: this pair cannot be repaired");
+    if (p.second_a != p.a || p.second_b != p.b) StartRepair(p.a, p.b, pair);
+    p.second_a = p.second_b = -1;
+    if (!repair_error_.empty()) return;
+    const NetGeometry &geo = levels_[0].geo, &second = levels_[1].geo;
+    FILMFI_CUDA(cudaStreamWaitEvent(stream_, second_done_, 0));
+    const Pair* const last = repair_last_ >= 0 && repair_last_ != pair ? &pairs_[repair_last_] : nullptr;
+    const Pair* const before = last && last->repaired && last->b == p.a ? last : nullptr;
+    LaunchRepairMask(Net(p.a, 0).net.get(), Net(p.b, 0).net.get(), p.fm05.get(), geo, p.second05.get(), second, repair_geo_,
+                     before ? before->weight.get() : nullptr, repair_scratch_.get(), p.weight.get(), repair_dev_.get() + pair, stream_);
+    FILMFI_CUDA(cudaMemcpyAsync(static_cast<RepairInfo*>(repair_host_.get()) + pair, repair_dev_.get() + pair, sizeof(RepairInfo),
+                                cudaMemcpyDeviceToHost, stream_));
+    FILMFI_CUDA(cudaEventRecord(repair_ready_[pair], stream_));
+    FILMFI_CUDA(cudaEventRecord(pair_ready_[pair], stream_));
+    if (motion_pair_ == pair) motion_pair_ = -1;
+    p.repaired = true;
+    repair_last_ = pair;
+}
+
+double FilmCore::Repaired(int pair) {
+    if (!pairs_.at(pair).repaired) return 0.0;
+    FILMFI_CUDA(cudaEventSynchronize(repair_ready_[pair]));
+    return static_cast<const RepairInfo*>(repair_host_.get())[pair].taken / static_cast<double>(repair_geo_.samples());
 }
 
 static YuvFrame Frame(const DevicePlane& y, const DevicePlane& uv) {
@@ -468,7 +664,7 @@ GrainChroma FilmCore::PlanChromaGrain(bool goes_on) {
 bool FilmCore::SplitGrain(int pair) {
     if (grain_pair_ == pair) return grain_split_;
     const Pair& p = pairs_[pair];
-    const NetGeometry& geo = levels_[p.level].geo;
+    const NetGeometry& geo = levels_[0].geo;
     const GrainGeometry gg = MakeGrainGeometry(geo);
     if (!grain_error_.empty()) return false;
     if (!pic_uv_[1].get()) {
@@ -530,15 +726,22 @@ void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, 
     const Pair& p = pairs_.at(pair);
     if (p.a < 0) throw CoreError("FilmCore: Synthesize without Analyze");
     FILMFI_CUDA(cudaStreamWaitEvent(render_, pair_ready_[pair], 0));
-    const NetGeometry& geo = levels_[p.level].geo;
+    const NetGeometry& geo = levels_[0].geo;
+    // Known by the time the pair can be rendered, and saves the work where nothing is repaired.
+    const bool repaired = Repaired(pair) > 0.0;
     if (motion_pair_ != pair) {
         LaunchMotion(p.fm05.get(), geo, motion_.get(), render_);
+        if (repaired) LaunchMotion(p.second05.get(), levels_[1].geo, second_motion_.get(), render_);
         motion_pair_ = pair;
     }
-    const float* fm = p.fm05.get();
-    if (t < 0.5 - 1e-6 || t > 0.5 + 1e-6) {
-        LaunchDeriveFlowMask(p.fm05.get(), motion_.get(), geo, t, cfg_.derive_iters, fm_t_.get(), render_, 1.0 + later);
-        fm = fm_t_.get();
+    const bool halfway = std::fabs(t - 0.5) <= 1e-6, past = t > 1.0;
+    if (past) {
+        motion_pair_ = -1;  // the motion at this time takes its place
+        const auto on = [&](const float* fm05, float* motion, const NetGeometry& g) {
+            LaunchMoveOn(fm05, motion, g, Area(g), t, cfg_.derive_iters, soft_fm_.get(), fm_t_.get(), on_stats_.get(), render_);
+        };
+        on(p.fm05.get(), motion_.get(), geo);
+        if (repaired) on(p.second05.get(), second_motion_.get(), levels_[1].geo);
     }
     // Past the pair only the second frame counts (mask 0), and with `later` that is `frame`.
     if (later > 0) FILMFI_CUDA(cudaStreamWaitEvent(render_, slot_ready_.at(frame), 0));
@@ -556,12 +759,38 @@ void FilmCore::SynthesizeTo(const YuvFrame& out, int pair, double t, int frame, 
         a = picture(a, 0);
         b = picture(b, 1);
     }
-    float* mean = nullptr;
-    if (soft != SoftEdges::Off) {
-        mean = soft_fm_.get();
-        LaunchSoftFlowMask(a, b, fm, geo, soft, mean, render_);
+    const auto warp = [&](const float* fm05, const float* motion, const NetGeometry& g, const WarpPart& part) {
+        const float* fm = fm05;
+        if (!halfway) {
+            if (past) LaunchMoveOnFlowMask(motion, g, Area(g), t, 1.0 + later, fm_t_.get(), render_);
+            else LaunchDeriveFlowMask(fm05, motion, g, t, cfg_.derive_iters, fm_t_.get(), render_);
+            fm = fm_t_.get();
+        }
+        if (p.aligned && t < 1.0) {
+            LaunchPanMask(fm, g, p.area, fm_t_.get(), render_);
+            fm = fm_t_.get();
+        }
+        float* mean = nullptr;
+        if (soft != SoftEdges::Off) {
+            mean = soft_fm_.get();
+            LaunchSoftFlowMask(a, b, fm, g, soft, mean, render_, part);
+        }
+        LaunchWarpYuv(a, b, fm, g, out, render_, mean, soft, grain, part);
+    };
+    WarpPart part;
+    if (repaired) {
+        const float* weight = p.weight.get();
+        if (!halfway) {
+            LaunchMoveRepair(weight, repair_geo_, motion_.get(), geo, second_motion_.get(), levels_[1].geo, t, weight_t_.get(), render_);
+            weight = weight_t_.get();
+        }
+        part = {weight, repair_geo_.w, repair_geo_.h, false};
     }
-    LaunchWarpYuv(a, b, fm, geo, out, render_, mean, soft, grain);
+    warp(p.fm05.get(), motion_.get(), geo, part);
+    if (repaired) {
+        part.over = true;
+        warp(p.second05.get(), second_motion_.get(), levels_[1].geo, part);
+    }
 }
 
 void FilmCore::Blend(int pair, double w, Curve curve, double ta, double tb, SoftEdges soft) {
@@ -582,7 +811,7 @@ void FilmCore::Blend(int pair, double w, Curve curve, double ta, double tb, Soft
         SynthesizeTo(out, pair, tb, -1, 0, soft);
         b = out;  // the blend reads every block before it writes it
     }
-    LaunchBlendYuv(a, b, static_cast<float>(w), coeffs_, curve, levels_[p.level].geo, out, render_);
+    LaunchBlendYuv(a, b, static_cast<float>(w), coeffs_, curve, levels_[0].geo, out, render_);
 }
 
 void FilmCore::Mark(int slot, Tint tint, bool border) {
@@ -635,17 +864,18 @@ void FilmCore::WriteTexture(int slot, TextureWriter& writer, ID3D11Texture2D* ta
 
 void FilmCore::Sync() {
     FILMFI_CUDA(cudaStreamSynchronize(stream_));
+    FILMFI_CUDA(cudaStreamSynchronize(second_));
     FILMFI_CUDA(cudaStreamSynchronize(render_));
 }
 
 namespace {
 constexpr float kDark = 20.0f / 255.0f;  // up to here black bars
 
-// How clearly the best shift of b against a stands out (see Anchor).
-double ShiftMatch(const float* a, const float* b, int width, int rows) {
-    constexpr int kFar = 4, kBlur = 4;
-    constexpr float kFlat = 2.0f / 255.0f;
-    // The picture without black bars, and without their half covered edge samples.
+// The picture without black bars, and without their half covered edge samples: [left, right) x [top, bottom).
+struct Area {
+    int left = 0, right = 0, top = 0, bottom = 0;
+};
+Area Picture(const float* a, const float* b, int width, int rows) {
     std::vector<int> per_row(rows), per_col(width);
     for (int y = 0; y < rows; ++y)
         for (int x = 0; x < width; ++x)
@@ -660,34 +890,46 @@ double ShiftMatch(const float* a, const float* b, int width, int rows) {
         while (*hi >= *lo && v[*hi] < 2) --*hi;
         ++*lo;  // [lo, hi) without the outermost samples
     };
-    int left, right, top, bottom;
-    range(per_col, &left, &right);
-    range(per_row, &top, &bottom);
+    Area r;
+    range(per_col, &r.left, &r.right);
+    range(per_row, &r.top, &r.bottom);
+    return r;
+}
+
+// Gaussian over `radius` samples to each side, mirrored at the edges (radius below w and h).
+std::vector<float> Smooth(const std::vector<float>& in, int w, int h, float sigma, int radius) {
+    std::vector<float> gauss(radius + 1);
+    float total = 0;
+    for (int i = 0; i <= radius; ++i) total += (i ? 2.0f : 1.0f) * (gauss[i] = std::exp(-0.5f * static_cast<float>(i * i) / (sigma * sigma)));
+    for (float& g : gauss) g /= total;
+    auto mirror = [](int i, int n) { return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i; };
+    std::vector<float> tmp(in.size()), out(in.size());
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float s = gauss[0] * in[y * w + x];
+            for (int i = 1; i <= radius; ++i) s += gauss[i] * (in[y * w + mirror(x - i, w)] + in[y * w + mirror(x + i, w)]);
+            tmp[y * w + x] = s;
+        }
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float s = gauss[0] * tmp[y * w + x];
+            for (int i = 1; i <= radius; ++i) s += gauss[i] * (tmp[mirror(y - i, h) * w + x] + tmp[mirror(y + i, h) * w + x]);
+            out[y * w + x] = s;
+        }
+    return out;
+}
+
+// How clearly the best shift of b against a stands out (see Anchor).
+double ShiftMatch(const float* a, const float* b, int width, int rows) {
+    constexpr int kFar = 4, kBlur = 4;
+    constexpr float kFlat = 2.0f / 255.0f;
+    const auto [left, right, top, bottom] = Picture(a, b, width, rows);
     const int w = right - left, h = bottom - top;
     if (w < 50 || h < 12) return -1.0;  // narrower, there are too few shifts to compare with
     // Each sample without its local mean and contrast (Gaussian, sigma 1 sample).
-    float gauss[kBlur + 1], total = 0;
-    for (int i = 0; i <= kBlur; ++i) total += (i ? 2.0f : 1.0f) * (gauss[i] = std::exp(-0.5f * static_cast<float>(i * i)));
-    for (float& g : gauss) g /= total;
-    auto mirror = [](int i, int n) { return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i; };
     const size_t n = static_cast<size_t>(w) * h;
-    auto blur = [&](const std::vector<float>& in) {
-        std::vector<float> tmp(n), out(n);
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-                float s = gauss[0] * in[y * w + x];
-                for (int i = 1; i <= kBlur; ++i) s += gauss[i] * (in[y * w + mirror(x - i, w)] + in[y * w + mirror(x + i, w)]);
-                tmp[y * w + x] = s;
-            }
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-                float s = gauss[0] * tmp[y * w + x];
-                for (int i = 1; i <= kBlur; ++i) s += gauss[i] * (tmp[mirror(y - i, h) * w + x] + tmp[mirror(y + i, h) * w + x]);
-                out[y * w + x] = s;
-            }
-        return out;
-    };
-    auto detail = [&](const float* in) {
+    auto blur = [&](const std::vector<float>& in) { return Smooth(in, w, h, 1.0f, kBlur); };
+    auto detail = [&, left = left, top = top](const float* in) {
         std::vector<float> v(n), sq(n);
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
@@ -750,6 +992,85 @@ double Anchor(const float* a, const float* b, int width, int rows) {
     const size_t first = static_cast<size_t>(top) * width;
     const double upper = ShiftMatch(a + first, b + first, width, (bottom - top + 1) * 6 / 10 + 1);
     return upper < 0 ? all : std::min(all, 1.6 * upper);
+}
+
+double PanMatch(const float* a, const float* b, int width, int rows, double* shift_x, double* shift_y, double overlap, double lead) {
+    constexpr int kFar = 8, kBroad = 18;
+    constexpr double kFlat = 2.0 / 255.0;
+    const Area r = Picture(a, b, width, rows);
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < 50 || h <= kBroad) return -1.0;
+    const size_t n = static_cast<size_t>(w) * h;
+    // One picture without its broad differences in brightness, and with their sums over every rectangle from the corner.
+    struct Part {
+        std::vector<float> v;
+        std::vector<double> sum, square;
+    };
+    const auto part = [&](const float* in) {
+        Part p;
+        p.v.resize(n);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) p.v[y * w + x] = in[(y + r.top) * width + x + r.left];
+        const std::vector<float> broad = Smooth(p.v, w, h, 6.0f, kBroad);
+        for (size_t i = 0; i < n; ++i) p.v[i] -= broad[i];
+        p.v = Smooth(p.v, w, h, 1.0f, 3);
+        p.sum.assign(static_cast<size_t>(w + 1) * (h + 1), 0.0);
+        p.square = p.sum;
+        for (int y = 0; y < h; ++y) {
+            double s = 0, q = 0;
+            for (int x = 0; x < w; ++x) {
+                const double v = p.v[y * w + x];
+                const size_t i = static_cast<size_t>(y + 1) * (w + 1) + x + 1;
+                p.sum[i] = p.sum[i - w - 1] + (s += v);
+                p.square[i] = p.square[i - w - 1] + (q += v * v);
+            }
+        }
+        return p;
+    };
+    const auto over = [w](const std::vector<double>& s, int x, int y, int ww, int hh) {
+        const size_t top = static_cast<size_t>(y) * (w + 1) + x, bottom = top + static_cast<size_t>(hh) * (w + 1);
+        return s[bottom + ww] - s[bottom] - s[top + ww] + s[top];
+    };
+    const Part pa = part(a), pb = part(b);
+    const int cols = 2 * w - 1, lines = 2 * h - 1;
+    std::vector<double> score(static_cast<size_t>(cols) * lines, -1.0);
+    size_t best = static_cast<size_t>(h - 1) * cols + w - 1;
+    for (int dy = 1 - h; dy < h; ++dy) {
+        for (int dx = 1 - w; dx < w; ++dx) {
+            const int ww = w - std::abs(dx), hh = h - std::abs(dy);
+            const double count = static_cast<double>(ww) * hh;
+            if (count < overlap * static_cast<double>(n)) continue;
+            const int ax = std::max(0, dx), ay = std::max(0, dy), bx = std::max(0, -dx), by = std::max(0, -dy);
+            double ab = 0;
+            for (int y = 0; y < hh; ++y) {
+                const float* u = &pa.v[(y + ay) * w + ax];
+                const float* v = &pb.v[(y + by) * w + bx];
+                __m128 s = _mm_setzero_ps();
+                int x = 0;
+                for (; x + 4 <= ww; x += 4) s = _mm_add_ps(s, _mm_mul_ps(_mm_loadu_ps(u + x), _mm_loadu_ps(v + x)));
+                alignas(16) float four[4];
+                _mm_store_ps(four, s);
+                float rest = four[0] + four[1] + four[2] + four[3];
+                for (; x < ww; ++x) rest += u[x] * v[x];
+                ab += rest;
+            }
+            const double sa = over(pa.sum, ax, ay, ww, hh), sb = over(pb.sum, bx, by, ww, hh), flat = kFlat * kFlat * count;
+            const double aa = std::max(over(pa.square, ax, ay, ww, hh) - sa * sa / count, 0.0) + flat;
+            const double bb = std::max(over(pb.square, bx, by, ww, hh) - sb * sb / count, 0.0) + flat;
+            const size_t i = static_cast<size_t>(dy + h - 1) * cols + (dx + w - 1);
+            score[i] = (ab - sa * sb / count) / std::sqrt(aa * bb);
+            if (score[i] > score[best]) best = i;
+        }
+    }
+    const int bx = static_cast<int>(best % cols), by = static_cast<int>(best / cols);
+    if (std::hypot(bx - (w - 1), by - (h - 1)) < kPanLeast * w) return 0.0;
+    if (shift_x) *shift_x = static_cast<double>(bx - (w - 1)) / width;
+    if (shift_y) *shift_y = static_cast<double>(by - (h - 1)) / width;
+    double other = -1.0;
+    for (int y = 0; y < lines; ++y)
+        for (int x = 0; x < cols; ++x)
+            if (std::max(std::abs(y - by), std::abs(x - bx)) >= kFar) other = std::max(other, score[static_cast<size_t>(y) * cols + x]);
+    return std::min(score[best], lead * (score[best] - other));
 }
 
 bool SameButLight(const float* a, const float* b, int width, int rows) {
@@ -842,6 +1163,7 @@ PairStats FinishPairStats(const PairStatsRaw& r) {
     st.black_b = sb > 0 ? r.hist_b[0] / sb : 0.0;
     st.hist_corr = dot / std::max(std::sqrt(na) * std::sqrt(nb), 1e-12);
     // Too few windows with texture (fades to black, plain areas) say nothing about the structure.
+    st.held = r.held_n ? static_cast<double>(r.held) / r.held_n : 0.0;
     st.structure = -1.0;
     if (r.struct_n > 0 && r.struct_n * 20ull >= r.windows) st.structure = r.struct_sum / std::max(r.diff_sum, 1e-9);
     if ((st.raw_err > kAnchorRaw || st.hist_corr < kAnchorHist) && st.structure < kAnchorStructure)
@@ -861,6 +1183,8 @@ PairStats FinishPairStats(const PairStatsRaw& r) {
     };
     st.motion_p50 = moving > 0 ? quantile(0.5) : 0.0;
     st.motion_p95 = moving > 0 ? quantile(0.95) : 0.0;
+    if (st.anchor >= 0 && st.warp_ratio > kPanRatio && st.motion_p50 >= kPanMotion) 
+        st.pan = PanMatch(r.thumb[0], r.thumb[1], kAnchorWidth, r.thumb_rows, &st.pan_x, &st.pan_y);
     if (st.structure < kAnchorStructure && st.motion_p95 < 0.02 && SameButLight(r.thumb[0], r.thumb[1], kAnchorWidth, r.thumb_rows))
         st.structure = 1.0;
     return st;

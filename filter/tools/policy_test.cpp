@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
     while (in >> mode_name >> lookahead >> n) {
         std::vector<Row> rows(n);
         for (Row& r : rows)
-            in >> r.st.raw_err >> r.st.warp_err >> r.st.warp_ratio >> r.st.hist_corr >> r.st.structure >> r.st.anchor >> r.st.black_b >> r.st.motion_p50 >>
+            in >> r.st.raw_err >> r.st.warp_err >> r.st.warp_ratio >> r.st.hist_corr >> r.st.structure >> r.st.anchor >> r.st.pan >> r.st.black_b >> r.st.motion_p50 >>
                 r.st.motion_p95 >> r.cut >> r.level >> r.strength >> r.reason >> r.black;
         // "custom:<strength>": custom mode; "+fast": even blend
         Mode mode = Mode::Off;
@@ -152,6 +152,58 @@ int main(int argc, char** argv) {
         failed += bad ? 1 : 0;
         ++runs;
         std::printf("whip pan: %zu pairs, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad, bad ? "FAIL" : "ok");
+    }
+    {
+        // A shaky hand-held scene, measured: every pair looks like a cut or jump, but the whole picture matches at a large shift. Without such a
+        // match each is one.
+        struct Step { double raw, warp, hist, structure, anchor, p50, pan; };
+        const Step steps[] = {{0.0507, 0.0420, 0.992, 0.212, 0.023, 0.0527, 0.88}, {0.0566, 0.0493, 0.868, 0.178, 0.006, 0.0546, 0.86},
+                              {0.0823, 0.0782, 0.534, 0.244, 0.012, 0.0445, 0.79}, {0.0714, 0.0602, 0.919, 0.207, 0.079, 0.0397, 0.93}};
+        int bad = 0;
+        for (const Step& s : steps)
+            for (const double pan : {s.pan, 0.69, -1.0}) {
+                CutDetector cuts;
+                PairStats st;
+                st.raw_err = s.raw;
+                st.warp_err = s.warp;
+                st.warp_ratio = s.warp / s.raw;
+                st.hist_corr = s.hist;
+                st.structure = s.structure;
+                st.anchor = s.anchor;
+                st.pan = pan;
+                st.motion_p50 = s.p50;
+                st.motion_p95 = 0.1;
+                bad += (cuts.Push(st) || cuts.jump()) != (pan != s.pan);
+            }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("whip pan matched as a whole: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
+    }
+    {
+        // The camera follows two missiles over racing ground, measured: a bright field comes into view and looks like a cut. It is one if nothing
+        // is followed, in other light or with less motion, and nothing is searched in a pair that is no cut anyway.
+        struct Step { double raw, warp, hist, structure, anchor, pan, p50; };
+        const Step before[] = {{0.0209, 0.0181, 0.960, 0.321, -1, -1, 0.0308}, {0.0189, 0.0167, 0.978, 0.293, -1, -1, 0.0284}, {0.0291, 0.0210, 0.993, 0.198, -1, -1, 0.0367}};
+        struct Case { double share, raw, hist, p50; bool cut; };
+        const Case cases[] = {{0.0017, 0.0537, 0.973, 0.0338, false}, {0.0005, 0.0537, 0.973, 0.0338, false}, {0.0004, 0.0537, 0.973, 0.0338, true},
+                              {0.0017, 0.0537, 0.94, 0.0338, true}, {0.0017, 0.13, 0.973, 0.0338, false}, {0.0017, 0.13, 0.973, 0.029, true}};
+        int bad = 0;
+        for (const Case& c : cases) {
+            CutDetector cuts;
+            int asked = 0;
+            const auto push = [&](const Step& s) {
+                PairStats st;
+                st.raw_err = s.raw, st.warp_err = s.warp, st.warp_ratio = s.warp / s.raw, st.hist_corr = s.hist, st.structure = s.structure;
+                st.anchor = s.anchor, st.pan = s.pan, st.motion_p50 = s.p50, st.motion_p95 = 0.088;
+                return cuts.Push(st, [&] { ++asked; return c.share; }) || cuts.jump();
+            };
+            for (const Step& s : before) bad += push(s) || cuts.followed();
+            bad += asked != 0;
+            bad += push({c.raw, 1.067 * c.raw, c.hist, 0.209, 0.034, 0.393, c.p50}) != c.cut || cuts.followed() == c.cut;
+        }
+        failed += bad ? 1 : 0;
+        ++runs;
+        std::printf("something followed by the camera: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
     }
     {
         // Cuts between calm dark shots, measured: raw_err, warp_err, structure, motion_p50. No cut: the same pair with less motion, with
@@ -338,10 +390,9 @@ int main(int argc, char** argv) {
         std::printf("passing close to the camera: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
     }
     {
-        // Decision::very_fast and fast_cut, the latter only at a cut out of very fast motion, with and without the even blend. Median motion per pair, 0: cut.
+        // Decision::very_fast, also at the cut that ends it, with and without the even blend. Median motion per pair, 0: cut.
         const double motion[] = {0.01, 0.06, 0, 0.01, 0.06, 0.06, 0, 0, 0.04, 0, 0.04, 0.01, 0.01, 0.01, 0};
-        const bool expected[] = {false, false, false, false, false, false, true, false, false, true, false, false, false, false, false};
-        const bool fast[] = {false, false, false, false, false, true, true, false, true, true, true, true, true, false, false};  // very_fast
+        const bool fast[] = {false, false, false, false, false, true, true, false, true, true, true, true, true, false, false};
         int bad = 0;
         for (bool blend : {false, true}) {
             ShotPolicy pol(Mode::Level3, 0.6, 0, blend);
@@ -352,17 +403,17 @@ int main(int argc, char** argv) {
                 pol.Push(st, motion[i] == 0, false);
                 pol.Ready(true);
                 const Decision& d = pol.At(static_cast<int64_t>(i));
-                bad += d.fast_cut != expected[i] || d.very_fast != fast[i];
+                bad += d.very_fast != fast[i];
             }
         }
         failed += bad ? 1 : 0;
         ++runs;
-        std::printf("cut out of very fast motion: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
+        std::printf("very fast motion and cuts: %d differ  %s\n", bad, bad ? "FAIL" : "ok");
     }
     {
-        // ResolutionSwitch (filmvfi.realtime.AdaptiveVFI): motion_p95, motion_p50 / motion_p95 and
-        // cut per pair, expected level of the next pair (0 base, 1 fast). A mostly still picture
-        // (ratio below 0.2) neither switches up nor keeps the fast set.
+        // FastMotionSwitch (filmvfi.realtime.AdaptiveVFI): motion_p95, motion_p50 / motion_p95 and
+        // cut per pair, whether the next pair counts as fast. A mostly still picture
+        // (ratio below 0.2) neither switches on nor stays on.
         struct Step { double m; double ratio; bool cut; int next; };
         const Step steps[] = {{0.010, 0.8, false, 0}, {0.026, 0.8, false, 1}, {0.010, 0.8, false, 1},
                               {0.030, 0.8, false, 1}, {0.017, 0.8, false, 1}, {0.017, 0.8, false, 1},
@@ -371,7 +422,7 @@ int main(int argc, char** argv) {
                               {0.080, 0.07, true, 0}, {0.080, 0.07, false, 0}, {0.080, 0.1, false, 0},
                               {0.060, 0.5, false, 1}, {0.080, 0.07, false, 1}, {0.080, 0.07, false, 1},
                               {0.080, 0.07, false, 0}};
-        ResolutionSwitch sw;
+        FastMotionSwitch sw;
         int bad = 0;
         for (const Step& s : steps) {
             PairStats st;
@@ -381,37 +432,36 @@ int main(int argc, char** argv) {
         }
         failed += bad ? 1 : 0;
         ++runs;
-        std::printf("resolution switch: %zu steps, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad,
+        std::printf("fast motion switch: %zu steps, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad,
                     bad ? "FAIL" : "ok");
     }
     {
-        // As the filter uses it: Retry() on the base statistics, then Push() of the statistics in
-        // force (`again`: motion_p95 of the second analysis). Expected: retried, fast afterwards.
-        struct Step { double m; double ratio; bool cut; double again; bool retry; bool fast; };
+        // As the filter uses it: Starts(), then Push(); `again`: another motion_p95 for the latter. Expected: starts, fast afterwards.
+        struct Step { double m; double ratio; bool cut; double again; bool starts; bool fast; };
         const Step steps[] = {{0.010, 0.8, false, 0, false, false}, {0.040, 0.8, false, 0.050, true, true},
                               {0.050, 0.8, false, 0, false, true},  {0.050, 0.8, true, 0, false, false},
                               {0.050, 0.8, true, 0, false, false},  {0.080, 0.07, false, 0, false, false},
-                              {0.026, 0.8, false, 0.024, true, true},  // the second analysis finds less: stays
+                              {0.026, 0.8, false, 0.024, true, true},  // less the second time: stays
                               {0.017, 0.8, false, 0, false, true},  {0.017, 0.8, false, 0, false, true},
                               {0.017, 0.8, false, 0, false, false}, {0.030, 0.8, false, 0.017, true, true},
                               {0.017, 0.8, false, 0, false, true},  {0.017, 0.8, false, 0, false, false}};
-        ResolutionSwitch sw;
+        FastMotionSwitch sw;
         int bad = 0;
         for (const Step& s : steps) {
             PairStats st;
             st.motion_p95 = s.m;
             st.motion_p50 = s.m * s.ratio;
-            const bool retry = sw.Retry(st, s.cut);
-            if (retry) {
+            const bool starts = sw.Starts(st, s.cut);
+            if (starts) {
                 st.motion_p95 = s.again;
                 st.motion_p50 = s.again * s.ratio;
             }
             sw.Push(st, s.cut);
-            bad += retry != s.retry || sw.fast() != s.fast;
+            bad += starts != s.starts || sw.fast() != s.fast;
         }
         failed += bad ? 1 : 0;
         ++runs;
-        std::printf("resolution switch at once: %zu steps, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad,
+        std::printf("fast motion switch at once: %zu steps, %d differ  %s\n", sizeof(steps) / sizeof(steps[0]), bad,
                     bad ? "FAIL" : "ok");
     }
     {
@@ -420,14 +470,14 @@ int main(int argc, char** argv) {
         const Step steps[] = {{0.020, 0.07, false, false}, {0.080, 0.02, false, true}, {0.017, 0.07, false, true},
                               {0.017, 0.07, false, true},  {0.017, 0.07, false, true}, {0.017, 0.07, false, false},
                               {0.040, 0.0, true, false},   {0.040, 0.0, false, true},  {0.040, 0.8, false, true}};
-        ResolutionSwitch sw(0.0);
+        FastMotionSwitch sw(0.0);
         int bad = 0;
         for (const Step& s : steps) {
             PairStats st;
             st.motion_p95 = s.m;
             st.motion_p50 = s.m * s.ratio;
             bool soft = sw.fast();
-            soft |= sw.Retry(st, s.cut);
+            soft |= sw.Starts(st, s.cut);
             sw.Push(st, s.cut);
             bad += soft != s.soft;
         }

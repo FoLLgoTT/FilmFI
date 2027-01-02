@@ -52,13 +52,13 @@ void ShowBlend(HWND dlg, const RatioShares& shares, double step, double strength
 }
 const wchar_t* const kResNames[kNetworkResolutionCount] = {
     L"0.5 (UHD: 1920, FHD: 960 wide)",      L"0.4375 (UHD: 1680, FHD: 840 wide)",       L"0.375 (UHD: 1440, FHD: 720 wide)",
-    L"0.3125 (UHD: 1200, FHD: 600 wide)",   L"0.28125 (UHD: 1080, FHD: 540 wide)",      L"0.25 (UHD: 960, FHD: 480 wide, default)",
-    L"0.21875 (UHD: 840, FHD: 420 wide)",   L"0.1875 (UHD: 720, FHD: 360 wide)"};
+    L"0.3125 (UHD: 1200, FHD: 600 wide)",   L"0.28125 (UHD: 1080, FHD: 540 wide)",      L"0.25 (UHD: 960, FHD: 480 wide)",
+    L"0.21875 (UHD: 840, FHD: 420 wide, default)",   L"0.1875 (UHD: 720, FHD: 360 wide)"};
 // With the size for FHD doubled.
 const wchar_t* const kResNamesDouble[kNetworkResolutionCount] = {
     L"0.5 (UHD and FHD: 1920 wide)",        L"0.4375 (UHD and FHD: 1680 wide)",         L"0.375 (UHD and FHD: 1440 wide)",
-    L"0.3125 (UHD and FHD: 1200 wide)",     L"0.28125 (UHD and FHD: 1080 wide)",        L"0.25 (UHD and FHD: 960 wide, default)",
-    L"0.21875 (UHD and FHD: 840 wide)",     L"0.1875 (UHD and FHD: 720 wide)"};
+    L"0.3125 (UHD and FHD: 1200 wide)",     L"0.28125 (UHD and FHD: 1080 wide)",        L"0.25 (UHD and FHD: 960 wide)",
+    L"0.21875 (UHD and FHD: 840 wide, default)",     L"0.1875 (UHD and FHD: 720 wide)"};
 const wchar_t* const kSpacingNames[kSpacingCount - 1] = {L"Film rate (default)", L"Half output rate (smoother)"};
 const wchar_t* const kMaxFpsNames[kMaxFpsCount] = {L"60 fps (default)", L"120 fps (fast GPU)", L"144 fps (very fast GPU)"};
 
@@ -96,7 +96,7 @@ const Tip kTips[] = {
     {{IDC_NETWORK_RES, IDC_NETWORK_RES_LABEL},
      L"Size of the picture in which the network looks for motion. The output keeps its full resolution. Higher values keep thin "
      L"objects in front of fast motion intact but cost far more GPU time.\n\n"
-     L"If playback is not smooth, choose a smaller value. The first use of a value takes a few seconds.\n\nDefault: 0.25"},
+     L"If playback is not smooth, choose a smaller value. The first use of a value takes a few seconds.\n\nDefault: 0.21875"},
     {{IDC_MAX_FPS, IDC_MAX_FPS_LABEL},
      L"Upper limit of the output rate. The output rate is the display's refresh rate divided by the smallest whole number that keeps "
      L"it within this limit, for example 60 fps at 120 Hz and 48 fps at 144 Hz.\n\n"
@@ -112,9 +112,15 @@ const Tip kTips[] = {
     {{IDC_SOFT_EDGES},
      L"In fast scenes, softens the borders between objects that move differently. This makes flickering hard edges less "
      L"visible.\n\nDefault: on"},
+    {{IDC_REPAIR},
+     L"Fewer torn and distorted objects in fast scenes, such as a motorbike racing past.\n\n"
+     L"A second, smaller network also looks for the motion. It sees less detail, but finds movements that are too large for the set "
+     L"network. Its result is used only where it fits the film frames better; the rest of the picture stays as it is.\n\n"
+     L"Costs clearly more GPU time in fast scenes, and some video memory. If playback is not smooth there, switch this off or choose a smaller "
+     L"network resolution above. The first use takes a few seconds.\n\nDefault: on"},
     {{IDC_FAST_BLEND},
      L"In very fast scenes, where interpolation makes the most errors, only a part of the output frames is interpolated. The others are "
-     L"untouched film frames. The two sliders below set how many are interpolated and how far they move.\n\nDefault: on"},
+     L"untouched film frames. The two sliders below set how many are interpolated and how far they move.\n\nDefault: off"},
     {{IDC_BLEND_SHARE, IDC_BLEND_SHARE_LABEL, IDC_BLEND_SHARE_TEXT},
      L"How many of the output frames are interpolated in very fast scenes. Fewer frames mean fewer artifacts, more frames smoother motion.\n\n"
      L"The levels depend on the film's rate and the output rate, and each ratio of the two keeps its own setting. Can only be set during "
@@ -124,9 +130,6 @@ const Tip kTips[] = {
      L"How far the picture moves in very fast scenes, relative to the strength at the top. The result, which \"Interpolated frames\" can limit, is shown in brackets. "
      L"Lower values: fewer artifacts, but less smooth motion. Off: film frames only, evenly blended where the rates need "
      L"it.\n\nDefault: 100%"},
-    {{IDC_ADAPTIVE_RES},
-     L"Looks for the motion of very fast scenes at a lower network resolution. This finds large movements more reliably, but parts of "
-     L"objects flicker visibly more.\n\nDefault: off"},
     {{IDC_NATIVE_LABEL},
      L"Passes the frames on as textures that stay on the GPU instead of copying them through memory. If the decoder or the renderer does not "
      L"support it, memory is used."},
@@ -152,7 +155,7 @@ const Tip kTips[] = {
 
 std::wstring EnvOverrides() {
     std::wstring s;
-    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_ADAPTIVE_RES", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC", L"FILMFI_SOFT_EDGES", L"FILMFI_KEEP_GRAIN", L"FILMFI_BLEND_MOTION", L"FILMFI_BLEND_SHARE", L"FILMFI_SPACING"}) {
+    for (const wchar_t* name : {L"FILMFI_MODE", L"FILMFI_NETWORK_RES", L"FILMFI_MAX_FPS", L"FILMFI_LOG", L"FILMFI_CAMERA", L"FILMFI_CUSTOM", L"FILMFI_DOUBLE_FHD", L"FILMFI_FAST_BLEND", L"FILMFI_SHOW_KIND", L"FILMFI_TINT_CUTS", L"FILMFI_NATIVE_INPUT", L"FILMFI_NATIVE_OUTPUT", L"FILMFI_CLOCK_SYNC", L"FILMFI_SOFT_EDGES", L"FILMFI_REPAIR", L"FILMFI_KEEP_GRAIN", L"FILMFI_BLEND_MOTION", L"FILMFI_BLEND_SHARE", L"FILMFI_SPACING"}) {
         wchar_t buf[MAX_PATH];
         if (GetEnvironmentVariableW(name, buf, MAX_PATH)) {
             s += s.empty() ? L"Environment variables override these settings: " : L", ";
@@ -225,10 +228,10 @@ HRESULT FilmFIPropertyPage::OnActivate() {
     Fill(m_Dlg, IDC_MAX_FPS, kMaxFpsNames, kMaxFpsCount, fps);
     CheckDlgButton(m_Dlg, IDC_LOG, s.log ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_LOG_PAIRS, s.log_pairs ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(m_Dlg, IDC_ADAPTIVE_RES, s.adaptive_res ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_CAMERA, s.camera ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_FAST_BLEND, s.fast_blend ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_SOFT_EDGES, s.soft_edges ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(m_Dlg, IDC_REPAIR, s.repair ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(m_Dlg, IDC_KEEP_GRAIN, s.keep_grain ? BST_CHECKED : BST_UNCHECKED);
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETRANGE, FALSE, MAKELPARAM(0, kBlendMax));
     SendDlgItemMessageW(m_Dlg, IDC_BLEND_MOTION, TBM_SETPAGESIZE, 0, 1);
@@ -305,8 +308,8 @@ HRESULT FilmFIPropertyPage::OnApplyChanges() {
     if (fps >= 0) s.max_fps = kMaxFpsChoices[fps];
     s.log = IsDlgButtonChecked(m_Dlg, IDC_LOG) == BST_CHECKED;
     s.log_pairs = IsDlgButtonChecked(m_Dlg, IDC_LOG_PAIRS) == BST_CHECKED;
-    s.adaptive_res = IsDlgButtonChecked(m_Dlg, IDC_ADAPTIVE_RES) == BST_CHECKED;
     s.soft_edges = IsDlgButtonChecked(m_Dlg, IDC_SOFT_EDGES) == BST_CHECKED;
+    s.repair = IsDlgButtonChecked(m_Dlg, IDC_REPAIR) == BST_CHECKED;
     s.keep_grain = IsDlgButtonChecked(m_Dlg, IDC_KEEP_GRAIN) == BST_CHECKED;
     if (const int pos = BlendSel(m_Dlg); pos != BlendPos(s.blend_motion)) s.blend_motion = static_cast<double>(pos) / kBlendSteps;
     if (share_moved_) s.blend_shares = shares_;
@@ -338,7 +341,7 @@ INT_PTR FilmFIPropertyPage::OnReceiveMessage(HWND hwnd, UINT msg, WPARAM wparam,
                 SetDirty();
                 return TRUE;
             }
-            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_ADAPTIVE_RES || id == IDC_SOFT_EDGES || id == IDC_KEEP_GRAIN || id == IDC_CAMERA || id == IDC_FAST_BLEND || id == IDC_SHOW_KIND || id == IDC_TINT_CUTS ||
+            if (code == CBN_SELCHANGE || (code == BN_CLICKED && (id == IDC_LOG || id == IDC_LOG_PAIRS || id == IDC_SOFT_EDGES || id == IDC_REPAIR || id == IDC_KEEP_GRAIN || id == IDC_CAMERA || id == IDC_FAST_BLEND || id == IDC_SHOW_KIND || id == IDC_TINT_CUTS ||
                                                                               id == IDC_NATIVE_INPUT || id == IDC_NATIVE_OUTPUT))) {
                 if (id == IDC_FAST_BLEND) {
                     ShowBlend(hwnd, shares_, share_step_, Strength());
@@ -480,10 +483,6 @@ void FilmFIPropertyPage::UpdateStatus() {
                    st.net_width, st.net_height, StrengthLabel(st.mode == 0 ? Mode::Off : Mode::Custom, st.strength, L"%").c_str(),
                    st.engine == 1 && st.build_progress >= 0 ? L"building the engines" : EngineName(st.engine));
         text += buf;
-        if (!failed && st.fast_res > 0) {
-            swprintf_s(buf, L"Very fast motion at %.4g: %llu of %llu pairs.\n", st.fast_res, st.fast_pairs, st.pairs);
-            text += buf;
-        }
         const bool building = st.engine == 1 && st.build_progress >= 0;
         if (building) {
             swprintf_s(buf, L"Building: %.0f %% (first use of this size and network, a few seconds; the source frames "

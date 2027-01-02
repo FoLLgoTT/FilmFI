@@ -41,6 +41,10 @@ JUMP_ANCHOR, JUMP_ANCHOR_KEPT, JUMP_STRUCTURE = 0.065, 0.04, 0.3
 STEADY_FACTOR, STEADY_MOTION, STEADY_HIST, STEADY_PAIRS = 1.5, 0.03, 0.85, 3
 # No cut either if a very fast shot simply goes on (whip pan).
 GOES_ON_MOTION = 0.02
+# Neither a cut nor a jump if the whole picture matches at one large shift (realtime.pan_match): the camera has only swung on.
+PAN = 0.7
+# Nor if the camera follows something that both frames show (share of the picture, FilmCore::Followed; only measured in the filter).
+FOLLOWED, FOLLOWED_HIST, FOLLOWED_MOTION = 0.00045, 0.95, 0.03
 # No jump if the pair before already differed almost as much: something large passes close to the camera.
 PASSING_FACTOR = 1.75
 # Another shot whatever the difference: hardly any structure left, motion everywhere, badly explained.
@@ -217,7 +221,7 @@ class CutDetector:
         n = len(v)
         return v[n // 2] if n % 2 else 0.5 * (v[n // 2 - 1] + v[n // 2])
 
-    def push(self, st) -> bool:
+    def push(self, st, followed: float = 0.0) -> bool:
         cut = (st.warp_ratio > self.warp_ratio and st.raw_err > self.raw_err) or st.hist_corr < self.hist
         if not cut and st.warp_ratio > self.warp_ratio and st.raw_err > self.jump_raw and self.prev:
             cut = st.raw_err > self.jump_factor * max(self._median(self.prev), 0.004)
@@ -238,6 +242,10 @@ class CutDetector:
             cut = self.jump = False
         if cut and not self.jump and self._fast_shot_goes_on(st):
             cut = False
+        if st.pan >= PAN:
+            cut = self.jump = False
+        if cut and followed >= FOLLOWED and st.hist_corr >= FOLLOWED_HIST and st.motion_p50 >= FOLLOWED_MOTION:
+            cut = self.jump = False
         if cut and not self.jump:
             self.shot, self.shot_warp, self.shot_motion, self.shot_structure = [], [], [], []
             self.since_jump = self.history

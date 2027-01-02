@@ -351,7 +351,6 @@ Decision ShotPolicy::Decide(const Entry& e) {
     if (e.cut) {
         d.reason = "cut";
         d.cut = true;
-        d.fast_cut = before;
         d.black = e.st.black_b >= kBlackShare;
     } else if (!active_) {
         d.reason = "off";
@@ -359,7 +358,7 @@ Decision ShotPolicy::Decide(const Entry& e) {
     } else if (e.jump) {
         d.reason = "jump";
         d.jump = true;
-    } else if (e.st.warp_ratio > kVetoRatio && e.st.motion_p95 >= kMinMotion && e.st.structure >= 0 && !SamePicture(e.st) &&
+    } else if (e.st.warp_ratio > kVetoRatio && e.st.motion_p95 >= kMinMotion && e.st.structure >= 0 && !SamePicture(e.st) && !e.st.followed &&
                !(e.st.structure >= kMovingStructure && e.st.motion_p50 >= kMovingMotion)) {
         d.reason = "veto";
         d.veto = true;
@@ -381,14 +380,14 @@ static double Median(const std::deque<double>& d) {
     return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
-bool ResolutionSwitch::Retry(const PairStats& st, bool cut) {
+bool FastMotionSwitch::Starts(const PairStats& st, bool cut) {
     if (fast_ || cut || !(Motion(st) > up)) return false;
     fast_ = true;
     calm_ = 0;
     return true;
 }
 
-bool ResolutionSwitch::Push(const PairStats& st, bool cut) {
+bool FastMotionSwitch::Push(const PairStats& st, bool cut) {
     const double m = Motion(st);
     if (cut) {
         fast_ = false;
@@ -444,7 +443,7 @@ bool CutDetector::BlurredCut(const PairStats& s) const {
            s.warp_err > kSteadyFactor * Median(shot_warp_);
 }
 
-bool CutDetector::Push(const PairStats& s) {
+bool CutDetector::Push(const PairStats& s, const std::function<double()>& followed) {
     bool cut = (s.warp_ratio > warp_ratio && s.raw_err > raw_err) || s.hist_corr < hist;
     if (!cut && s.warp_ratio > warp_ratio && s.raw_err > jump_raw && !prev_.empty())
         cut = s.raw_err > jump_factor * std::max(Median(prev_), 0.004);
@@ -459,6 +458,9 @@ bool CutDetector::Push(const PairStats& s) {
         cut = jump_ = false;
     if (jump_ && StillPassing(s)) cut = jump_ = false;
     if (cut && !jump_ && FastShotGoesOn(s)) cut = false;
+    if (s.pan >= kPan) cut = jump_ = false;
+    followed_ = cut && followed && s.hist_corr >= kFollowedHist && s.motion_p50 >= kFollowedMotion && followed() >= kFollowed;
+    if (followed_) cut = jump_ = false;
     if (cut && !jump_) {
         shot_.clear();
         shot_warp_.clear();

@@ -10,6 +10,9 @@
 //   full     TensorRT encoder + flow net + derive + warp         PSNR >= 45 dB (acceptance of phase 3)
 //   stats    pair statistics from the reference flows vs. filmvfi.realtime.pair_stats
 //            (errors relative 1e-3, histogram correlation 1e-4, motion quantiles 1 bin)
+//   repair   made-up pictures: what the network misses comes from the smaller one, the rest is unchanged
+//   whippan  a made-up picture that moves by a quarter of its width, with black bars and without, is aligned first
+//   moveon   past the pair (before a cut) a small object keeps its shape, and the background goes on around it
 //   frame    DownloadFrame returns the uploaded frame unchanged
 #include "film_core.h"
 
@@ -179,6 +182,304 @@ static bool TestSameButLight() {
     return ok;
 }
 
+// Repair of torn objects: a picture that jumps 60 pixels, with flows for the large network that see no motion, must come from the
+// small network and be closer to the true picture halfway; a picture that stands still must not change at all.
+// A small object that moves further than its own size from the middle of the pair to the frame shown, over a moving background.
+static bool TestMoveOn() {
+    NetGeometry g;
+    g.width = g.nw = g.pw = 480;
+    g.height = g.nh = g.ph = 272;
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    const float object[2] = {30.0f, 12.0f}, back[2] = {-9.0f, 3.0f};
+    const int cx = 200, cy = 120, half = 20, halo = 16;  // at t = 0.5; the network's motion reaches a little over the object's edge
+    std::vector<float> fm(5 * plane, 0.5f), v(2 * plane), flow(5 * plane);
+    for (int y = 0; y < g.ph; ++y)
+        for (int x = 0; x < g.pw; ++x) {
+            const float* const m = std::abs(x - cx) <= half + halo && std::abs(y - cy) <= half + halo ? object : back;
+            const size_t i = static_cast<size_t>(y) * g.pw + x;
+            for (int c = 0; c < 2; ++c) fm[i + c * plane] = -0.5f * m[c], fm[i + (c + 2) * plane] = 0.5f * m[c];
+        }
+    DeviceBuffer<float> dfm, dv, scratch, last;
+    DeviceBuffer<MoveOnStats> stats;
+    dfm.Alloc(fm.size()), dv.Alloc(v.size()), scratch.Alloc(12 * plane), last.Alloc(5 * plane), stats.Alloc(1);
+    bool ok = true;
+    PictureArea area{0, g.nw, 24, g.nh - 24};  // with black bars
+    for (const double t : {1.2, 1.8, 2.8}) {  // the last one: a frame after the pair's second one (from = 2)
+        const double from = t > 2.0 ? 2.0 : 1.0;
+        FILMFI_CUDA(cudaMemcpy(dfm.get(), fm.data(), fm.size() * sizeof(float), cudaMemcpyHostToDevice));
+        LaunchMotion(dfm.get(), g, dv.get(), nullptr);
+        LaunchMoveOn(dfm.get(), dv.get(), g, area, t, 2, scratch.get(), last.get(), stats.get(), nullptr);
+        LaunchMoveOnFlowMask(dv.get(), g, area, t, from, last.get(), nullptr);
+        FILMFI_CUDA(cudaMemcpy(v.data(), dv.get(), v.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        FILMFI_CUDA(cudaMemcpy(flow.data(), last.get(), flow.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const double ox = cx + (t - 0.5) * object[0], oy = cy + (t - 0.5) * object[1];
+        double in_object = 0.0, flows = 0.0;
+        int around = 0, wrong = 0;
+        for (int y = 0; y < g.ph; ++y)
+            for (int x = 0; x < g.pw; ++x) {
+                const size_t i = static_cast<size_t>(y) * g.pw + x;
+                const double dist = std::max(std::fabs(x - ox), std::fabs(y - oy));
+                bool is_back = true;
+                for (int c = 0; c < 2; ++c) {
+                    if (dist <= half - 1) in_object = std::max(in_object, std::fabs(static_cast<double>(v[i + c * plane]) - object[c]));
+                    is_back &= std::fabs(v[i + c * plane] - back[c]) < 0.1f;
+                    const int at = c ? y : x, lo = c ? area.top : area.left, hi = (c ? area.bottom : area.right) - 1;
+                    const bool bar = y < area.top || y >= area.bottom;
+                    const double want = bar ? at : std::clamp(at - (t - from) * v[i + c * plane], static_cast<double>(lo), static_cast<double>(hi));
+                    flows = std::max(flows, std::fabs(at + flow[i + (c + 2) * plane] - want));
+                }
+                flows = std::max(flows, std::fabs(static_cast<double>(flow[i + 4 * plane])));
+                // Away from the object, also where nothing arrives: behind it and at the edges that the picture leaves. The lookup
+                // in the last frame leaves a narrow strip with the object's motion behind it; to drop it made real objects fray.
+                if (dist > half + halo + 2) ++around, wrong += !is_back;
+            }
+        const bool good = in_object < 0.05 && wrong < 0.05 * around && flows < 1e-3;
+        std::printf("moveon   t %.1f: motion wrong by %.3f px in the object, at %.2f %% of the places around it, flows %.5f  %s\n", t, in_object, 100.0 * wrong / around, flows,
+                    good ? "ok" : "FAIL");
+        ok &= good;
+    }
+    return ok;
+}
+
+static bool TestRepair(const CoreConfig& base) {
+    constexpr int W = 1920, H = 1080, kMove = 60;
+    CoreConfig cfg = base;
+    cfg.width = W;
+    cfg.height = H;
+    cfg.res = 0.5;
+    cfg.second_res = 0.125;
+    cfg.nv12 = false;
+    cfg.slots = 3;
+    cfg.pairs = 2;
+    FilmCore core;
+    core.Init(cfg, [](const std::string& m) { std::printf("  %s\n", m.c_str()); });
+    const size_t luma = static_cast<size_t>(W) * H, frame = luma + luma / 2, pitch = W * sizeof(uint16_t);
+    // Soft blobs of different sizes, grey, moved to the right by dx.
+    const auto picture = [&](double dx) {
+        std::vector<uint16_t> v(frame, 512 << 6);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const double u = x - dx;
+                const double l = 0.5 + 0.16 * std::sin(u * 0.021 + 1.3 * std::sin(y * 0.013)) + 0.14 * std::sin(u * 0.0083 - y * 0.017) +
+                                 0.12 * std::sin(u * 0.047 + y * 0.031) * std::sin(y * 0.023 - u * 0.0051);
+                v[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(64 + 876 * l) << 6);
+            }
+        return v;
+    };
+    const auto a = picture(0), b = picture(kMove), half = picture(kMove / 2);
+    core.Upload(0, a.data(), pitch, a.data() + luma, pitch);
+    core.Upload(1, b.data(), pitch, b.data() + luma, pitch);
+    core.Upload(2, b.data(), pitch, b.data() + luma, pitch);
+    for (int i = 0; i < 3; ++i) core.Prepare(i);
+    const NetGeometry& g = core.geometry();
+    const size_t plane = static_cast<size_t>(g.pw) * g.ph;
+    std::vector<float> still(5 * plane, 0.0f);
+    std::fill(still.begin() + 4 * plane, still.end(), 0.5f);
+    const auto render = [&](int pair, double t) {
+        std::vector<uint16_t> out(frame);
+        core.Synthesize(pair, t, -1, 0, SoftEdges::All);
+        core.Download(out.data(), pitch, out.data() + luma, pitch);
+        return out;
+    };
+    core.SetPairFlow(0, 1, still.data(), 0);
+    const auto torn = render(0, 0.5);
+    core.Repair(0);
+    const double taken = core.Repaired(0);
+    const auto repaired = render(0, 0.5);
+    // Started ahead: the same picture.
+    core.StartRepair(0, 1, 0);
+    core.SetPairFlow(0, 1, still.data(), 0);
+    core.Repair(0);
+    const bool same = render(0, 0.5) == repaired;
+    // Started ahead for other frames in the same slots, and not used (a cut, for example): nothing of it is left.
+    core.Upload(1, a.data(), pitch, a.data() + luma, pitch);
+    core.Prepare(1);
+    core.StartRepair(0, 1, 0);
+    core.Upload(0, a.data(), pitch, a.data() + luma, pitch);
+    core.Upload(1, b.data(), pitch, b.data() + luma, pitch);
+    for (int i = 0; i < 3; ++i) core.Prepare(i);  // only the last ones are kept
+    core.SetPairFlow(0, 1, still.data(), 0);
+    core.Repair(0);
+    const bool fresh = render(0, 0.5) == repaired;
+    const double before = ComparePlanes(torn, half, luma).psnr_y, after = ComparePlanes(repaired, half, luma).psnr_y;
+    // At other times the weight is moved along.
+    const auto quarter = picture(kMove * 0.25);
+    const double at_quarter = ComparePlanes(render(0, 0.25), quarter, luma).psnr_y;
+    core.SetPairFlow(1, 2, still.data(), 1);
+    const auto calm = render(1, 0.4);
+    core.Repair(1);
+    const bool untouched = core.Repaired(1) == 0.0 && render(1, 0.4) == calm;
+    // Something the camera follows in front of it, bright and dark, stays whole at every time: exactly the picture of the large network.
+    constexpr int kSize = 200, kLeft = 860, kTop = 440;
+    auto fa = a, fb = b;
+    for (int y = kTop; y < kTop + kSize; ++y)
+        for (int x = kLeft; x < kLeft + kSize; ++x)
+            fa[static_cast<size_t>(y) * W + x] = fb[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(((x / 20 + y / 20) % 2 ? 200 : 850) << 6);
+    core.Upload(0, fa.data(), pitch, fa.data() + luma, pitch);
+    core.Upload(1, fb.data(), pitch, fb.data() + luma, pitch);
+    core.Prepare(0);
+    core.Prepare(1);
+    core.SetPairFlow(0, 1, still.data(), 0);
+    core.Repair(0);
+    size_t bitten = 0;
+    for (const double t : {0.1, 0.5, 0.9}) {
+        const auto out = render(0, t);
+        for (int y = kTop; y < kTop + kSize; ++y)
+            for (int x = kLeft; x < kLeft + kSize; ++x) {
+                const size_t i = static_cast<size_t>(y) * W + x;
+                bitten += std::abs((out[i] >> 6) - (fa[i] >> 6)) > 8 && x > kLeft + 8 && x < kLeft + kSize - 8 && y > kTop + 8 && y < kTop + kSize - 8 &&
+                          x % 20 > 7 && x % 20 < 13 && y % 20 > 7 && y % 20 < 13;  // not where the soft edges reach
+            }
+    }
+    const double around = core.Repaired(0);
+    // Brighter in the second frame, so that the small network matches only a little better: a large area is taken all the same, one of
+    // less than 3 % of the picture is not.
+    constexpr int kBrighter = 150;
+    double slight[2];
+    for (const bool large : {true, false}) {
+        auto pa = a, pb = b;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const size_t i = static_cast<size_t>(y) * W + x;
+                const bool in = large || (x >= 800 && x < 1040 && y >= 420 && y < 580);
+                pa[i] = static_cast<uint16_t>((in ? 64 + ((a[i] >> 6) - 64) * 6 / 10 : 300) << 6);
+                pb[i] = static_cast<uint16_t>((in ? 64 + ((b[i] >> 6) - 64) * 6 / 10 + kBrighter : 300) << 6);
+            }
+        core.Upload(0, pa.data(), pitch, pa.data() + luma, pitch);
+        core.Upload(1, pb.data(), pitch, pb.data() + luma, pitch);
+        core.Prepare(0);
+        core.Prepare(1);
+        core.SetPairFlow(0, 1, still.data(), 0);
+        core.Repair(0);
+        slight[large] = core.Repaired(0);
+    }
+    // The set network matches a little better, but its picture is shifted: a large area is only taken if it was in the pair before.
+    const auto c = picture(2 * kMove);
+    auto blocks = c;  // some of them brighter, which no motion explains
+    std::mt19937 rng(3);
+    std::vector<int> light((W / 24) * (H / 24 + 1));
+    for (int& l : light) l = rng() % 2 ? 160 : 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const size_t i = static_cast<size_t>(y) * W + x;
+            blocks[i] = static_cast<uint16_t>(std::min(940, (c[i] >> 6) + light[(y / 24) * (W / 24) + x / 24]) << 6);
+        }
+    std::vector<float> shifted(5 * plane, 0.0f);
+    const float to_net = static_cast<float>(g.nw) / W;
+    std::fill(shifted.begin(), shifted.begin() + plane, (-kMove / 2 + 12) * to_net);
+    std::fill(shifted.begin() + 2 * plane, shifted.begin() + 3 * plane, (kMove / 2 + 12) * to_net);
+    std::fill(shifted.begin() + 4 * plane, shifted.end(), 0.5f);
+    const std::vector<uint16_t>* const three[3] = {&a, &b, &blocks};
+    for (int i = 0; i < 3; ++i) core.Upload(i, three[i]->data(), pitch, three[i]->data() + luma, pitch);
+    for (int i = 0; i < 3; ++i) core.Prepare(i);
+    double kept[2];
+    for (const bool repaired_before : {false, true}) {
+        core.SetPairFlow(0, 1, still.data(), 0);
+        if (repaired_before) core.Repair(0);
+        core.SetPairFlow(1, 2, shifted.data(), 1);
+        core.Repair(1);
+        kept[repaired_before] = core.Repaired(1);
+    }
+    const bool ok = kept[0] < 0.05 && kept[1] > 0.4 && taken > 0.8 && after > before + 10.0 && at_quarter > before + 6.0 && same && fresh && untouched && !bitten && around > 0.7 && slight[1] > 0.4 && slight[0] == 0.0;
+    std::printf("repair   %.0f %% from the small network, PSNR %.1f dB -> %.1f dB (at 0.25: %.1f dB), started ahead %s, for other frames %s, still picture %s, held object %s (%.0f %% around it), slightly better %.0f %% taken of a large and %.0f %% of a small area, slightly worse %.0f %%, after a repaired pair %.0f %%  %s\n",
+                100 * taken, before, after, at_quarter, same ? "the same" : "DIFFERENT", fresh ? "not used" : "USED", untouched ? "unchanged" : "CHANGED", bitten ? "TORN" : "whole", 100 * around, 100 * slight[1], 100 * slight[0], 100 * kept[0], 100 * kept[1], ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// Whip pan: a picture that moves by a quarter of its width is found by PanMatch, and with Align the frames between are close to the true
+// ones, also where only one of the two frames shows the picture. Black bars stay black.
+static bool TestWhipPan(const CoreConfig& base) {
+    constexpr int W = 1920, H = 1080, kDown = 48;
+    CoreConfig cfg = base;
+    cfg.width = W;
+    cfg.height = H;
+    cfg.res = 0.5;
+    cfg.second_res = 0;
+    cfg.nv12 = false;
+    cfg.slots = 2;
+    cfg.pairs = 1;
+    const size_t luma = static_cast<size_t>(W) * H, frame = luma + luma / 2, pitch = W * sizeof(uint16_t);
+    // Soft noise of three sizes, which repeats nowhere.
+    std::mt19937 rng(5);
+    std::vector<float> noise(256 * 256);
+    for (float& n : noise) n = std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng);
+    const auto smooth = [&](double u, double v) {
+        const int x = static_cast<int>(std::floor(u)), y = static_cast<int>(std::floor(v));
+        const double fx = 0.5 - 0.5 * std::cos((u - x) * 3.14159265), fy = 0.5 - 0.5 * std::cos((v - y) * 3.14159265);
+        const auto at = [&](int i, int j) { return static_cast<double>(noise[((y + j) & 255) * 256 + ((x + i) & 255)]); };
+        return (at(0, 0) * (1 - fx) + at(1, 0) * fx) * (1 - fy) + (at(0, 1) * (1 - fx) + at(1, 1) * fx) * fy;
+    };
+    bool ok = true;
+    for (const int bar : {0, 140}) {
+        FilmCore core;  // a new one, as the bars come from the pairs before
+        core.Init(cfg, [](const std::string& m) { std::printf("  %s\n", m.c_str()); });
+        for (const int move : {480, -480}) {
+            const auto picture = [&](double t) {
+                std::vector<uint16_t> v(frame, 512 << 6);
+                std::fill(v.begin(), v.begin() + luma, static_cast<uint16_t>(64 << 6));
+                for (int y = bar; y < H - bar; ++y)
+                    for (int x = 0; x < W; ++x) {
+                        const double a = x + 4000 - t * move, b = y + 1000 - t * kDown;
+                        const double l = 0.5 + 0.2 * smooth(a / 200, b / 200) + 0.14 * smooth(a / 70 + 40, b / 70) + 0.08 * smooth(a / 25 + 90, b / 25);
+                        v[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(64 + 876 * l) << 6);
+                    }
+                return v;
+            };
+            const auto a = picture(0), b = picture(1);
+            core.Upload(0, a.data(), pitch, a.data() + luma, pitch);
+            core.Upload(1, b.data(), pitch, b.data() + luma, pitch);
+            core.WaitUpload(0);
+            core.WaitUpload(1);
+            core.Prepare(0);
+            core.Prepare(1);
+            core.Analyze(0, 1, 0);
+            const PairStats st = core.Stats(0);
+            std::vector<uint16_t> out(frame);
+            double before[3], after[3];
+            size_t lit = 0;
+            const double times[3] = {0.5, 0.2, 0.8};
+            for (const bool aligned : {false, true}) {
+                if (aligned && !core.Align(0, 1, 0, st.pan_x, st.pan_y)) ok = false;
+                for (int i = 0; i < 3; ++i) {
+                    core.Synthesize(0, times[i], -1, 0, SoftEdges::All);
+                    core.Download(out.data(), pitch, out.data() + luma, pitch);
+                    (aligned ? after : before)[i] = ComparePlanes(out, picture(times[i]), luma).psnr_y;
+                    for (int y = 0; aligned && y < bar - 16; ++y)
+                        for (int x = 0; x < W; ++x) lit += (out[static_cast<size_t>(y) * W + x] >> 6) > 68 || (out[static_cast<size_t>(H - 1 - y) * W + x] >> 6) > 68;
+                }
+            }
+            const PairStats st2 = core.Stats(0), ahead = core.FindPan(0, 1);
+            ok &= ahead.pan == st.pan && ahead.pan_x == st.pan_x && ahead.pan_y == st.pan_y;
+            // Something the camera follows: 240 x 24 pixels with texture that hardly move.
+            double held = 0, followed = 0;
+            const double alone = core.Followed(0, 1);
+            {
+                auto fa = a, fb = b;
+                for (int y = 0; y < 24; ++y)
+                    for (int x = 0; x < 240; ++x) {
+                        const auto v = static_cast<uint16_t>((x / 20 + y / 12) % 2 ? 900 << 6 : 100 << 6);
+                        fa[static_cast<size_t>(y + 500) * W + x + 800] = fb[static_cast<size_t>(y + 502) * W + x + 806] = v;
+                    }
+                core.Upload(0, fa.data(), pitch, fa.data() + luma, pitch);
+                core.Upload(1, fb.data(), pitch, fb.data() + luma, pitch);
+                core.WaitUpload(0);
+                core.WaitUpload(1);
+                core.Prepare(0);
+                core.Prepare(1);
+                ok &= core.Align(0, 1, 0, st.pan_x, st.pan_y);
+                held = core.Stats(0).held;
+                followed = core.Followed(0, 1);
+            }
+            const bool good = followed >= 0.0008 && alone < 0.00045 && held >= 0.001 && st2.held < 0.0001 && st.pan >= 0.7 && std::fabs(st.pan_x * W + move) < 30 && std::fabs(st.pan_y * W + kDown) < 30 && !lit &&
+                              *std::min_element(after, after + 3) > 30.0 && after[0] > before[0] + 8.0 && st2.warp_err < 0.5 * st.warp_err;
+            ok &= good;
+            std::printf("whippan  %+d px, bars %d: pan %.2f shift %.0f,%.0f, PSNR %.1f/%.1f/%.1f -> %.1f/%.1f/%.1f dB, warped difference %.4f -> %.4f, held %.4f/%.4f, followed %.4f/%.4f, bars %s  %s\n", move, bar,
+                        st.pan, st.pan_x * W, st.pan_y * W, before[0], before[1], before[2], after[0], after[1], after[2], st.warp_err, st2.warp_err, st2.held, held, alone, followed, lit ? "LIT" : "black", good ? "ok" : "FAIL");
+        }
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     fs::path ref = FILMFI_SOURCE_ROOT "/build/refdata";  // export_core_ref.py writes there
     fs::path onnx_dir = FILMFI_SOURCE_ROOT "/models/onnx";
@@ -261,6 +562,9 @@ int main(int argc, char** argv) {
         const size_t pitch = W * sizeof(uint16_t);
         std::vector<uint16_t> out(frame);
         bool ok = TestSameButLight();
+        ok &= TestMoveOn();
+        ok &= TestRepair(cfg);
+        ok &= TestWhipPan(cfg);
         double worst_full = 999;
 
         std::vector<fs::path> pairs;
@@ -689,7 +993,7 @@ int main(int argc, char** argv) {
             std::memcpy(src.get(), a.data(), frame * sizeof(uint16_t));
             auto* s = static_cast<uint16_t*>(src.get());
             auto* d = static_cast<uint16_t*>(dst.get());
-            double t_up = 0, t_prep = 0, t_flow = 0, t_syn = 0, t_down = 0, t_soft = 0, t_borders = 0, t_grain = 0, t_coarse = 0;
+            double t_up = 0, t_prep = 0, t_flow = 0, t_syn = 0, t_down = 0, t_soft = 0, t_borders = 0, t_past = 0, t_grain = 0, t_coarse = 0;
             for (int i = 0; i < bench + 3; ++i) {
                 const int cur = (i + 1) % 3, prev = i % 3;
                 const auto c0 = Clock::now();
@@ -719,6 +1023,9 @@ int main(int argc, char** argv) {
                 const auto e1 = Clock::now();
                 for (double t : {0.4, 0.8}) core.Synthesize(0, t, -1, 0, SoftEdges::Borders);
                 core.Sync();
+                const auto p2 = Clock::now();
+                for (double t : {1.4, 1.8}) core.Synthesize(0, t, -1, 0, SoftEdges::Borders);
+                core.Sync();
                 const auto e2 = Clock::now();
                 core.SetGrain(true, 0.0, 1.0, 0.0);
                 for (double t : {0.4, 0.8}) core.Synthesize(0, t);
@@ -728,10 +1035,11 @@ int main(int argc, char** argv) {
                 for (double t : {0.4, 0.8}) core.Synthesize(0, t);
                 core.Sync();
                 core.SetGrain(false);
-                const double soft_ms = Ms(e0, e1), borders_ms = Ms(e1, e2), grain_ms = Ms(e2, e3), coarse_ms = Ms(e3, Clock::now());
+                const double soft_ms = Ms(e0, e1), borders_ms = Ms(e1, p2), past_ms = Ms(p2, e2), grain_ms = Ms(e2, e3), coarse_ms = Ms(e3, Clock::now());
                 if (i >= 3) {  // warm-up
                     t_soft += soft_ms;
                     t_borders += borders_ms;
+                    t_past += past_ms;
                     t_grain += grain_ms;
                     t_coarse += coarse_ms;
                     t_up += Ms(c0, c1);
@@ -761,6 +1069,7 @@ int main(int argc, char** argv) {
                         t_up / nb, t_prep / nb, t_flow / nb, t_syn / nb, t_down / nb);
             std::printf("  2x derive+warp with soft edges (very fast motion) %.2f ms, only where two motions meet %.2f ms\n", t_soft / nb,
                         t_borders / nb);
+            std::printf("  2x moved on past the pair (before a cut), soft edges where two motions meet %.2f ms\n", t_past / nb);
             std::printf("  2x derive+warp with film grain kept in place %.2f ms, in the luma only %.2f ms, coarse noise too %.2f ms\n",
                         t_grain / nb, t_luma / nb, t_coarse / nb);
             std::printf("  total %.2f ms of 41.7 ms (%.0f %%)\n", total, 100 * total / 41.7);

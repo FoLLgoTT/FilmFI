@@ -382,6 +382,7 @@ private:
     double side_bars_ = 0;           // Interpolator::SideBars, as used for the place of kind_overlay_
     Interpolator::Grain grain_ = Interpolator::Grain::Unknown;  // in the last frame made; source frames leave it
     double camera_used_ = 0;  // likewise: share of the picture that follows the camera motion
+    double repaired_ = -1;  // of this pair, see Interpolator::RepairUse
     // The last minutes of OutputSlot::film_offset, for the graph.
     struct FilmOffset {
         int64_t time;

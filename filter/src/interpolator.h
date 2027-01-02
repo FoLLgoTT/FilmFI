@@ -7,10 +7,8 @@
 //
 // Push() hands over every source frame in order. Each frame is uploaded and kept on the GPU; with
 // the previous frame it forms a pair, which is analysed at once (flow network, statistics, cut rule) and
-// passed to the ShotPolicy. With a fast-motion resolution (StreamFormat::fast_res) the core holds
-// a second, smaller network set, and the ResolutionSwitch picks the set for each pair from the
-// motion of the pair before; a pair in which very fast motion begins is analysed a second time with
-// the small set. The decision for a pair is known once `kLookahead` further pairs have
+// passed to the ShotPolicy. With StreamFormat::dual the core holds a second,
+// smaller network set, which repairs torn objects in fast pairs. The decision for a pair is known once `kLookahead` further pairs have
 // been pushed (0: right after its analysis; at the end of the stream, Finish()). The filter holds the output frames of a pair
 // until then and renders them with Render() (intermediate frame) or RenderSource() (a source frame
 // from the GPU copy), then releases the pair with Done().
@@ -41,9 +39,9 @@ struct StreamFormat {
     int width = 0, height = 0;  // allocated frame size in pixels
     bool nv12 = false;          // 8-bit NV12, else P010 (10-bit in 16-bit samples)
     Matrix matrix = Matrix::BT709;
-    double network_res = 0.25;
+    double network_res = 0.21875;
     bool double_fhd = true;     // Settings::double_fhd
-    double fast_res = 0;        // network setting for very fast motion (kFastNetworkRes), 0: none
+    bool dual = false;          // with the second network (Settings::repair)
     // Same core (engines, buffers); the matrix can change without reloading.
     // double_fhd counts only where it changes the network (FHD and smaller).
     bool SameCore(const StreamFormat& o) const;
@@ -61,7 +59,7 @@ public:
     Interpolator& operator=(const Interpolator&) = delete;
 
     // Core configuration (models, engine folder, sizes) for a stream format; size: padded network size "WxH".
-    static CoreConfig MakeConfig(const StreamFormat& f, std::string* size, std::string* fast_size = nullptr);
+    static CoreConfig MakeConfig(const StreamFormat& f, std::string* size, std::string* second_size = nullptr);
 
     // Building the engines ahead of playback (filmfi_graphtest prebuild): in a background thread, for the
     // network setting in UHD and FHD (16:9, which serves wider pictures too) plus the given frame
@@ -73,7 +71,7 @@ public:
         double progress = -1;        // of the current size, 0..1
         std::string error;           // last error, or empty
     };
-    static bool StartPrebuild(double network_res, bool double_fhd, bool adaptive, int extra_width, int extra_height);
+    static bool StartPrebuild(double network_res, bool double_fhd, bool dual, int extra_width, int extra_height);
     static PrebuildStatus PrebuildState();
 
     // Starts preparing the core for this format; keeps the current core if only the matrix or the
@@ -100,10 +98,6 @@ public:
     uint64_t NoticeId() const { return state_.load() == State::Failed ? notice_id_.load() : 0; }
     std::string Notice() const;
     int network_width() const { return net_w_; }
-    // Network resolution of the fast-motion set (relative to this frame size), 0 if none.
-    double fast_res() const { return fast_res_; }
-    uint64_t pair_count() const { return pair_count_.load(); }
-    uint64_t fast_pair_count() const { return fast_count_.load(); }
     int network_height() const { return net_h_; }
     // Test hook: FILMFI_TEST_FAIL_AFTER=n makes the n-th Push fail like a CUDA error.
     bool Ready() const { return state_.load() == State::Ready; }
@@ -139,6 +133,8 @@ public:
     Grain GrainUse(int64_t pair);
     // Share of the picture that follows the fitted camera motion in the pair, 0: none fitted (for Settings::show_kind).
     double CameraUse(int64_t pair);
+    // Share of the picture that the smaller network repaired in the pair; -1: not tried (setting off, slow motion).
+    double RepairUse(int64_t pair);
     // Width of the black bars at the sides as a share of the frame's width; 0: none, or not known yet.
     double SideBars() const { return Ready() ? core_->SideBars() : 0; }
     // A pushed source frame from the GPU copy.
@@ -178,15 +174,22 @@ private:
     bool fast_blend_ = true;          // Settings::fast_blend
     ShotPolicy policy_;
     CutDetector cuts_;
-    ResolutionSwitch switch_;         // very fast motion: network set of the next pair, soft edges
-    ResolutionSwitch border_switch_{0.0};  // fast motion in any part of the picture: soft edges where two motions meet
-    double fast_res_ = 0;
-    std::atomic<uint64_t> pair_count_{0}, fast_count_{0};
+    FastMotionSwitch switch_;         // very fast motion: soft edges everywhere
+    FastMotionSwitch border_switch_{0.0};  // fast motion in any part of the picture: soft edges where two motions meet
     bool log_pairs_ = false;          // FILMFI_LOG_PAIRS: statistics and decision of every pair
     bool soft_edges_ = true;          // Settings::soft_edges
     bool keep_grain_ = false;         // Settings::keep_grain
     int64_t grain_logged_ = -1;       // last pair whose grain is in the log
     bool camera_ = true;              // camera-motion fit per pair (Settings::camera)
+    bool repair_ = false;             // Settings::repair
+    // A whip pan goes on, probably: the shift of the next pair is looked for first, which saves its plain analysis if there is one.
+    bool pan_ = false;
+    double pan_x_ = 0, pan_y_ = 0;    // its last shift
+    PairStats pan_found_;             // of the last frame pushed, pan -1 without
+    PairStats plain_;                 // the last pair of a whip pan with a plain analysis
+    int align_wait_ = 0;              // pairs left after a refused alignment (kAlignWait)
+    bool align_off_ = false;          // no memory for FilmCore::Align (logged)
+    bool repair_off_ = false;         // no memory for it (logged)
     Tint tint_ = Tint::None;
     bool border_ = false;
     // What the core's output picture shows: an output frame with the same picture (SharedTime: halfway, several times
@@ -230,7 +233,9 @@ private:
         PairStats st;
         bool cut = false, jump = false;
         bool back = false;            // Decision::back
-        int level = 0;                // network set (1: fast motion)
+        bool aligned = false;         // whip pan: both pictures moved towards each other before the network
+        double warp_before = 0;       // warped difference without that
+        bool repair = false;          // repair of torn objects tried
         bool logged = false;
     };
     uint64_t frame_seq_[kFrameSlots] = {};

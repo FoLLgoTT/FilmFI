@@ -7,6 +7,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
@@ -148,7 +149,7 @@ std::string FinalReason(const std::exception& e) {
 }  // namespace
 
 bool StreamFormat::SameCore(const StreamFormat& o) const {
-    return width == o.width && height == o.height && nv12 == o.nv12 && fast_res == o.fast_res &&
+    return width == o.width && height == o.height && nv12 == o.nv12 && dual == o.dual &&
            FrameNetworkRes(width, height, network_res, double_fhd) ==
                FrameNetworkRes(o.width, o.height, o.network_res, o.double_fhd);
 }
@@ -158,7 +159,7 @@ static bool HaveModels(const std::string& enc, const std::string& flow) {
     return Exists(PathFromUtf8(enc)) && Exists(PathFromUtf8(flow));
 }
 
-CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size, std::string* fast_size) {
+CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size, std::string* second_size) {
     const double res = FrameNetworkRes(f.width, f.height, f.network_res, f.double_fhd);
     const auto sized = [&](double r) {
         const NetSize s = EngineSize(f.width, f.height, r);
@@ -177,12 +178,12 @@ CoreConfig Interpolator::MakeConfig(const StreamFormat& f, std::string* size, st
     cfg.engine_dir = PathToUtf8(EngineDir());
     cfg.slots = kFrameSlots;
     cfg.pairs = kPairSlots;
-    // Second network set for very fast motion; only below the set resolution.
-    if (f.fast_res > 0) {
-        const double fres = NetworkWidthRes(f.width, f.height, f.fast_res);
-        if (fres < res) {
-            cfg.fast_res = fres;
-            if (fast_size) *fast_size = sized(fres);
+    // Second network set; only below the set resolution.
+    if (f.dual) {
+        const double second = NetworkWidthRes(f.width, f.height, kSecondNetworkRes);
+        if (second < res) {
+            cfg.second_res = second;
+            if (second_size) *second_size = sized(second);
         }
     }
     return cfg;
@@ -220,7 +221,7 @@ DWORD WINAPI PrebuildThread(void*) {
         std::string size;
         CoreConfig cfg = Interpolator::MakeConfig(todo[i], &size);
         const std::string name = "IFRNet-L " + size +
-                                 (cfg.fast_res > 0 ? " + fast motion" : "");
+                                 (cfg.second_res > 0 ? " + dual network" : "");
         {
             std::lock_guard<std::mutex> lock(ps.mu);
             ps.st.current = name;
@@ -258,7 +259,7 @@ DWORD WINAPI PrebuildThread(void*) {
 
 }  // namespace
 
-bool Interpolator::StartPrebuild(double network_res, bool double_fhd, bool adaptive, int extra_width, int extra_height) {
+bool Interpolator::StartPrebuild(double network_res, bool double_fhd, bool dual, int extra_width, int extra_height) {
     PrebuildShared& ps = Prebuild();
     std::lock_guard<std::mutex> lock(ps.mu);
     if (ps.st.running) return false;
@@ -273,11 +274,11 @@ bool Interpolator::StartPrebuild(double network_res, bool double_fhd, bool adapt
         f.height = h;
         f.network_res = network_res;
         f.double_fhd = double_fhd;
-        f.fast_res = adaptive ? kFastNetworkRes : 0.0;
+        f.dual = dual;
         std::string size;
-        std::string fast_size;
-        MakeConfig(f, &size, &fast_size);
-        size += "|" + fast_size;
+        std::string second_size;
+        MakeConfig(f, &size, &second_size);
+        size += "|" + second_size;
         if (std::find(seen.begin(), seen.end(), size) != seen.end()) continue;
         seen.push_back(size);
         todo.push_back(f);
@@ -407,6 +408,8 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
     soft_edges_ = s.soft_edges;
     if (keep_grain_ != s.keep_grain) Log("interpolation: film grain %s", s.keep_grain ? "kept in place" : "moves with the picture");
     keep_grain_ = s.keep_grain;
+    if (repair_ != s.repair) Log("interpolation: dual network %s", s.repair ? "on" : "off");
+    repair_ = s.repair;
     {
         wchar_t buf[32];
         fail_after_ = GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_AFTER", buf, 32) ? _wtol(buf) : 0;
@@ -452,15 +455,13 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
         return false;
     }
     std::string size;
-    std::string fast_size;
-    CoreConfig cfg = MakeConfig(f, &size, &fast_size);
+    std::string second_size;
+    CoreConfig cfg = MakeConfig(f, &size, &second_size);
     const double res = cfg.res;
     const int nw = NetworkSize(f.width, res), nh = NetworkSize(f.height, res);
     net_w_ = nw;
     net_h_ = nh;
-    fast_res_ = cfg.fast_res;
-    pair_count_ = 0;
-    fast_count_ = 0;
+    repair_off_ = false;
     const fs::path models = ModelDir();
     const std::string prefix = "IFRNet-L";
     cfg.build.cancel = &cancel_;
@@ -474,10 +475,10 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
         f.nv12 ? "NV12" : "P010", MatrixName(f.matrix), ModeName(mode_), PolicyNote().c_str(),
         prefix.c_str(), res, nw, nh, size.c_str(),
         PathToUtf8(models).c_str());
-    if (f.fast_res > 0 && cfg.fast_res > 0)
-        Log("interpolation: very fast motion at %.4g (%s)", cfg.fast_res, fast_size.c_str());
-    else if (f.fast_res > 0)
-        Log("interpolation: very fast motion at the set resolution (not above it)");
+    if (cfg.second_res > 0)
+        Log("interpolation: second network %.4g (%s)", cfg.second_res, second_size.c_str());
+    else if (f.dual)
+        Log("interpolation: no second network (the set resolution is not above it)");
     if (!HaveModels(cfg.enc_onnx, cfg.flow_onnx)) {
         Fail("configure", prefix + " model files not found in " + PathToUtf8(models),
              ModelsMissing());
@@ -501,6 +502,7 @@ bool Interpolator::Configure(const StreamFormat& f, const Settings& s) {
             auto core = std::make_unique<FilmCore>();
             core->Init(cfg, [](const std::string& m) { Log("%s", m.c_str()); });
             core->test_fail_grain = GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_GRAIN", buf, 32) != 0;
+            core->test_fail_repair = GetEnvironmentVariableW(L"FILMFI_TEST_FAIL_REPAIR", buf, 32) != 0;
             core_matrix_ = cfg.matrix;
             core_ = std::move(core);
             Log("interpolation ready after %.1f s", (GetTickCount64() - t0) / 1000.0);
@@ -529,6 +531,8 @@ void Interpolator::Reset() {
     final_ = false;
     policy_.Reset();
     cuts_.Reset();
+    pan_ = false;
+    align_wait_ = 0;
     switch_.Reset();
     border_switch_.Reset();
 }
@@ -558,7 +562,18 @@ Interpolator::Uploaded Interpolator::UploadFrame(const FrameSource& frame) {
         core_->Prepare(slot);
         if (ps >= 0) {
             next_pair_slot_ = (next_pair_slot_ + 1) % kPairSlots;
-            core_->Analyze(last_frame_, slot, ps, core_->has_fast() && switch_.fast() ? 1 : 0);
+            pan_found_ = {};
+            if (pan_ && mode_ != Mode::Off) pan_found_ = core_->FindPan(last_frame_, slot);
+            if (pan_ && mode_ != Mode::Off && pan_found_.pan < kPan) {
+                pan_found_ = core_->FindPan(last_frame_, slot, kPanOverlap, kPanLead);
+                if (std::hypot(pan_found_.pan_x - pan_x_, pan_found_.pan_y - pan_y_) > kPanNear) pan_found_ = {};
+            }
+            if (pan_found_.pan < kPan || !core_->Align(last_frame_, slot, ps, pan_found_.pan_x, pan_found_.pan_y)) pan_found_ = {};
+            // As fast as the pair before, probably.
+            const bool fast = switch_.fast() || border_switch_.fast();
+            const bool plain = pan_found_.pan < 0;
+            if (plain && repair_ && fast && core_->has_second() && mode_ != Mode::Off) core_->StartRepair(last_frame_, slot, ps);
+            if (plain) core_->Analyze(last_frame_, slot, ps);
         }
         core_->WaitUpload(slot);  // the decoder gets its buffer back after this
     } catch (...) {
@@ -592,7 +607,42 @@ int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, in
             p.b = slot;
             p.slot = ps;
             p.st = core_->Stats(ps);
-            p.cut = cuts_.Push(p.st);
+            p.aligned = pan_found_.pan >= 0;
+            const auto plain_analysis = [&] {
+                core_->Analyze(p.a, p.b, ps);
+                p.st = core_->Stats(ps);
+                p.aligned = false;
+            };
+            // Nothing in the picture is torn by the alignment (structure -1: nearly all is flat).
+            const auto whole = [&](const PairStats& st, double shift_x, double shift_y) {
+                const bool far_shift = std::hypot(shift_x, shift_y) >= kAlignFar;
+                if (log_pairs_) Log("interpolation: whip pan aligned: structure %.3f held %.5f shift %.3f", st.structure, st.held, std::hypot(shift_x, shift_y));
+                return st.held < kAlignHeld &&
+                       (st.structure < 0 || st.structure >= (far_shift ? kAlignStructureFar : kAlignStructure));
+            };
+            if (align_wait_ > 0) --align_wait_;
+            if (p.aligned && !whole(p.st, pan_found_.pan_x, pan_found_.pan_y)) {
+                plain_analysis();
+                align_wait_ = kAlignWait;
+            }
+            if (p.aligned) {
+                // The cut rule knows pairs without the alignment: as the last one, or the next plain pair would stand out.
+                PairStats seen = plain_;
+                seen.raw_err = p.st.raw_err;
+                seen.hist_corr = p.st.hist_corr;
+                seen.warp_err = seen.warp_ratio * seen.raw_err;
+                p.st.pan = seen.pan = pan_found_.pan;
+                p.st.pan_x = pan_found_.pan_x, p.st.pan_y = pan_found_.pan_y;
+                p.cut = cuts_.Push(seen);
+            } else {
+                p.cut = cuts_.Push(p.st, [&] {
+                    double x = 0, y = 0;
+                    const double share = core_->Followed(p.a, p.b, &x, &y);
+                    if (log_pairs_) Log("interpolation: pair %lld would be a cut or jump, followed %.5f shift %.4f,%.4f", static_cast<long long>(p.index), share, x, y);
+                    return share;
+                });
+                p.st.followed = cuts_.followed();
+            }
             p.jump = cuts_.jump();
             slot_pair_[ps] = p.index;
             // A flash that was taken for a cut: this pair is no usable one either, and the picture from before
@@ -604,28 +654,47 @@ int64_t Interpolator::Push(uint64_t seq, const FrameSource& frame, int width, in
                 p.jump = true;
             }
             last_cut_slot_ = p.cut ? ps : -1;
-            // Without a fast set the switches only decide on the soft edges.
+            // A whip pan is beyond the network's reach, unless both pictures are moved towards each other first.
+            if (!p.aligned && !p.cut && !p.jump && p.st.pan >= kPan && mode_ != Mode::Off &&
+                (align_wait_ == 0 || std::hypot(p.st.pan_x, p.st.pan_y) >= kAlignFar)) {
+                p.aligned = core_->Align(p.a, p.b, ps, p.st.pan_x, p.st.pan_y);
+                if (p.aligned) {
+                    const PairStats before = p.st;
+                    p.st = core_->Stats(ps);
+                    if (p.st.warp_err > kAlignGain * before.warp_err || !whole(p.st, before.pan_x, before.pan_y)) {
+                        plain_analysis();
+                        align_wait_ = kAlignWait;
+                    } else {
+                        p.st.pan = before.pan, p.st.pan_x = before.pan_x, p.st.pan_y = before.pan_y;
+                        p.warp_before = before.warp_err;
+                        plain_ = before;
+                    }
+                } else if (!align_off_) {
+                    Log("interpolation: whip pans not aligned: %s", core_->AlignError().c_str());
+                    align_off_ = true;
+                }
+            }
+            if (p.cut) align_wait_ = 0;
+            pan_ = p.aligned;
+            pan_x_ = p.st.pan_x, pan_y_ = p.st.pan_y;
             bool very_fast = switch_.fast(), borders = border_switch_.fast();
             if (!p.jump) {
-                borders |= border_switch_.Retry(p.st, p.cut);
+                borders |= border_switch_.Starts(p.st, p.cut);
                 border_switch_.Push(p.st, p.cut);
-                // Very fast motion begins with this pair: analyse it again with the fast set. The cut
-                // decision stays (the cut rule sees every pair once).
-                if (switch_.Retry(p.st, p.cut)) {
-                    very_fast = true;
-                    if (core_->has_fast()) {
-                        core_->Analyze(last_frame_, slot, ps, 1);
-                        p.st = core_->Stats(ps);
-                    }
-                }
+                very_fast |= switch_.Starts(p.st, p.cut);
                 switch_.Push(p.st, p.cut);
             }
             pair_soft_[ps] = very_fast ? SoftEdges::All : borders ? SoftEdges::Borders : SoftEdges::Off;
-            p.level = core_->PairLevel(ps);
-            ++pair_count_;
-            if (p.level) ++fast_count_;
-            if (camera_ && !p.cut && !p.jump) core_->CameraFit(ps);
+            if (camera_ && !p.cut && !p.jump && !p.aligned) core_->CameraFit(ps);
             policy_.Push(p.st, p.cut, p.jump);
+            // Large motion somewhere in the picture, which the network may not reach.
+            p.repair = repair_ && core_->has_second() && !p.cut && !p.jump && !p.aligned && (very_fast || borders) && mode_ != Mode::Off &&
+                       p.st.warp_ratio <= kVetoRatio;
+            if (p.repair) {
+                core_->Repair(ps);
+                if (!core_->RepairError().empty() && !repair_off_) Log("interpolation: dual network not used: %s", core_->RepairError().c_str());
+                repair_off_ = !core_->RepairError().empty();
+            }
             pairs_.push_back(p);
         }
         last_frame_ = slot;
@@ -658,18 +727,22 @@ bool Interpolator::Decided(int64_t pair, Decision* d) {
     if (log_pairs_ && !p->logged) {
         const_cast<PairInfo*>(p)->logged = true;
         CameraInfo cam;
+        char repaired[64] = "";
+        if (p->aligned && p->warp_before > 0) sprintf_s(repaired, " aligned from %.4f", p->warp_before);
+        else if (p->aligned) sprintf_s(repaired, " aligned at once");
         try {
             cam = core_->Camera(p->slot);
+            if (p->repair) sprintf_s(repaired, " repaired %.3f", core_->Repaired(p->slot));
         } catch (const std::exception& e) {
             Fail("render", e);
             return false;
         }
-        Log("pair %lld%s: raw %.4f warp %.4f ratio %.3f hist %.4f struct %.3f anchor %.3f motion p50 %.5f p95 %.5f%s%s camera %.2f -> "
+        Log("pair %lld: raw %.4f warp %.4f ratio %.3f hist %.4f struct %.3f anchor %.3f pan %.3f motion p50 %.5f p95 %.5f%s%s camera %.2f%s -> "
             "strength %.3f %s%s",
-            static_cast<long long>(pair), p->level ? " (fast)" : "", p->st.raw_err, p->st.warp_err, p->st.warp_ratio, p->st.hist_corr, p->st.structure, p->st.anchor,
+            static_cast<long long>(pair), p->st.raw_err, p->st.warp_err, p->st.warp_ratio, p->st.hist_corr, p->st.structure, p->st.anchor, p->st.pan,
             p->st.motion_p50, p->st.motion_p95, p->back ? (p->jump ? " JUMP BACK" : " BACK") : p->cut ? " CUT" : p->jump ? " JUMP" : "",
-            !soft_edges_ || pair_soft_[p->slot] == SoftEdges::Off ? "" : pair_soft_[p->slot] == SoftEdges::All ? " soft" : " soft borders", cam.used, d->strength, d->reason,
-            camera_ && !p->cut && !p->jump && !cam.valid ? " (no camera fit)" : "");
+            !soft_edges_ || pair_soft_[p->slot] == SoftEdges::Off ? "" : pair_soft_[p->slot] == SoftEdges::All ? " soft" : " soft borders", cam.used, repaired, d->strength, d->reason,
+            camera_ && !p->cut && !p->jump && !p->aligned && !cam.valid ? " (no camera fit)" : "");
     }
     return true;
 }
@@ -778,6 +851,17 @@ double Interpolator::CameraUse(int64_t pair) {
         Fail("camera", e);
     }
     return 0;
+}
+
+double Interpolator::RepairUse(int64_t pair) {
+    const PairInfo* p = FindPair(pair);
+    if (!Ready() || !p || !p->repair || repair_off_) return -1;
+    try {
+        return core_->Repaired(p->slot);
+    } catch (const std::exception& e) {
+        Fail("repair", e);
+    }
+    return -1;
 }
 
 void Interpolator::CheckGrain() {

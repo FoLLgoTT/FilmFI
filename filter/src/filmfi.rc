@@ -25,14 +25,14 @@ BEGIN
     AUTOCHECKBOX    "Detect film grain", IDC_KEEP_GRAIN, 12, 112, 256, 10
     GROUPBOX        "Fast scenes", -1, 8, 126, 264, 91
     AUTOCHECKBOX    "Soften motion borders", IDC_SOFT_EDGES, 14, 138, 252, 10
-    AUTOCHECKBOX    "Reduced interpolation", IDC_FAST_BLEND, 14, 152, 252, 10
-    LTEXT           "Interpolated frames:", IDC_BLEND_SHARE_LABEL, 24, 168, 114, 8
-    CONTROL         "", IDC_BLEND_SHARE, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 164, 80, 18
-    LTEXT           "", IDC_BLEND_SHARE_TEXT, 220, 168, 50, 8
-    LTEXT           "Relative strength:", IDC_BLEND_MOTION_LABEL, 24, 184, 114, 8
-    CONTROL         "", IDC_BLEND_MOTION, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 180, 80, 18
-    LTEXT           "", IDC_BLEND_MOTION_TEXT, 220, 184, 50, 8
-    AUTOCHECKBOX    "Reduced network resolution (not recommended)", IDC_ADAPTIVE_RES, 14, 201, 252, 10
+    AUTOCHECKBOX    "Dual network", IDC_REPAIR, 14, 152, 252, 10
+    AUTOCHECKBOX    "Reduced interpolation", IDC_FAST_BLEND, 14, 166, 252, 10
+    LTEXT           "Interpolated frames:", IDC_BLEND_SHARE_LABEL, 24, 182, 114, 8
+    CONTROL         "", IDC_BLEND_SHARE, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 178, 80, 18
+    LTEXT           "", IDC_BLEND_SHARE_TEXT, 220, 182, 50, 8
+    LTEXT           "Relative strength:", IDC_BLEND_MOTION_LABEL, 24, 198, 114, 8
+    CONTROL         "", IDC_BLEND_MOTION, "msctls_trackbar32", TBS_AUTOTICKS | TBS_BOTTOM | WS_TABSTOP, 138, 194, 80, 18
+    LTEXT           "", IDC_BLEND_MOTION_TEXT, 220, 198, 50, 8
     LTEXT           "D3D11 native (faster; from the next video on):", IDC_NATIVE_LABEL, 12, 222, 158, 8
     AUTOCHECKBOX    "Input", IDC_NATIVE_INPUT, 172, 221, 40, 10
     AUTOCHECKBOX    "Output", IDC_NATIVE_OUTPUT, 218, 221, 50, 10
